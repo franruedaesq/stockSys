@@ -1,4 +1,4 @@
-import { getCmdMatches, normalizeStr } from '../../client/src/lib/smartMatch.js';
+import { getCmdMatches, normalizeStr } from '../lib/smartMatch.js';
 
 const UNIT_WORDS = {
   c: 'box',

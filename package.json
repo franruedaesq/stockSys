@@ -27,6 +27,7 @@
   "build": {
     "appId": "com.stocksys.pos",
     "productName": "StockSys",
+    "npmRebuild": false,
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -35,12 +36,15 @@
       "electron/**/*",
       "server/**/*",
       "client/dist/**/*",
+      "build/icon.ico",
+      "build/icon.png",
       "package.json",
       "!data/**",
       "!tests/**",
       "!client/src/**",
       "!client/node_modules/**",
-      "!release/**"
+      "!release/**",
+      "!node_modules/canvas/**"
     ],
     "win": {
       "target": [

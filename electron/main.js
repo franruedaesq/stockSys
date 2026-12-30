@@ -1,7 +1,8 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, Menu } from 'electron';
+import { app, BrowserWindow, dialog, Menu } from 'electron';
 import updaterPkg from 'electron-updater';
 import { createBackupSnapshot, getSetting, openDatabase, setSetting } from '../server/db/database.js';
 import { seedDatabase } from '../server/db/seed.js';
@@ -296,6 +297,24 @@ if (!gotLock) {
   app.whenReady().then(() => {
     boot().catch((err) => {
       console.error('[StockSys Electron Boot Error]', err);
+      const detail = err?.stack || err?.message || String(err);
+      try {
+        const logPath = path.join(app.getPath('userData'), 'crash.log');
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        fs.appendFileSync(logPath, `\n[${new Date().toISOString()}]\n${detail}\n`, 'utf8');
+      } catch {
+        // Ignore log write failures
+      }
+      if (!isSmoke) {
+        try {
+          dialog.showErrorBox(
+            'Error al iniciar StockSys',
+            `${err?.message || 'Ocurrió un error inesperado al iniciar.'}\n\nSe guardó el detalle técnico en:\n${path.join(app.getPath('userData'), 'crash.log')}`
+          );
+        } catch {
+          // Ignore dialog errors
+        }
+      }
       app.exit(1);
     });
   });
