@@ -20,6 +20,26 @@ let server = null;
 let db = null;
 let dbPath = '';
 let backupsDir = '';
+let resourcesClosed = false;
+let updateCheckInterval = null;
+
+function closeResources() {
+  if (resourcesClosed) return;
+  resourcesClosed = true;
+  if (updateCheckInterval) {
+    clearInterval(updateCheckInterval);
+    updateCheckInterval = null;
+  }
+  if (server) {
+    try { server.close(); } catch { /* ignore */ }
+    server = null;
+  }
+  if (db) {
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch { /* ignore */ }
+    try { db.close(); } catch { /* ignore */ }
+    db = null;
+  }
+}
 
 let updaterState = {
   status: app.isPackaged ? 'idle' : 'dev',
@@ -101,10 +121,16 @@ function configureAutoUpdater() {
     });
   });
 
-  // Check quietly 15s after launch so startup stays instant even offline
+  // Check quietly 15s after launch so startup stays instant even offline, then every 4 hours
   setTimeout(() => {
     autoUpdater.checkForUpdates().catch(() => {});
   }, 15000);
+  updateCheckInterval = setInterval(() => {
+    autoUpdater.checkForUpdates().catch(() => {});
+  }, 4 * 60 * 60 * 1000);
+  if (typeof updateCheckInterval.unref === 'function') {
+    updateCheckInterval.unref();
+  }
 }
 
 async function checkForUpdates() {
@@ -129,6 +155,7 @@ function installUpdateNow() {
   }
   safePreUpdateBackup('pre-update');
   setImmediate(() => {
+    closeResources();
     autoUpdater.quitAndInstall(false, true);
   });
   return { installing: true };
@@ -273,8 +300,7 @@ async function boot() {
     if (!data.ok || !data.desktop || !snap?.bytes) {
       throw new Error('Smoke check failed inside Electron');
     }
-    server.close();
-    db.close();
+    closeResources();
     app.quit();
     return;
   }
@@ -319,13 +345,12 @@ if (!gotLock) {
     });
   });
 
+  app.on('before-quit', () => {
+    closeResources();
+  });
+
   app.on('window-all-closed', () => {
-    if (server) {
-      try { server.close(); } catch { /* ignore */ }
-    }
-    if (db) {
-      try { db.close(); } catch { /* ignore */ }
-    }
+    closeResources();
     if (process.platform !== 'darwin') {
       app.quit();
     }

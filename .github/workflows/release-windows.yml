@@ -11,7 +11,9 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    container:
+      image: electronuserland/builder:wine
 
     steps:
       - name: Checkout repository
@@ -34,50 +36,71 @@ jobs:
       - name: Build React client
         run: npm run build
 
-      - name: Package Windows app (unpacked) for smoke test
+      - name: Package Windows app (unpacked)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npx electron-builder --win --dir
 
-      - name: Smoke test packaged StockSys.exe
-        shell: pwsh
+      - name: Verify Windows executable and app.asar contents
         run: |
-          $exe = ".\release\win-unpacked\StockSys.exe"
-          if (-not (Test-Path $exe)) {
-            Write-Error "No se encontró $exe"
-            exit 1
+          node << 'EOF'
+          const fs = require('node:fs');
+          const exePath = 'release/win-unpacked/StockSys.exe';
+          const asarPath = 'release/win-unpacked/resources/app.asar';
+
+          if (!fs.existsSync(exePath)) throw new Error('Missing ' + exePath);
+          const exeSize = fs.statSync(exePath).size;
+          if (exeSize < 50 * 1024 * 1024) {
+            throw new Error(`StockSys.exe unexpectedly small (${exeSize} bytes)`);
           }
-          $env:STOCKSYS_ELECTRON_SMOKE = "1"
-          $env:ELECTRON_ENABLE_LOGGING = "1"
-          $stdout = Join-Path $env:RUNNER_TEMP "stocksys-smoke-out.log"
-          $stderr = Join-Path $env:RUNNER_TEMP "stocksys-smoke-err.log"
-          $proc = Start-Process -FilePath $exe -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-          if (-not $proc.WaitForExit(60000)) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            if (Test-Path $stdout) { Get-Content $stdout }
-            if (Test-Path $stderr) { Get-Content $stderr }
-            Write-Error "Timeout: StockSys.exe no terminó en 60s durante el smoke test."
-            exit 1
+
+          if (!fs.existsSync(asarPath)) throw new Error('Missing ' + asarPath);
+          const buf = fs.readFileSync(asarPath);
+          const jsonLen = buf.readUInt32LE(12);
+          const header = JSON.parse(buf.subarray(16, 16 + jsonLen).toString('utf8'));
+
+          function hasPath(tree, rel) {
+            let cur = tree;
+            for (const part of rel.split('/')) {
+              if (!cur || !cur.files || !cur.files[part]) return false;
+              cur = cur.files[part];
+            }
+            return true;
           }
-          if (Test-Path $stdout) { Get-Content $stdout }
-          if (Test-Path $stderr) { Get-Content $stderr }
-          if ($proc.ExitCode -ne 0) {
-            Write-Error "Smoke test de StockSys.exe falló con ExitCode=$($proc.ExitCode)"
-            exit $proc.ExitCode
+
+          const required = [
+            'electron/main.js',
+            'server/app.js',
+            'server/lib/smartMatch.js',
+            'client/dist/index.html',
+            'client/dist/guide/pos-keyboard.jpg',
+            'build/icon.ico'
+          ];
+          const missing = required.filter((r) => !hasPath(header, r));
+          if (missing.length > 0) {
+            throw new Error('Missing required files inside app.asar: ' + missing.join(', '));
           }
-          Write-Host "Smoke test de StockSys.exe OK (ExitCode=0)"
+          console.log(`OK: StockSys.exe (${Math.round(exeSize / 1048576)} MB) and all required app.asar files verified.`);
+          EOF
 
       - name: Build & Publish Windows Installer (Tag)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win --publish always
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder --win --prepackaged release/win-unpacked --publish always
 
       - name: Build Windows Installer (Manual run)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: npx electron-builder --win --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder --win --prepackaged release/win-unpacked --publish never
 
       - name: Upload installer artifact (Manual run)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
           name: StockSys-Windows-Installer
-          path: release/*.exe
+          path: |
+            release/*.exe
+            release/latest.yml

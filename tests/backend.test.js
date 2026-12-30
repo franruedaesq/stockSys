@@ -354,14 +354,31 @@ test('ESC/POS generator builds valid 80mm buffers with init, double-size, accent
 
 test('system info endpoint and rotating backup snapshot work cleanly', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-bak-test-'));
-  const { db, req, close } = await startTestServer();
+  let installCalls = 0;
+  const { db, req, close } = await startTestServer({
+    installUpdateNow: () => {
+      installCalls += 1;
+      return { installing: true };
+    }
+  });
   try {
     const { data: { token } } = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+    const { data: { token: empToken } } = await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } });
 
     const info = await req('/api/system/info', { token });
     assert.equal(info.status, 200);
     assert.equal(info.data.version, '1.0.0');
     assert.equal(info.data.updater.status, 'web');
+
+    // Employee blocked from triggering install-update; owner allowed
+    const empInstall = await req('/api/system/install-update', { method: 'POST', token: empToken });
+    assert.equal(empInstall.status, 403);
+    assert.equal(installCalls, 0);
+
+    const ownerInstall = await req('/api/system/install-update', { method: 'POST', token });
+    assert.equal(ownerInstall.status, 200);
+    assert.equal(ownerInstall.data.installing, true);
+    assert.equal(installCalls, 1);
 
     // Create 4 snapshots with maxKeep = 2 and verify rotation keeps only 2
     for (let i = 0; i < 4; i++) {

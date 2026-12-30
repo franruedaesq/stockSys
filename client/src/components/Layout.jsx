@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
+  Download,
   Flame,
   HelpCircle,
   LogOut,
@@ -12,7 +13,10 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSettings } from '../context/SettingsContext.jsx';
+import { useToast } from '../context/ToastContext.jsx';
+import { apiFetch } from '../lib/api.js';
 import { minutesSince } from '../lib/format.js';
+import { Modal } from './ui.jsx';
 
 const NAV_ITEMS = [
   { id: 'pos', label: 'Mostrador', icon: ShoppingBag, access: 'all' },
@@ -26,7 +30,11 @@ const NAV_ITEMS = [
 export default function Layout({ activePage, onNavigate, ovenOrders = [], onDeliverOven, children }) {
   const { user, logout } = useAuth();
   const { settings } = useSettings();
+  const { showToast } = useToast();
   const [ovenOpen, setOvenOpen] = useState(false);
+  const [updater, setUpdater] = useState(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const ovenRef = useRef(null);
 
   const isOwner = user?.role === 'owner';
@@ -37,6 +45,42 @@ export default function Layout({ activePage, onNavigate, ovenOrders = [], onDeli
   useEffect(() => {
     document.title = `${shopName} — StockSys`;
   }, [shopName]);
+
+  // Poll desktop updater status quietly for the owner (no interruption during sales)
+  useEffect(() => {
+    if (!isOwner) {
+      setUpdater(null);
+      return;
+    }
+    let active = true;
+    const fetchStatus = () => {
+      apiFetch('/api/system/info')
+        .then((info) => {
+          if (active && info?.updater) setUpdater(info.updater);
+        })
+        .catch(() => {});
+    };
+    fetchStatus();
+    const t0 = setTimeout(fetchStatus, 20000);
+    const interval = setInterval(fetchStatus, 10 * 60 * 1000);
+    return () => {
+      active = false;
+      clearTimeout(t0);
+      clearInterval(interval);
+    };
+  }, [isOwner]);
+
+  async function handleConfirmInstallUpdate() {
+    setInstallingUpdate(true);
+    try {
+      await apiFetch('/api/system/install-update', { method: 'POST' });
+      showToast('Creando backup y reiniciando StockSys...', { type: 'success' });
+      setUpdateModalOpen(false);
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+      setInstallingUpdate(false);
+    }
+  }
 
   useEffect(() => {
     if (!ovenOpen) return;
@@ -107,6 +151,18 @@ export default function Layout({ activePage, onNavigate, ovenOrders = [], onDeli
 
           {/* Right actions */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {isOwner && updater?.status === 'downloaded' && (
+              <button
+                type="button"
+                onClick={() => setUpdateModalOpen(true)}
+                title="Actualización lista para instalar"
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#86EFAC] bg-[#DCFCE7] hover:bg-[#BBF7D0] text-[#15803D] text-xs font-semibold cursor-pointer transition whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                <span>v{updater.availableVersion || 'nueva'}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onNavigate('guide')}
@@ -197,6 +253,46 @@ export default function Layout({ activePage, onNavigate, ovenOrders = [], onDeli
       <main className="flex-1 max-w-[1600px] w-full mx-auto px-3 sm:px-4 py-3">
         {children}
       </main>
+
+      <Modal
+        open={updateModalOpen}
+        onClose={() => { if (!installingUpdate) setUpdateModalOpen(false); }}
+        title={`Actualización v${updater?.availableVersion || ''} lista`}
+        subtitle="Backup automático antes de reiniciar"
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-[#44403C] leading-relaxed">
+            La versión <strong>v{updater?.availableVersion}</strong> ya está descargada. StockSys se va a cerrar y volver a abrir en unos segundos.{' '}
+            <strong className="text-[#15803D]">Tus ventas, stock, caja y configuración quedan intactos</strong> (se guarda un backup automático antes de reiniciar).
+          </p>
+
+          {ovenCount > 0 && (
+            <div className="p-2.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E]">
+              Tenés <strong>{ovenCount} {ovenCount === 1 ? 'pedido' : 'pedidos'} en el horno</strong>. No se pierden al reiniciar, pero podés elegir «Más tarde» si estás atendiendo.
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={installingUpdate}
+              onClick={() => setUpdateModalOpen(false)}
+              className="px-3.5 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer"
+            >
+              Más tarde (al cerrar)
+            </button>
+            <button
+              type="button"
+              disabled={installingUpdate}
+              onClick={handleConfirmInstallUpdate}
+              className="px-4 py-2 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {installingUpdate ? 'Reiniciando...' : 'Actualizar y reiniciar'}
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
