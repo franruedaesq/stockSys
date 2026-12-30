@@ -1,0 +1,52 @@
+name: Build Windows Installer (StockSys-Setup.exe)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install server & Electron dependencies
+        run: npm install
+
+      - name: Install client dependencies
+        run: npm --prefix client install
+
+      - name: Run automated tests
+        run: npm test
+
+      - name: Build React client
+        run: npm run build
+
+      - name: Build & Publish Windows Installer (Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win --publish always
+
+      - name: Build Windows Installer (Manual run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: npx electron-builder --win --publish never
+
+      - name: Upload installer artifact (Manual run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: StockSys-Windows-Installer
+          path: release/*.exe

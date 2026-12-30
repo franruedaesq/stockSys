@@ -1,0 +1,314 @@
+import path from 'node:path';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { app, BrowserWindow, Menu } from 'electron';
+import updaterPkg from 'electron-updater';
+import { createBackupSnapshot, getSetting, openDatabase, setSetting } from '../server/db/database.js';
+import { seedDatabase } from '../server/db/seed.js';
+import { createApp } from '../server/app.js';
+
+const { autoUpdater } = updaterPkg;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const isSmoke = process.env.STOCKSYS_ELECTRON_SMOKE === '1';
+
+// Ensure Node's experimental built-in SQLite flag is enabled when required
+app.commandLine.appendSwitch('js-flags', '--experimental-sqlite');
+
+let mainWindow = null;
+let server = null;
+let db = null;
+let dbPath = '';
+let backupsDir = '';
+
+let updaterState = {
+  status: app.isPackaged ? 'idle' : 'dev',
+  version: app.getVersion(),
+  availableVersion: null,
+  percent: 0,
+  message: app.isPackaged
+    ? 'Listo para buscar actualizaciones.'
+    : 'Modo desarrollo (las actualizaciones automáticas se activan en el instalador .exe).'
+};
+
+function updateState(patch) {
+  updaterState = { ...updaterState, ...patch };
+}
+
+function safePreUpdateBackup(reason = 'pre-update') {
+  if (!db || !backupsDir) return null;
+  try {
+    return createBackupSnapshot(db, backupsDir, reason, 10);
+  } catch (err) {
+    console.error('[StockSys Backup Error]', err);
+    return null;
+  }
+}
+
+function configureAutoUpdater() {
+  if (!app.isPackaged) return;
+
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on('checking-for-update', () => {
+    updateState({ status: 'checking', message: 'Buscando nuevas versiones...' });
+  });
+
+  autoUpdater.on('update-available', (info) => {
+    updateState({
+      status: 'downloading',
+      availableVersion: info?.version || null,
+      percent: 0,
+      message: `Descargando versión v${info?.version || ''} en segundo plano...`
+    });
+  });
+
+  autoUpdater.on('update-not-available', () => {
+    updateState({
+      status: 'up-to-date',
+      availableVersion: null,
+      percent: 0,
+      message: `Tenés la última versión (v${app.getVersion()}).`
+    });
+  });
+
+  autoUpdater.on('download-progress', (progress) => {
+    const pct = Math.round(progress?.percent || 0);
+    updateState({
+      status: 'downloading',
+      percent: pct,
+      message: `Descargando v${updaterState.availableVersion || ''} (${pct}%)...`
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    // Always take a fresh SQLite snapshot before applying any update
+    const snap = safePreUpdateBackup('pre-update');
+    const suffix = snap ? ' Backup automático creado.' : '';
+    updateState({
+      status: 'downloaded',
+      availableVersion: info?.version || updaterState.availableVersion,
+      percent: 100,
+      message: `Versión v${info?.version || ''} lista. Se instalará al cerrar StockSys.${suffix}`
+    });
+  });
+
+  autoUpdater.on('error', (err) => {
+    updateState({
+      status: 'error',
+      message: `No se pudo verificar actualizaciones: ${err?.message || 'Sin conexión.'}`
+    });
+  });
+
+  // Check quietly 15s after launch so startup stays instant even offline
+  setTimeout(() => {
+    autoUpdater.checkForUpdates().catch(() => {});
+  }, 15000);
+}
+
+async function checkForUpdates() {
+  if (!app.isPackaged) {
+    updateState({
+      status: 'dev',
+      message: 'Modo desarrollo: compilá e instalá el .exe desde GitHub Releases para probar auto-actualizaciones.'
+    });
+    return updaterState;
+  }
+  try {
+    await autoUpdater.checkForUpdates();
+  } catch (err) {
+    updateState({ status: 'error', message: err?.message || 'No se pudo conectar con GitHub.' });
+  }
+  return updaterState;
+}
+
+function installUpdateNow() {
+  if (updaterState.status !== 'downloaded') {
+    throw new Error('Todavía no hay ninguna actualización descargada.');
+  }
+  safePreUpdateBackup('pre-update');
+  setImmediate(() => {
+    autoUpdater.quitAndInstall(false, true);
+  });
+  return { installing: true };
+}
+
+function listenOnPreferredPort(expressApp, preferredPort = 3456) {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer(expressApp);
+    srv.once('error', (err) => {
+      if (err.code === 'EADDRINUSE' && preferredPort !== 0) {
+        const fallbackSrv = http.createServer(expressApp);
+        fallbackSrv.once('error', reject);
+        fallbackSrv.listen(0, '127.0.0.1', () => resolve(fallbackSrv));
+      } else {
+        reject(err);
+      }
+    });
+    srv.listen(preferredPort, '127.0.0.1', () => resolve(srv));
+  });
+}
+
+function printHtmlSilent(html, deviceName = '') {
+  return new Promise((resolve, reject) => {
+    const printWin = new BrowserWindow({
+      show: false,
+      width: 340,
+      height: 600,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    let settled = false;
+    const done = (err, result) => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (!printWin.isDestroyed()) printWin.destroy();
+      } catch {
+        // Ignore cleanup errors
+      }
+      if (err) reject(err);
+      else resolve(result);
+    };
+
+    const timer = setTimeout(() => done(new Error('Tiempo de espera agotado imprimiendo con driver de Windows.')), 15000);
+
+    printWin.webContents.once('did-finish-load', () => {
+      printWin.webContents.print(
+        {
+          silent: true,
+          printBackground: true,
+          deviceName: deviceName ? String(deviceName).trim() : '',
+          margins: { marginType: 'none' }
+        },
+        (success, failureReason) => {
+          clearTimeout(timer);
+          if (success) {
+            done(null, { sent: true, mode: 'electron_silent', target: deviceName || 'Impresora predeterminada' });
+          } else {
+            done(new Error(`No se pudo imprimir en modo Driver Windows: ${failureReason || 'desconocido'}`));
+          }
+        }
+      );
+    });
+
+    printWin.webContents.once('did-fail-load', (_, __, desc) => {
+      clearTimeout(timer);
+      done(new Error(`Error preparando ticket para imprimir: ${desc}`));
+    });
+
+    printWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  });
+}
+
+function createWindow(port) {
+  const iconPath = path.join(__dirname, '..', 'build', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+  mainWindow = new BrowserWindow({
+    width: 1366,
+    height: 840,
+    minWidth: 960,
+    minHeight: 620,
+    title: 'StockSys',
+    icon: iconPath,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+
+  if (process.platform === 'win32') {
+    Menu.setApplicationMenu(null);
+  }
+
+  mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+async function boot() {
+  const userDataDir = isSmoke
+    ? path.join(app.getPath('temp'), `stocksys-electron-smoke-${Date.now()}`)
+    : app.getPath('userData');
+
+  dbPath = path.join(userDataDir, 'stocksys.db');
+  backupsDir = path.join(userDataDir, 'backups');
+
+  db = openDatabase(dbPath);
+  seedDatabase(db);
+
+  // Automatic backup whenever app version changes after an update
+  const currentVersion = app.getVersion();
+  const lastVersion = getSetting(db, 'last_app_version', null);
+  if (lastVersion && lastVersion !== currentVersion) {
+    safePreUpdateBackup(`from-${lastVersion}`);
+  }
+  setSetting(db, 'last_app_version', currentVersion);
+
+  const expressApp = createApp(db, {
+    isDesktop: true,
+    appVersion: currentVersion,
+    dbPath,
+    backupsDir,
+    getUpdateStatus: () => updaterState,
+    checkForUpdates,
+    installUpdateNow,
+    printHtmlSilent
+  });
+
+  server = await listenOnPreferredPort(expressApp, isSmoke ? 0 : 3456);
+  const { port } = server.address();
+
+  if (isSmoke) {
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+    const data = await res.json();
+    const snap = safePreUpdateBackup('smoke');
+    console.log('ELECTRON_SMOKE_OK', JSON.stringify({ health: data, dbPath, backupBytes: snap?.bytes || 0 }));
+    if (!data.ok || !data.desktop || !snap?.bytes) {
+      throw new Error('Smoke check failed inside Electron');
+    }
+    server.close();
+    db.close();
+    app.quit();
+    return;
+  }
+
+  createWindow(port);
+  configureAutoUpdater();
+}
+
+const gotLock = isSmoke ? true : app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    boot().catch((err) => {
+      console.error('[StockSys Electron Boot Error]', err);
+      app.exit(1);
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (server) {
+      try { server.close(); } catch { /* ignore */ }
+    }
+    if (db) {
+      try { db.close(); } catch { /* ignore */ }
+    }
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}
