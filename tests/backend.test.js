@@ -1,0 +1,669 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { createBackupSnapshot, getSchemaVersion, openDatabase, localDateString } from '../server/db/database.js';
+import { DatabaseSync } from 'node:sqlite';
+import { seedDatabase } from '../server/db/seed.js';
+import { clearAllSessions } from '../server/middleware/auth.js';
+import { createApp } from '../server/app.js';
+import {
+  buildCalibrationTicket,
+  buildCashCloseTicket,
+  buildCustomerTicket,
+  buildCutTestTicket,
+  buildKitchenTicket,
+  buildPrintableHtml,
+  buildTestTicket
+} from '../server/services/escpos.js';
+
+async function startTestServer(runtime = {}) {
+  clearAllSessions();
+  const db = openDatabase(':memory:');
+  seedDatabase(db);
+  const app = createApp(db, runtime);
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function req(path, { method = 'GET', token = '', body } = {}) {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {})
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    const contentType = res.headers.get('content-type') || '';
+    const data = contentType.includes('application/json') ? await res.json() : await res.text();
+    return { status: res.status, data, headers: res.headers };
+  }
+
+  return {
+    db,
+    baseUrl,
+    req,
+    close: () => new Promise((resolve) => server.close(resolve))
+  };
+}
+
+test('seed creates 22 menu products with correct prices and PIN auth enforces roles', async () => {
+  const { req, close } = await startTestServer();
+  try {
+    const health = await req('/api/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.data.ok, true);
+
+    const ownerLogin = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+    assert.equal(ownerLogin.status, 200);
+    assert.equal(ownerLogin.data.user.role, 'owner');
+    const ownerToken = ownerLogin.data.token;
+
+    const empLogin = await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } });
+    assert.equal(empLogin.status, 200);
+    assert.equal(empLogin.data.user.role, 'employee');
+    const empToken = empLogin.data.token;
+
+    const badLogin = await req('/api/auth/login', { method: 'POST', body: { pin: '9999' } });
+    assert.equal(badLogin.status, 401);
+
+    // Employee blocked from owner-only endpoints and POS config by default
+    const empReports = await req('/api/reports/overview', { token: empToken });
+    assert.equal(empReports.status, 403);
+    assert.equal(empLogin.data.user.canConfigurePos, false);
+
+    const empPosBlocked = await req('/api/settings/pos', {
+      method: 'PUT',
+      token: empToken,
+      body: { cardInputMode: 'input' }
+    });
+    assert.equal(empPosBlocked.status, 403);
+
+    // Owner grants canConfigurePos to Employee -> now allowed to update cardInputMode
+    const grant = await req(`/api/users/${empLogin.data.user.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { canConfigurePos: true }
+    });
+    assert.equal(grant.status, 200);
+    assert.equal(grant.data.canConfigurePos, true);
+
+    const empPosAllowed = await req('/api/settings/pos', {
+      method: 'PUT',
+      token: empToken,
+      body: { cardInputMode: 'input' }
+    });
+    assert.equal(empPosAllowed.status, 200);
+    assert.equal(empPosAllowed.data.cardInputMode, 'input');
+
+    const products = await req('/api/products', { token: ownerToken });
+    assert.equal(products.status, 200);
+    assert.equal(products.data.length, 22);
+
+    const specials = products.data.filter((p) => p.price === 3500).map((p) => p.name).sort();
+    assert.deepEqual(specials, ['Atún', 'Calamar', 'Árabe']);
+    assert.equal(products.data.filter((p) => p.price === 2800).length, 19);
+  } finally {
+    await close();
+  }
+});
+
+test('full POS, stock (dozen/waste/adjust), cash session, cancellation, and monthly report flow', async () => {
+  const { baseUrl, req, close } = await startTestServer();
+  try {
+    const { data: { token } } = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+    const { data: products } = await req('/api/products', { token });
+    const criolla = products.find((p) => p.code === 'CR');
+    const arabe = products.find((p) => p.code === 'AR');
+    assert.equal(criolla.stock, 24);
+    assert.equal(arabe.stock, 12);
+
+    // Open cash session with $10.000
+    const opened = await req('/api/cash/open', { method: 'POST', token, body: { openingCash: 10000 } });
+    assert.equal(opened.status, 201);
+
+    // Stock in by dozen: 5 doc = 60 u. on Carne Criolla (24 -> 84)
+    const stockIn = await req('/api/stock/in', {
+      method: 'POST',
+      token,
+      body: { productId: criolla.id, qty: 5, unitMode: 'dozen', reason: 'Producción mañana' }
+    });
+    assert.equal(stockIn.status, 201);
+    assert.equal(stockIn.data.results[0].added, 60);
+    assert.equal(stockIn.data.results[0].stockAfter, 84);
+
+    // Register waste: 2 u. Carne Criolla (84 -> 82)
+    const waste = await req('/api/stock/waste', {
+      method: 'POST',
+      token,
+      body: { productId: criolla.id, qty: 2, reason: 'Quemada' }
+    });
+    assert.equal(waste.status, 201);
+    assert.equal(waste.data.result.stockAfter, 82);
+
+    // Sale #1: 4x Criolla ($11.200) + 2x Árabe ($7.000) = $18.200 cash paid $20.000 (change $1.800)
+    const sale1 = await req('/api/orders', {
+      method: 'POST',
+      token,
+      body: {
+        items: [
+          { productId: criolla.id, qty: 4 },
+          { productId: arabe.id, qty: 2 }
+        ],
+        cooking: 'Horneadas',
+        note: 'Separar picantes',
+        paymentMethod: 'Efectivo',
+        cashPaid: 20000,
+        skipPrint: true
+      }
+    });
+    assert.equal(sale1.status, 201);
+    assert.equal(sale1.data.order.total, 18200);
+    assert.equal(sale1.data.order.change_amount, 1800);
+    assert.equal(sale1.data.order.status, 'in_oven');
+
+    // Sale #2: 3x Criolla ($8.400) via Transferencia / QR (will be cancelled)
+    const sale2 = await req('/api/orders', {
+      method: 'POST',
+      token,
+      body: {
+        items: [{ productId: criolla.id, qty: 3 }],
+        paymentMethod: 'Transferencia / QR',
+        skipPrint: true
+      }
+    });
+    assert.equal(sale2.status, 201);
+
+    // Cancel sale #2 -> returns 3x Criolla to stock
+    const cancelled = await req(`/api/orders/${sale2.data.order.id}/cancel`, {
+      method: 'POST',
+      token,
+      body: { reason: 'Cliente canceló' }
+    });
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.data.order.status, 'cancelled');
+
+    // Expense: $2.000 insumos
+    const exp = await req('/api/cash/expenses', {
+      method: 'POST',
+      token,
+      body: { amount: 2000, category: 'insumos', description: 'Servilletas' }
+    });
+    assert.equal(exp.status, 201);
+    // Expected cash = 10000 + 18200 - 2000 = 26200
+    assert.equal(exp.data.session.expectedCash, 26200);
+
+    // Close cash session with $26.000 -> difference = -$200
+    const closed = await req('/api/cash/close', {
+      method: 'POST',
+      token,
+      body: { countedCash: 26000 }
+    });
+    assert.equal(closed.status, 200);
+    assert.equal(closed.data.session.difference, -200);
+
+    // Physical adjust on Criolla: currently 82 - 4 - 3 + 3 = 78, set to 77 (-1)
+    const adj = await req('/api/stock/adjust', {
+      method: 'POST',
+      token,
+      body: { productId: criolla.id, countedStock: 77 }
+    });
+    assert.equal(adj.status, 201);
+    assert.equal(adj.data.result.delta, -1);
+
+    // Report check: opening(0) + entries(24+60=84) - sales(4+3=7) - waste(2) + adj(-1) + returns(3) = 77
+    const today = localDateString();
+    const report = await req(`/api/reports/overview?from=${today}&to=${today}`, { token });
+    assert.equal(report.status, 200);
+    const crBal = report.data.stockBalance.find((r) => r.code === 'CR');
+    assert.equal(crBal.entries, 84);
+    assert.equal(crBal.sales, 7);
+    assert.equal(crBal.waste, 2);
+    assert.equal(crBal.adjustments, -1);
+    assert.equal(crBal.returns, 3);
+    assert.equal(crBal.closing, 77);
+    assert.equal(crBal.currentStock, 77);
+
+    // CSV export includes UTF-8 BOM (verified on raw bytes, since fetch().text() strips BOM) and semicolons
+    const csvRes = await fetch(`${baseUrl}/api/reports/export/stock.csv?from=${today}&to=${today}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    assert.equal(csvRes.status, 200);
+    const rawCsv = Buffer.from(await csvRes.arrayBuffer());
+    assert.deepEqual([...rawCsv.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+    assert.ok(rawCsv.subarray(3).toString('utf8').startsWith('Codigo;Variedad;'));
+
+    // POS visibility validation rejects hiding both keyboard and cards
+    const badPos = await req('/api/settings/pos', {
+      method: 'PUT',
+      token,
+      body: { showKeyboardBlock: false, showCardsBlock: false }
+    });
+    assert.equal(badPos.status, 400);
+
+    // Valid POS toggle saves cleanly
+    const okPos = await req('/api/settings/pos', {
+      method: 'PUT',
+      token,
+      body: { showKeyboardBlock: true, showCardsBlock: false, showCodeGuideBlock: false, confirmHighQtyThreshold: 18 }
+    });
+    assert.equal(okPos.status, 200);
+    assert.equal(okPos.data.showCardsBlock, false);
+    assert.equal(okPos.data.confirmHighQtyThreshold, 18);
+
+    // Shop name, multiline headerText, and multiline footerMessage persist & expose public name
+    const savedShop = await req('/api/settings/shop', {
+      method: 'PUT',
+      token,
+      body: {
+        name: 'Don Pedro Empanadas',
+        headerText: 'Artesanales al horno\nDelivery propio',
+        footerMessage: 'Gracias por elegirnos\nSeguinos en @donpedro'
+      }
+    });
+    assert.equal(savedShop.status, 200);
+    assert.equal(savedShop.data.name, 'Don Pedro Empanadas');
+    assert.equal(savedShop.data.headerText, 'Artesanales al horno\nDelivery propio');
+    assert.equal(savedShop.data.footerMessage, 'Gracias por elegirnos\nSeguinos en @donpedro');
+
+    const pubShop = await req('/api/shop/public');
+    assert.equal(pubShop.status, 200);
+    assert.equal(pubShop.data.name, 'Don Pedro Empanadas');
+  } finally {
+    await close();
+  }
+});
+
+test('ESC/POS generator builds valid 80mm buffers with init, double-size, accents, and auto-cut', () => {
+  const order = {
+    order_number: 106,
+    created_at: '2026-12-30 20:42:00',
+    cooking: 'Horneadas',
+    customer_name: 'Martín',
+    note: 'Separar picantes',
+    payment_method: 'Efectivo',
+    cash_paid: 30000,
+    change_amount: 3400,
+    subtotal: 26600,
+    discount: 0,
+    total: 26600,
+    items: [
+      { qty: 4, product_name: 'Carne Criolla', subtotal: 11200 },
+      { qty: 2, product_name: 'Árabe', subtotal: 7000 }
+    ]
+  };
+
+  const kitchen = buildKitchenTicket(
+    order,
+    { autoCut: true, kitchenOptions: { showShopName: true } },
+    { name: 'Don Pedro Empanadas' }
+  );
+  const customer = buildCustomerTicket(
+    order,
+    {
+      name: 'Don Pedro Empanadas',
+      headerText: 'Artesanales al horno\nAbierto todos los dias',
+      footerMessage: 'Gracias por venir\nVuelva pronto'
+    },
+    { autoCut: true, customerOptions: { showHeader: true, showFooter: true } }
+  );
+  const testBuf = buildTestTicket({ name: 'StockSys' }, { mode: 'lan', autoCut: true });
+
+  for (const buf of [kitchen, customer, testBuf]) {
+    // Starts with ESC @ (0x1B 0x40)
+    assert.equal(buf[0], 0x1b);
+    assert.equal(buf[1], 0x40);
+    // Contains partial cut GS V 66 0 (0x1D 0x56 0x42 0x00)
+    assert.ok(buf.includes(Buffer.from([0x1d, 0x56, 0x42, 0x00])));
+  }
+
+  // Kitchen uses double-size command GS ! 0x11 and optional shop name
+  assert.ok(kitchen.includes(Buffer.from([0x1d, 0x21, 0x11])));
+  assert.ok(kitchen.includes(Buffer.from('DON PEDRO EMPANADAS')));
+  // Kitchen contains note text
+  assert.ok(kitchen.includes(Buffer.from('SEPARAR PICANTES')));
+  // Customer contains shop name, header lines, footer lines, TOTAL and non-fiscal label
+  assert.ok(customer.includes(Buffer.from('DON PEDRO EMPANADAS')));
+  assert.ok(customer.includes(Buffer.from('Artesanales al horno')));
+  assert.ok(customer.includes(Buffer.from('Abierto todos los dias')));
+  assert.ok(customer.includes(Buffer.from('Gracias por venir')));
+  assert.ok(customer.includes(Buffer.from('Vuelva pronto')));
+  assert.ok(customer.includes(Buffer.from('COMPROBANTE NO FISCAL')));
+  assert.ok(customer.includes(Buffer.from('TOTAL')));
+});
+
+test('system info endpoint and rotating backup snapshot work cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-bak-test-'));
+  const { db, req, close } = await startTestServer();
+  try {
+    const { data: { token } } = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+
+    const info = await req('/api/system/info', { token });
+    assert.equal(info.status, 200);
+    assert.equal(info.data.version, '1.0.0');
+    assert.equal(info.data.updater.status, 'web');
+
+    // Create 4 snapshots with maxKeep = 2 and verify rotation keeps only 2
+    for (let i = 0; i < 4; i++) {
+      const snap = createBackupSnapshot(db, tmpDir, 'pre-update', 2);
+      assert.ok(snap.bytes > 4096);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const remaining = fs.readdirSync(tmpDir).filter((f) => f.startsWith('stocksys-pre-update-') && f.endsWith('.db'));
+    assert.equal(remaining.length, 2);
+  } finally {
+    await close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('printer calibration ticket, cut modes, 42/48 cols, codePages, and electron_silent fallback', async () => {
+  // Calibration ticket includes all 3 CodePage switches + 48-char ruler
+  const cal = buildCalibrationTicket({ cutMode: 'gs_v_66' });
+  assert.ok(cal.includes(Buffer.from([0x1b, 0x74, 19]))); // cp858
+  assert.ok(cal.includes(Buffer.from([0x1b, 0x74, 2])));  // cp850
+  assert.ok(cal.includes(Buffer.from([0x1b, 0x74, 16]))); // wpc1252
+  assert.ok(cal.includes(Buffer.from('123456789012345678901234567890123456789012345678')));
+
+  // Cut modes
+  assert.ok(buildCutTestTicket('gs_v_66').includes(Buffer.from([0x1d, 0x56, 66, 0])));
+  assert.ok(buildCutTestTicket('gs_v_1').includes(Buffer.from([0x1d, 0x56, 1])));
+  assert.ok(buildCutTestTicket('esc_i').includes(Buffer.from([0x1b, 0x69])));
+  assert.ok(!buildCutTestTicket('none').includes(Buffer.from([0x1d, 0x56])));
+
+  // 42-col divider check & ASCII mode strips accents
+  const ascii42 = buildTestTicket({ name: 'Empanadas' }, { columns: 42, codePage: 'ascii', cutMode: 'esc_i' });
+  assert.ok(ascii42.includes(Buffer.from('='.repeat(42))));
+  assert.ok(!ascii42.includes(Buffer.from('='.repeat(48))));
+  assert.ok(!ascii42.includes(Buffer.from([0x1b, 0x74]))); // ascii omits ESC t
+
+  // HTML 80mm escapes special chars & keeps Spanish accents
+  const html = buildPrintableHtml({
+    order_number: 55,
+    created_at: '2026-12-30 21:00:00',
+    cooking: 'Horneadas',
+    customer_name: 'José <VIP>',
+    note: 'Sin picante',
+    payment_method: 'Efectivo',
+    total: 3500,
+    items: [{ qty: 1, product_name: 'Árabe', subtotal: 3500 }]
+  }, { name: 'La Paisanita', headerText: 'Header', footerMessage: 'Footer' }, {}, 'customer');
+  assert.ok(html.includes('Árabe'));
+  assert.ok(html.includes('José &lt;VIP&gt;'));
+  assert.ok(html.includes('80mm auto'));
+
+  // API persistence + mocked electron_silent print
+  let silentCalls = 0;
+  const { req, close } = await startTestServer({
+    printHtmlSilent: async (docHtml, deviceName) => {
+      silentCalls += 1;
+      assert.ok(docHtml.includes('<!DOCTYPE html>'));
+      return { sent: true, mode: 'electron_silent', target: deviceName || 'Predeterminada' };
+    }
+  });
+  try {
+    const { data: { token } } = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+
+    const saved = await req('/api/printer/config', {
+      method: 'PUT',
+      token,
+      body: { mode: 'electron_silent', columns: 42, codePage: 'wpc1252', cutMode: 'esc_i', usbPrinterName: 'POS80' }
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.data.mode, 'electron_silent');
+    assert.equal(saved.data.columns, 42);
+    assert.equal(saved.data.codePage, 'wpc1252');
+    assert.equal(saved.data.cutMode, 'esc_i');
+    assert.equal(saved.data.hasSilentPrint, true);
+
+    const calRes = await req('/api/printer/calibrate', {
+      method: 'POST',
+      token,
+      body: { mode: 'electron_silent', usbPrinterName: 'POS80' }
+    });
+    assert.equal(calRes.status, 200);
+    assert.equal(calRes.data.result.sent, true);
+    assert.equal(calRes.data.result.mode, 'electron_silent');
+    assert.equal(silentCalls, 1);
+
+    const prevCal = await req('/api/printer/calibrate', {
+      method: 'POST',
+      token,
+      body: { mode: 'preview' }
+    });
+    assert.equal(prevCal.status, 200);
+    assert.equal(prevCal.data.result.sent, false);
+  } finally {
+    await close();
+  }
+});
+
+test('SQLite migration v1 -> v2 preserves existing data, creates backup, and sets user_version = 2', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-mig-test-'));
+  const dbFile = path.join(tmpDir, 'legacy.db');
+  try {
+    // Build a minimal v1 database with existing product & movement
+    const raw = new DatabaseSync(dbFile);
+    raw.exec(`
+      CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL, pin_hash TEXT NOT NULL, can_manage_stock INTEGER NOT NULL DEFAULT 1, can_cancel_orders INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, color_hex TEXT NOT NULL DEFAULT '#DC2626', bg_hex TEXT NOT NULL DEFAULT '#FEF2F2', border_hex TEXT NOT NULL DEFAULT '#FECACA', sort_order INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+      CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER NOT NULL, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', price INTEGER NOT NULL, stock INTEGER NOT NULL DEFAULT 0, low_stock_threshold INTEGER NOT NULL DEFAULT 5, track_stock INTEGER NOT NULL DEFAULT 1, is_best_seller INTEGER NOT NULL DEFAULT 0, aliases_json TEXT NOT NULL DEFAULT '[]', sort_order INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE stock_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL, user_id INTEGER, order_id INTEGER, type TEXT NOT NULL CHECK (type IN ('in','sale','waste','adjustment','cancel_return')), qty_delta INTEGER NOT NULL, unit_mode TEXT NOT NULL DEFAULT 'unit' CHECK (unit_mode IN ('unit','dozen')), raw_qty INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', stock_after INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, product_id INTEGER NOT NULL, product_name TEXT NOT NULL, product_code TEXT NOT NULL, unit_price INTEGER NOT NULL, qty INTEGER NOT NULL, subtotal INTEGER NOT NULL);
+      INSERT INTO categories (name, slug) VALUES ('Carnes', 'carnes'), ('Bebidas', 'bebidas');
+      INSERT INTO products (category_id, code, name, price, stock) VALUES (1, 'CR', 'Carne Criolla', 2800, 30), (2, 'CO', 'Coca 500', 2000, 10);
+      INSERT INTO stock_movements (product_id, type, qty_delta, unit_mode, raw_qty, reason, stock_after) VALUES (1, 'in', 30, 'unit', 30, 'Inicial', 30);
+      PRAGMA user_version = 1;
+    `);
+    raw.close();
+
+    // Open with openDatabase -> triggers v1 -> v2 migration + backup
+    const migrated = openDatabase(dbFile);
+    assert.equal(getSchemaVersion(migrated), 2);
+    const prods = migrated.prepare('SELECT code, stock, is_consignment, uses_freezer FROM products ORDER BY id').all();
+    assert.equal(prods.length, 2);
+    assert.equal(prods[0].stock, 30);
+    assert.equal(prods[0].is_consignment, 1);
+    assert.equal(prods[1].is_consignment, 0);
+    assert.equal(prods[1].uses_freezer, 0);
+
+    const movs = migrated.prepare('SELECT qty_delta, units_per_box_used FROM stock_movements').all();
+    assert.equal(movs.length, 1);
+    assert.equal(movs[0].qty_delta, 30);
+    assert.equal(movs[0].units_per_box_used, 1);
+
+    // Pre-migration backup exists
+    const backups = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v2'));
+    assert.equal(backups.length, 1);
+    migrated.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('boxes intake, audit, remito parser, AI prompt, reorder, negative stock, consignment/freezer reports, blind close, and catalog clone', async () => {
+  const { baseUrl, req, close } = await startTestServer();
+  try {
+    const ownerLogin = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+    const ownerToken = ownerLogin.data.token;
+    const empLogin = await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } });
+    const empToken = empLogin.data.token;
+
+    const { data: products } = await req('/api/products', { token: ownerToken });
+    const criolla = products.find((p) => p.code === 'CR');
+    const humita = products.find((p) => p.code === 'HU');
+
+    // Box templates seeded
+    const tpls = await req('/api/box-templates', { token: ownerToken });
+    assert.equal(tpls.status, 200);
+    assert.ok(tpls.data.length >= 1);
+
+    // Box intake with custom unitsPerBox override (2 boxes x 50 u. = 100 u.)
+    const boxIn = await req('/api/stock/in', {
+      method: 'POST',
+      token: ownerToken,
+      body: { productId: criolla.id, qty: 2, unitMode: 'box', unitsPerBox: 50, reason: 'Remito #10' }
+    });
+    assert.equal(boxIn.status, 201);
+    assert.equal(boxIn.data.results[0].added, 100);
+    assert.equal(boxIn.data.results[0].unitsPerBoxUsed, 50);
+    assert.equal(boxIn.data.results[0].stockAfter, 124);
+
+    // Parse remito draft: JSON, CSV, and free text
+    const jsonDraft = await req('/api/stock/parse-remito', {
+      method: 'POST',
+      token: ownerToken,
+      body: { text: '```json\n{"items":[{"code":"CR","qty":2,"unitMode":"box"},{"code":"HU","qty":3,"unitMode":"dozen"}]}\n```' }
+    });
+    assert.equal(jsonDraft.status, 200);
+    assert.equal(jsonDraft.data.format, 'json');
+    assert.equal(jsonDraft.data.lines.length, 2);
+    assert.equal(jsonDraft.data.lines[0].totalUnits, 96);
+    assert.equal(jsonDraft.data.lines[1].totalUnits, 36);
+
+    const textDraft = await req('/api/stock/parse-remito', {
+      method: 'POST',
+      token: ownerToken,
+      body: { text: '2c cri\n3d humita' }
+    });
+    assert.equal(textDraft.status, 200);
+    assert.equal(textDraft.data.lines.length, 2);
+    assert.equal(textDraft.data.lines[0].productCode, 'CR');
+    assert.equal(textDraft.data.lines[1].productCode, 'HU');
+
+    // AI Prompt
+    const promptRes = await req('/api/stock/ai-prompt?mode=intake', { token: ownerToken });
+    assert.equal(promptRes.status, 200);
+    assert.ok(promptRes.data.prompt.includes('CR | Carne Criolla'));
+
+    // Set franchiseCost = 1500 & targetStock = 200 on Criolla via bulk cost + product patch
+    const bulkCost = await req('/api/products/bulk-price', {
+      method: 'POST',
+      token: ownerToken,
+      body: { targetField: 'franchise_cost', mode: 'fixed', value: 1500 }
+    });
+    assert.equal(bulkCost.status, 200);
+    await req(`/api/products/${criolla.id}`, { method: 'PATCH', token: ownerToken, body: { targetStock: 200 } });
+
+    // Create order #1 (2x Criolla @ cost 1500)
+    const o1 = await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: criolla.id, qty: 2 }], paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(o1.status, 201);
+    assert.equal(o1.data.order.items[0].unit_cost, 1500);
+
+    // Raise franchiseCost to 2000 AFTER sale #1 -> order #1 historical unit_cost MUST stay 1500!
+    await req(`/api/products/${criolla.id}`, { method: 'PATCH', token: ownerToken, body: { franchiseCost: 2000 } });
+
+    // Create a drink (not consignment, not freezer) and sell 1
+    const cats = await req('/api/categories', { token: ownerToken });
+    const drinkCat = cats.data.find((c) => c.slug === 'bebidas');
+    const drink = await req('/api/products', {
+      method: 'POST',
+      token: ownerToken,
+      body: { categoryId: drinkCat.id, code: 'AG', name: 'Agua 500', price: 1500, trackStock: false }
+    });
+    assert.equal(drink.status, 201);
+    assert.equal(drink.data.isConsignment, false);
+    assert.equal(drink.data.usesFreezer, false);
+
+    // Bulk freezer audit on Humita: 1 box (48) + 5 loose = 53
+    const auditRes = await req('/api/stock/audit', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: humita.id, boxes: 1, loose: 5 }] }
+    });
+    assert.equal(auditRes.status, 201);
+    assert.equal(auditRes.data.results[0].stockAfter, 53);
+
+    // Reorder suggestion includes Criolla (stock 122 < target 200 -> 78 shortage -> 2 boxes)
+    const reorder = await req('/api/stock/reorder-suggestion', { token: ownerToken });
+    assert.equal(reorder.status, 200);
+    const crReo = reorder.data.items.find((i) => i.code === 'CR');
+    assert.equal(crReo.suggestedBoxes, 2);
+    assert.ok(reorder.data.whatsappText.includes('Carne Criolla'));
+
+    // Reports: Consignación uses historical cost (2 * 1500 = 3000, NOT 4000!) & excludes Agua
+    const today = localDateString();
+    const rep = await req(`/api/reports/overview?from=${today}&to=${today}`, { token: ownerToken });
+    assert.equal(rep.status, 200);
+    const crCons = rep.data.consignment.items.find((i) => i.code === 'CR');
+    assert.equal(crCons.netSoldUnits, 2);
+    assert.equal(crCons.franchiseDue, 3000);
+    assert.equal(crCons.localProfit, 2600);
+    assert.equal(rep.data.consignment.items.some((i) => i.code === 'AG'), false);
+    assert.equal(rep.data.freezerRotation.items.some((i) => i.code === 'AG'), false);
+
+    // Consignación CSV export BOM check
+    const csvRes = await fetch(`${baseUrl}/api/reports/export/consignment.csv?from=${today}&to=${today}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` }
+    });
+    assert.equal(csvRes.status, 200);
+    const rawCsv = Buffer.from(await csvRes.arrayBuffer());
+    assert.deepEqual([...rawCsv.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+
+    // allowNegativeStock: blocked by default, allowed when enabled
+    await req(`/api/products/${criolla.id}`, { method: 'PATCH', token: ownerToken, body: { stock: 0 } });
+    await req('/api/stock/adjust', { method: 'POST', token: ownerToken, body: { productId: criolla.id, countedStock: 0 } });
+    const blockedSale = await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: criolla.id, qty: 2 }], paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(blockedSale.status, 409);
+
+    await req('/api/settings/pos', { method: 'PUT', token: ownerToken, body: { allowNegativeStock: true, blindCashClose: true } });
+    const negSale = await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: criolla.id, qty: 2 }], paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(negSale.status, 201);
+    const stockSum = await req('/api/stock/summary', { token: ownerToken });
+    assert.equal(stockSum.data.negativeCount, 1);
+
+    // Blind Cash Close: employee cannot see expectedCash / salesByMethod / difference
+    await req('/api/cash/open', { method: 'POST', token: empToken, body: { openingCash: 5000 } });
+    const empCur = await req('/api/cash/current', { token: empToken });
+    assert.equal(empCur.data.session.blindMode, true);
+    assert.equal(empCur.data.session.expectedCash, null);
+    assert.equal(empCur.data.session.salesByMethod, null);
+
+    const empClose = await req('/api/cash/close', { method: 'POST', token: empToken, body: { countedCash: 4500 } });
+    assert.equal(empClose.data.session.blindMode, true);
+    assert.equal(empClose.data.session.difference, null);
+
+    const ownerHist = await req('/api/cash/history', { token: ownerToken });
+    assert.equal(ownerHist.data[0].blindMode, false);
+    assert.equal(ownerHist.data[0].expectedCash, 5000);
+    assert.equal(ownerHist.data[0].difference, -500);
+
+    // 80mm cash close ticket buffer
+    const closeBuf = buildCashCloseTicket(ownerHist.data[0], { name: 'La Paisanita' }, { autoCut: true });
+    assert.equal(closeBuf[0], 0x1b);
+    assert.equal(closeBuf[1], 0x40);
+    assert.ok(closeBuf.includes(Buffer.from('CIERRE DE CAJA')));
+
+    // Catalog export & import preserves existing stock
+    const exported = await req('/api/catalog/export', { token: ownerToken });
+    assert.equal(exported.status, 200);
+    assert.equal(exported.data.format, 'stocksys-catalog-v2');
+    const imported = await req('/api/catalog/import', {
+      method: 'POST',
+      token: ownerToken,
+      body: exported.data
+    });
+    assert.equal(imported.status, 200);
+    assert.ok(imported.data.productsUpdated >= 22);
+    const afterImp = await req('/api/products', { token: ownerToken });
+    assert.equal(afterImp.data.find((p) => p.code === 'CR').stock, -2);
+  } finally {
+    await close();
+  }
+});
