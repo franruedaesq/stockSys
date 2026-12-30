@@ -35,6 +35,7 @@ function calcUnits(row) {
 export default function StockIntakeModal({ open, onClose, products = [], boxTemplates = [], preselectProduct = null, onSaved }) {
   const { settings } = useSettings();
   const barcodeEnabled = Boolean(settings?.pos?.enableBarcodeScanner);
+  const supplierLedgerEnabled = Boolean(settings?.pos?.enableSupplierLedger);
   const { showToast } = useToast();
   const [sourceTab, setSourceTab] = useState('quick'); // 'quick' | 'templates' | 'import' | 'ai'
   const [barcodeMode, setBarcodeMode] = useState(false);
@@ -48,6 +49,8 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
   const [remitoNumber, setRemitoNumber] = useState('');
   const [supplier, setSupplier] = useState('');
   const [remitoDate, setRemitoDate] = useState(todayISO());
+  const [receiptTotal, setReceiptTotal] = useState('');
+  const [paymentStatus, setPaymentStatus] = useState('paid');
   const [reason, setReason] = useState('Remito / Ingreso');
   const [note, setNote] = useState('');
   const quickRef = useRef(null);
@@ -78,6 +81,8 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
     setRemitoNumber('');
     setSupplier('');
     setRemitoDate(todayISO());
+    setReceiptTotal('');
+    setPaymentStatus('paid');
     setReason('Remito / Ingreso');
     setNote('');
     setSourceTab('quick');
@@ -260,6 +265,8 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
           remitoNumber: remitoNumber.trim(),
           supplier: supplier.trim(),
           remitoDate,
+          receiptTotal: supplierLedgerEnabled ? (Number(receiptTotal) || 0) : 0,
+          paymentStatus: supplierLedgerEnabled ? paymentStatus : 'paid',
           reason,
           note,
           items: validRows.map((r) => {
@@ -572,6 +579,26 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
             className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
           />
         </div>
+        {supplierLedgerEnabled && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="number"
+              min="0"
+              placeholder="Total del remito $ (opc.)"
+              value={receiptTotal}
+              onChange={(e) => setReceiptTotal(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums"
+            />
+            <select
+              value={paymentStatus}
+              onChange={(e) => setPaymentStatus(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]"
+            >
+              <option value="paid">Pagado</option>
+              <option value="pending">Pendiente de pago</option>
+            </select>
+          </div>
+        )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <input
             type="text"

@@ -7,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..', '..');
 export const DEFAULT_DB_PATH = path.join(ROOT_DIR, 'data', 'stocksys.db');
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export function roundQty(n) {
   return Math.round(Number(n || 0) * 1000) / 1000;
@@ -572,10 +572,133 @@ export function migrate(db, dbPath = ':memory:') {
         }
 
         db.exec('PRAGMA user_version = 3;');
+        version = 3;
       });
     } finally {
       if (fkOn) db.exec('PRAGMA foreign_keys = ON;');
     }
+  }
+
+  // Version 4: scheduled_orders, day_events, customers, stock_receipts, combos, fiscal_invoices
+  if (version < 4) {
+    if (!isMemory && hadData) {
+      createBackupSnapshot(db, path.join(path.dirname(dbPath), 'backups'), 'pre-migrate-v4', 10);
+    }
+
+    runInTransaction(db, () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scheduled_orders (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          customer_name TEXT NOT NULL DEFAULT '',
+          customer_phone TEXT NOT NULL DEFAULT '',
+          pickup_date TEXT NOT NULL,
+          pickup_time TEXT NOT NULL,
+          cooking TEXT NOT NULL DEFAULT 'Horneadas' CHECK (cooking IN ('Horneadas', 'Crudas')),
+          note TEXT NOT NULL DEFAULT '',
+          items_json TEXT NOT NULL DEFAULT '[]',
+          total INTEGER NOT NULL DEFAULT 0,
+          payment_status TEXT NOT NULL DEFAULT 'pending' CHECK (payment_status IN ('paid', 'pending')),
+          payment_method TEXT NOT NULL DEFAULT 'Efectivo',
+          status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'sent_to_oven', 'cancelled')),
+          order_id INTEGER,
+          user_id INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+
+        CREATE TABLE IF NOT EXISTS day_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_date TEXT NOT NULL,
+          tag TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          user_id INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+          UNIQUE(event_date, tag)
+        );
+
+        CREATE TABLE IF NOT EXISTS customers (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          phone TEXT NOT NULL DEFAULT '',
+          address TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          stamps_count INTEGER NOT NULL DEFAULT 0,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+
+        CREATE TABLE IF NOT EXISTS stock_receipts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          remito_number TEXT NOT NULL DEFAULT '',
+          supplier TEXT NOT NULL DEFAULT '',
+          remito_date TEXT NOT NULL DEFAULT '',
+          total_amount INTEGER NOT NULL DEFAULT 0,
+          payment_status TEXT NOT NULL DEFAULT 'paid' CHECK (payment_status IN ('paid', 'pending')),
+          paid_at TEXT,
+          note TEXT NOT NULL DEFAULT '',
+          user_id INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+
+        CREATE TABLE IF NOT EXISTS combos (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          code TEXT NOT NULL UNIQUE,
+          price INTEGER NOT NULL CHECK (price >= 0),
+          description TEXT NOT NULL DEFAULT '',
+          special_surcharge INTEGER NOT NULL DEFAULT 0,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+
+        CREATE TABLE IF NOT EXISTS combo_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          combo_id INTEGER NOT NULL,
+          product_id INTEGER,
+          category_id INTEGER,
+          qty REAL NOT NULL CHECK (qty > 0),
+          FOREIGN KEY (combo_id) REFERENCES combos(id) ON DELETE CASCADE,
+          FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS fiscal_invoices (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          order_id INTEGER NOT NULL,
+          invoice_type TEXT NOT NULL DEFAULT 'C',
+          point_of_sale INTEGER NOT NULL DEFAULT 1,
+          invoice_number INTEGER NOT NULL DEFAULT 0,
+          customer_doc_type TEXT NOT NULL DEFAULT 'CF',
+          customer_doc_number TEXT NOT NULL DEFAULT '',
+          cae TEXT NOT NULL DEFAULT '',
+          cae_due_date TEXT NOT NULL DEFAULT '',
+          qr_payload TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          raw_response_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+          FOREIGN KEY (order_id) REFERENCES orders(id)
+        );
+      `);
+
+      const ordCols = new Set(db.prepare('PRAGMA table_info(orders)').all().map((c) => c.name));
+      if (!ordCols.has('customer_id')) {
+        db.exec('ALTER TABLE orders ADD COLUMN customer_id INTEGER;');
+      }
+
+      const smCols = new Set(db.prepare('PRAGMA table_info(stock_movements)').all().map((c) => c.name));
+      if (!smCols.has('receipt_id')) {
+        db.exec('ALTER TABLE stock_movements ADD COLUMN receipt_id INTEGER;');
+      }
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_scheduled_orders_date ON scheduled_orders(status, pickup_date, pickup_time);
+        CREATE INDEX IF NOT EXISTS idx_day_events_date ON day_events(event_date);
+        CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
+        CREATE INDEX IF NOT EXISTS idx_stock_receipts_status ON stock_receipts(payment_status, supplier);
+        CREATE INDEX IF NOT EXISTS idx_fiscal_invoices_order ON fiscal_invoices(order_id);
+        CREATE INDEX IF NOT EXISTS idx_combo_items_combo ON combo_items(combo_id);
+      `);
+
+      db.exec('PRAGMA user_version = 4;');
+    });
   }
 }
 
@@ -631,7 +754,37 @@ export function localTimestamp(date = new Date()) {
   return `${localDateString(date)} ${hh}:${mm}:${ss}`;
 }
 
-export function createBackupSnapshot(db, backupsDir, reason = 'manual', maxKeep = 10) {
+export function copyBackupToMirror(filePath, mirrorDir, maxKeep = 14) {
+  const cleanDir = String(mirrorDir || '').trim();
+  if (!cleanDir || !filePath || !fs.existsSync(filePath)) {
+    return { mirrored: false, mirrorPath: '' };
+  }
+  try {
+    fs.mkdirSync(cleanDir, { recursive: true });
+    const baseName = path.basename(filePath);
+    const destPath = path.join(cleanDir, baseName);
+    fs.copyFileSync(filePath, destPath);
+
+    // Rotate mirror files sharing the same reason prefix (stocksys-<reason>-)
+    const m = baseName.match(/^(stocksys-[a-zA-Z0-9_-]+-)/);
+    if (m) {
+      const prefix = m[1];
+      const matching = fs.readdirSync(cleanDir)
+        .filter((f) => f.startsWith(prefix) && f.endsWith('.db'))
+        .sort()
+        .reverse();
+      for (const oldFile of matching.slice(maxKeep)) {
+        try { fs.unlinkSync(path.join(cleanDir, oldFile)); } catch { /* ignore */ }
+      }
+    }
+    return { mirrored: true, mirrorPath: destPath };
+  } catch (err) {
+    console.error('[StockSys Mirror Backup Error]', err.message);
+    return { mirrored: false, mirrorPath: '', mirrorError: err.message };
+  }
+}
+
+export function createBackupSnapshot(db, backupsDir, reason = 'manual', maxKeep = 10, mirrorDir = '') {
   fs.mkdirSync(backupsDir, { recursive: true });
   const now = new Date();
   const stamp = `${localDateString(now)}_${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}-${String(now.getSeconds()).padStart(2, '0')}`;
@@ -658,5 +811,15 @@ export function createBackupSnapshot(db, backupsDir, reason = 'manual', maxKeep 
     }
   }
 
-  return { filePath, fileName, bytes };
+  let mirrored = false;
+  let mirrorPath = '';
+  let mirrorError = '';
+  if (mirrorDir) {
+    const res = copyBackupToMirror(filePath, mirrorDir, Math.max(maxKeep, 14));
+    mirrored = res.mirrored;
+    mirrorPath = res.mirrorPath || '';
+    mirrorError = res.mirrorError || '';
+  }
+
+  return { filePath, fileName, bytes, mirrored, mirrorPath, ...(mirrorError ? { mirrorError } : {}) };
 }

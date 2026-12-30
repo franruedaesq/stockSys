@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
-import { SettingsProvider } from './context/SettingsContext.jsx';
+import { SettingsProvider, useSettings } from './context/SettingsContext.jsx';
 import { ToastProvider, useToast } from './context/ToastContext.jsx';
 import { apiFetch } from './lib/api.js';
 import Layout from './components/Layout.jsx';
+import OnboardingWizardModal from './components/OnboardingWizardModal.jsx';
 import LoginPinPage from './pages/LoginPinPage.jsx';
 import PosPage from './pages/PosPage.jsx';
 import StockPage from './pages/StockPage.jsx';
@@ -12,13 +13,22 @@ import CatalogPage from './pages/CatalogPage.jsx';
 import ReportsPage from './pages/ReportsPage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
 import GuidePage from './pages/GuidePage.jsx';
+import ScheduledOrdersPage from './pages/ScheduledOrdersPage.jsx';
+import TurneroPage from './pages/TurneroPage.jsx';
 
 function AppContent() {
   const { user, loading } = useAuth();
+  const { settings } = useSettings();
   const { showToast } = useToast();
   const [activePage, setActivePage] = useState('pos');
   const [settingsTab, setSettingsTab] = useState('pos');
   const [ovenOrders, setOvenOrders] = useState([]);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+
+  // Public customer display route (/turnero) — no PIN required
+  if (typeof window !== 'undefined' && window.location.pathname === '/turnero') {
+    return <TurneroPage />;
+  }
 
   const refreshOven = useCallback(async () => {
     if (!user) return;
@@ -73,9 +83,12 @@ function AppContent() {
 
   const isOwner = user.role === 'owner';
   const canConfig = isOwner || Boolean(user.canConfigurePos);
+  const scheduledEnabled = Boolean(settings?.pos?.enableScheduledOrders);
   let safePage = activePage;
   if (['catalog', 'reports'].includes(safePage) && !isOwner) safePage = 'pos';
   if (safePage === 'settings' && !canConfig) safePage = 'pos';
+  if (safePage === 'scheduled' && !scheduledEnabled) safePage = 'pos';
+  const showOnboarding = isOwner && (onboardingOpen || Boolean(settings?.pos?.showOnboardingWizard));
 
   return (
     <Layout
@@ -92,14 +105,25 @@ function AppContent() {
           onDeliverOven={handleDeliverOven}
         />
       )}
+      {safePage === 'scheduled' && scheduledEnabled && (
+        <ScheduledOrdersPage onRefreshOven={refreshOven} />
+      )}
       {safePage === 'stock' && <StockPage />}
       {safePage === 'cash' && <CashPage onRefreshOven={refreshOven} />}
       {safePage === 'catalog' && isOwner && <CatalogPage />}
       {safePage === 'reports' && isOwner && <ReportsPage />}
       {safePage === 'settings' && canConfig && (
-        <SettingsPage initialTab={settingsTab} />
+        <SettingsPage initialTab={settingsTab} onOpenOnboarding={() => setOnboardingOpen(true)} />
       )}
       {safePage === 'guide' && <GuidePage onNavigate={navigate} />}
+      <OnboardingWizardModal
+        open={showOnboarding}
+        onClose={() => setOnboardingOpen(false)}
+        onOpenPrinter={() => {
+          setSettingsTab('printer');
+          setActivePage('settings');
+        }}
+      />
     </Layout>
   );
 }

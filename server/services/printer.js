@@ -300,7 +300,8 @@ export async function printDocument({ printerConfig = {}, rawBuffer, html, runti
         return {
           ...fallbackRes,
           fallbackFrom: 'usb',
-          fallbackReason: usbErr.message
+          fallbackReason: usbErr.message,
+          message: 'Windows/antivirus bloqueó el modo USB directo; se imprimió con Driver silencioso de Windows.'
         };
       }
       throw usbErr;

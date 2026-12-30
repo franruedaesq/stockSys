@@ -409,8 +409,16 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
       for (const l of wrapText(trimmed, columns - 4)) b.line(l);
     }
   }
-  b.line('COMPROBANTE NO FISCAL');
-  b.bold(true).line('NO VÁLIDO COMO FACTURA').bold(false);
+  const hasFiscal = Boolean(order.fiscal_invoice && order.fiscal_invoice.cae);
+  if (hasFiscal) {
+    const fi = order.fiscal_invoice;
+    const pto = String(fi.point_of_sale || 1).padStart(4, '0');
+    const nro = String(fi.invoice_number || 0).padStart(8, '0');
+    b.bold(true).line(`FACTURA ${fi.invoice_type || 'C'} N° ${pto}-${nro}`).bold(false);
+  } else {
+    b.line('COMPROBANTE NO FISCAL');
+    b.bold(true).line('NO VÁLIDO COMO FACTURA').bold(false);
+  }
   if (opts.showOrderNumber) {
     b.bold(true).line(`Pedido #${order.order_number} · ${formatDateTime(order.created_at)}`).bold(false);
   }
@@ -494,6 +502,19 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
       b.line('');
       b.qrCode(order.payment_account_qr, 5);
       b.line('Escaneá para pagar');
+    }
+  }
+
+  // Optional future ARCA fiscal CAE + QR block (rendered only when fiscal_invoice.cae exists)
+  if (hasFiscal) {
+    const fi = order.fiscal_invoice;
+    b.divider('-');
+    b.align('center');
+    b.bold(true).line(`CAE: ${fi.cae}`).bold(false);
+    if (fi.cae_due_date) b.line(`Vto. CAE: ${fi.cae_due_date}`);
+    if (fi.qr_payload) {
+      b.line('');
+      b.qrCode(fi.qr_payload, 5);
     }
   }
 
@@ -632,8 +653,9 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
           ${shopConfig.instagram ? `<div>IG: ${escapeHtml(shopConfig.instagram)}</div>` : ''}
         ` : ''}
         ${cOpts.showHeader !== false && shopConfig.headerText ? `<div class="pre">${escapeHtml(shopConfig.headerText)}</div>` : ''}
-        <div>COMPROBANTE NO FISCAL</div>
-        <div class="bold">NO VÁLIDO COMO FACTURA</div>
+        ${order.fiscal_invoice?.cae
+          ? `<div class="bold">FACTURA ${escapeHtml(order.fiscal_invoice.invoice_type || 'C')} N° ${escapeHtml(String(order.fiscal_invoice.point_of_sale || 1).padStart(4, '0'))}-${escapeHtml(String(order.fiscal_invoice.invoice_number || 0).padStart(8, '0'))}</div>`
+          : `<div>COMPROBANTE NO FISCAL</div><div class="bold">NO VÁLIDO COMO FACTURA</div>`}
         ${cOpts.showOrderNumber !== false ? `<div class="bold">Pedido #${escapeHtml(order.order_number)} · ${escapeHtml(formatDateTime(order.created_at))}</div>` : ''}
         ${order.customer_name ? `<div>Cliente: ${escapeHtml(order.customer_name)}</div>` : ''}
       </div>
@@ -681,6 +703,13 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
           ${order.payment_account_cbu ? `<div style="word-break:break-all">CBU/CVU: ${escapeHtml(order.payment_account_cbu)}</div>` : ''}
           <div class="xl bold mt">${escapeHtml(money(Number(order.payment_account_amount) > 0 ? order.payment_account_amount : order.total))}</div>
           ${order.payment_account_qr ? `${qrToSvg(order.payment_account_qr, 156)}<div>Escaneá para pagar</div>` : ''}
+        </div>
+      ` : ''}
+      ${order.fiscal_invoice?.cae ? `
+        <div class="center border-t py">
+          <div class="bold">CAE: ${escapeHtml(order.fiscal_invoice.cae)}</div>
+          ${order.fiscal_invoice.cae_due_date ? `<div>Vto. CAE: ${escapeHtml(order.fiscal_invoice.cae_due_date)}</div>` : ''}
+          ${order.fiscal_invoice.qr_payload ? qrToSvg(order.fiscal_invoice.qr_payload, 148) : ''}
         </div>
       ` : ''}
       <div class="center border-t py">

@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, Menu } from 'electron';
+import { app, BrowserWindow, dialog, Menu, shell } from 'electron';
 import updaterPkg from 'electron-updater';
-import { createBackupSnapshot, getSetting, openDatabase, setSetting } from '../server/db/database.js';
+import { createBackupSnapshot, getSetting, localDateString, openDatabase, setSetting } from '../server/db/database.js';
+import { applyOwnerPinRescue } from '../server/middleware/auth.js';
 import { seedDatabase } from '../server/db/seed.js';
 import { createApp } from '../server/app.js';
 
@@ -261,7 +262,7 @@ function createWindow(port) {
 
 async function boot() {
   const userDataDir = isSmoke
-    ? path.join(app.getPath('temp'), `stocksys-electron-smoke-${Date.now()}`)
+    ? (process.env.STOCKSYS_SMOKE_USER_DATA || path.join(app.getPath('temp'), `stocksys-electron-smoke-${Date.now()}`))
     : app.getPath('userData');
 
   dbPath = path.join(userDataDir, 'stocksys.db');
@@ -269,6 +270,32 @@ async function boot() {
 
   db = openDatabase(dbPath);
   seedDatabase(db);
+
+  // Remote-support owner PIN rescue: if %APPDATA%\StockSys\reset-owner-pin.txt exists, reset active owners to 1234 and remove file
+  try {
+    const rescue = applyOwnerPinRescue(db, userDataDir);
+    if (rescue.rescued) {
+      console.log(`[StockSys PIN Rescue] Restablecidos ${rescue.changes} usuario(s) Dueño al PIN 1234 y eliminado ${rescue.filePath}.`);
+    }
+  } catch (err) {
+    console.error('[StockSys PIN Rescue Error]', err);
+  }
+
+  // Daily automatic backup on startup (max 7 kept)
+  if (!isSmoke) {
+    try {
+      const todayPrefix = `stocksys-daily-${localDateString()}`;
+      const existing = fs.existsSync(backupsDir)
+        ? fs.readdirSync(backupsDir).some((f) => f.startsWith(todayPrefix) && f.endsWith('.db'))
+        : false;
+      if (!existing) {
+        const mirrorDir = getSetting(db, 'system', {})?.mirrorBackupDir || '';
+        createBackupSnapshot(db, backupsDir, 'daily', 7, mirrorDir);
+      }
+    } catch (err) {
+      console.error('[StockSys Daily Backup Error]', err);
+    }
+  }
 
   // Automatic backup whenever app version changes after an update
   const currentVersion = app.getVersion();
@@ -286,7 +313,12 @@ async function boot() {
     getUpdateStatus: () => updaterState,
     checkForUpdates,
     installUpdateNow,
-    printHtmlSilent
+    printHtmlSilent,
+    openDataFolder: async () => {
+      const errMsg = await shell.openPath(userDataDir);
+      if (errMsg) throw new Error(errMsg);
+      return { ok: true, path: userDataDir };
+    }
   });
 
   server = await listenOnPreferredPort(expressApp, isSmoke ? 0 : 3456);

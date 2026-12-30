@@ -1,6 +1,16 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const activeSessions = new Map();
+
+export function applyOwnerPinRescue(db, userDataDir) {
+  const rescuePinFile = path.join(userDataDir, 'reset-owner-pin.txt');
+  if (!fs.existsSync(rescuePinFile)) return { rescued: false, changes: 0 };
+  const res = db.prepare("UPDATE users SET pin_hash = ? WHERE role = 'owner' AND active = 1").run(hashPin('1234'));
+  fs.unlinkSync(rescuePinFile);
+  return { rescued: true, changes: Number(res?.changes) || 0, filePath: rescuePinFile };
+}
 
 export function hashPin(pin) {
   const salt = crypto.randomBytes(16).toString('hex');

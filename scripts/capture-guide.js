@@ -433,6 +433,11 @@ async function run() {
   await delay(300);
   results.push(['reports-freezer.jpg', await capture(win, 'reports-freezer.jpg')]);
 
+  // 22b. Reports Intelligence
+  await clickBtn(win, 'Inteligencia');
+  await delay(400);
+  results.push(['reports-intelligence.jpg', await capture(win, 'reports-intelligence.jpg')]);
+
   // 23. Config Mostrador
   await clickBtn(win, 'Config');
   await delay(350);

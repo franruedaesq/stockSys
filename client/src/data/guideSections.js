@@ -532,6 +532,40 @@ export const GUIDE_MODULES = [
         tips: [
           'Usá un rango de 30 días para detectar tendencias reales antes de cambiar las variedades del freezer.'
         ]
+      },
+      {
+        id: 'reports-intelligence',
+        screenId: 'reports',
+        screenLabel: 'Reportes → Inteligencia',
+        title: 'Inteligencia del Local (100% local · $0)',
+        summary: 'Mapa de calor por día y franja horaria, tendencia mensual, recomendaciones de freezer, impacto de eventos del día y prompt listo para tu IA.',
+        screenshots: [
+          {
+            src: '/guide/reports-intelligence.jpg',
+            caption: 'Panel Inteligencia con comparativa mensual, mapa de calor, alertas de freezer y eventos del día.'
+          }
+        ],
+        options: [
+          {
+            title: 'Mapa de calor (Día × Franja horaria)',
+            desc: 'Detectá en segundos los días y turnos pico para reforzar producción o promociones en horas flojas.'
+          },
+          {
+            title: 'Eventos del día',
+            desc: 'Etiquetá fechas con "Partido en el club", "Lluvia", "Feriado", "Semana Santa / Pascua" o texto libre para comparar contra días normales.'
+          },
+          {
+            title: 'Recomendaciones de freezer y clientes top',
+            desc: 'Sugiere qué gustos subir de objetivo, cuáles ceder espacio y muestra el ranking de clientes más frecuentes.'
+          },
+          {
+            title: 'Copiar análisis para tu IA ($0)',
+            desc: 'Genera un resumen estructurado con tus métricas reales para pegar en ChatGPT, Gemini o Claude.'
+          }
+        ],
+        tips: [
+          'Todo el cálculo corre 100% en tu PC sin usar internet ni pagar APIs.'
+        ]
       }
     ]
   },
@@ -670,11 +704,11 @@ export const GUIDE_MODULES = [
         settingsTab: 'modules',
         screenLabel: 'Config → Módulos opcionales',
         title: 'Módulos opcionales de expansión (OFF por defecto)',
-        summary: 'Cuatro módulos listos para activar únicamente si un local los necesita, sin recargar el Mostrador.',
+        summary: 'Módulos listos para activar únicamente si un local los necesita, sin recargar el Mostrador.',
         screenshots: [
           {
             src: '/guide/config-modules.jpg',
-            caption: 'Config → Módulos opcionales: los 4 switches arrancan apagados por defecto.'
+            caption: 'Config → Módulos opcionales: organizados por categoría, todos arrancan apagados por defecto.'
           }
         ],
         options: [
@@ -687,12 +721,24 @@ export const GUIDE_MODULES = [
             desc: 'Habilita el campo de código de barras en Catálogo, escaneo directo en la barra rápida del Mostrador (+1 u.) y modo lector en Remitos.'
           },
           {
-            title: 'Canales de venta',
-            desc: 'Activá Mostrador, WhatsApp o PedidosYa con recargo o descuento (%) opcional y desglose en Reportes.'
+            title: 'Canales de venta y Venta por peso (Kg)',
+            desc: 'Canales (Mostrador, WhatsApp, PedidosYa) con recargo/desc. (%) y decimales (ej. 0.5 kg) solo en productos marcados como Kg.'
           },
           {
-            title: 'Venta por peso / decimales (Kg)',
-            desc: 'Habilita la unidad Kg en Catálogo para vender con decimales (ej. 0.5) solo en productos marcados como Kg.'
+            title: 'Resumen WhatsApp, Chips rápidos y Encargos',
+            desc: 'Copiá el cierre de caja para WhatsApp, agregá etiquetas de 1 click en notas de horno y gestioná pedidos programados con alerta ≤ 20 min.'
+          },
+          {
+            title: 'Turnero de pantalla (/turnero)',
+            desc: 'Ruta pública local sin PIN con QR para abrir en TV/tablet del mismo Wi-Fi mostrando EN HORNO y LISTO PARA RETIRAR.'
+          },
+          {
+            title: 'Clientes, Cuenta corriente y Combos',
+            desc: 'Libreta con "Lo de siempre" y sellos locales, deuda pendiente por proveedor en Stock y combos armables descontando stock real.'
+          },
+          {
+            title: 'Próximamente — Fase Pro',
+            desc: 'Estructura local preparada para Facturación ARCA (Factura C) y Mercado Pago QR Dinámico (desactivados hasta conectar credenciales).'
           }
         ],
         tips: [
@@ -714,8 +760,12 @@ export const GUIDE_MODULES = [
         ],
         options: [
           {
-            title: 'Backups automáticos y descarga .db',
-            desc: 'Se genera copia antes de cada actualización, migración o reinicio; también podés descargar un backup manual cuando quieras.'
+            title: 'Backups automáticos, carpeta espejo y soporte',
+            desc: 'Copia automática diaria, al cerrar caja y antes de cada migración/update. Podés sumar una carpeta espejo (Drive/OneDrive/Pendrive) y abrir backups/logs en 1 click.'
+          },
+          {
+            title: 'Asistente de bienvenida y rescate de PIN',
+            desc: 'Relanzá el asistente de 3 pasos para un local nuevo. Si olvidás el PIN de Dueño, creá un archivo vacío reset-owner-pin.txt en la carpeta de datos y reiniciá StockSys.'
           },
           {
             title: 'Auto-actualización (Windows .exe)',

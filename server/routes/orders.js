@@ -1,8 +1,31 @@
 import { Router } from 'express';
-import { getSetting, roundQty, runInTransaction } from '../db/database.js';
+import { getSetting, localTimestamp, roundQty, runInTransaction } from '../db/database.js';
+import { DEFAULT_POS_SETTINGS } from '../db/seed.js';
 import { requireAuth } from '../middleware/auth.js';
 import { buildCustomerTicket, buildKitchenTicket, buildPrintableHtml } from '../services/escpos.js';
 import { printDocument } from '../services/printer.js';
+
+function maskOrderForBlindClose(db, user, order) {
+  if (!order) return null;
+  if (user && user.role === 'owner') return order;
+  const pos = { ...DEFAULT_POS_SETTINGS, ...(getSetting(db, 'pos', {}) || {}) };
+  if (!pos.blindCashClose) return order;
+  return {
+    ...order,
+    subtotal: null,
+    discount: null,
+    total: null,
+    cash_paid: null,
+    change_amount: null,
+    payment_method: null,
+    payment_breakdown: null,
+    payment_breakdown_json: '{}',
+    payment_account_amount: null,
+    channel_adjustment_amount: null,
+    blindMode: true,
+    items: (order.items || []).map((i) => ({ ...i, unit_price: null, subtotal: null }))
+  };
+}
 
 function hydrateOrder(db, row) {
   if (!row) return null;
@@ -14,10 +37,12 @@ function hydrateOrder(db, row) {
     paymentBreakdown = {};
   }
   const user = db.prepare('SELECT name FROM users WHERE id = ?').get(row.user_id);
+  const fiscalInvoice = db.prepare('SELECT * FROM fiscal_invoices WHERE order_id = ? ORDER BY id DESC LIMIT 1').get(row.id) || null;
   return {
     ...row,
     user_name: user ? user.name : 'Usuario',
     payment_breakdown: paymentBreakdown,
+    fiscal_invoice: fiscalInvoice,
     items,
     total_units: roundQty(items.reduce((acc, i) => acc + Number(i.qty || 0), 0))
   };
@@ -57,12 +82,49 @@ export function createOrdersRouter(db, runtime = {}) {
   const router = Router();
   const auth = requireAuth(db);
 
+  // Public read-only TV / Tablet turnero display (no PIN, no prices)
+  router.get('/public/turnero', (req, res) => {
+    const posSettings = { ...DEFAULT_POS_SETTINGS, ...(getSetting(db, 'pos', {}) || {}) };
+    if (!posSettings.enableCustomerDisplay) {
+      return res.json({ enabled: false });
+    }
+    const shop = getSetting(db, 'shop', {});
+    const inOven = db.prepare(`
+      SELECT order_number, customer_name, created_at
+      FROM orders
+      WHERE status = 'in_oven'
+      ORDER BY id ASC
+    `).all().map((r) => ({
+      orderNumber: r.order_number,
+      customerName: r.customer_name || '',
+      createdAt: r.created_at
+    }));
+    const ready = db.prepare(`
+      SELECT order_number, customer_name, delivered_at
+      FROM orders
+      WHERE status = 'delivered' AND delivered_at >= datetime('now', 'localtime', '-20 minutes')
+      ORDER BY delivered_at DESC, id DESC
+      LIMIT 8
+    `).all().map((r) => ({
+      orderNumber: r.order_number,
+      customerName: r.customer_name || '',
+      deliveredAt: r.delivered_at
+    }));
+    return res.json({
+      enabled: true,
+      shopName: shop?.name || 'StockSys',
+      inOven,
+      ready
+    });
+  });
+
   router.post('/orders', auth, async (req, res, next) => {
     try {
       const {
       items = [],
       cooking = 'Horneadas',
       customerName = '',
+      customerId = null,
       note = '',
       paymentMethod = 'Efectivo',
       paymentBreakdown = {},
@@ -90,6 +152,17 @@ export function createOrdersRouter(db, runtime = {}) {
       const enableDecimalQty = Boolean(posSettings.enableDecimalQty);
       const enableSalesChannels = Boolean(posSettings.enableSalesChannels);
       const enableMultiAccounts = Boolean(posSettings.enableMultiAccounts);
+      const enableCustomers = Boolean(posSettings.enableCustomers);
+
+      let resolvedCustomerId = null;
+      let finalCustomerName = String(customerName || '').trim();
+      if (enableCustomers && customerId) {
+        const cust = db.prepare('SELECT id, name FROM customers WHERE id = ? AND active = 1').get(Number(customerId));
+        if (cust) {
+          resolvedCustomerId = cust.id;
+          if (!finalCustomerName) finalCustomerName = cust.name;
+        }
+      }
 
       const resolvedItems = [];
       for (const reqItem of items) {
@@ -216,20 +289,21 @@ export function createOrdersRouter(db, runtime = {}) {
 
       const orderRes = db.prepare(`
         INSERT INTO orders (
-          order_number, session_id, user_id, status, cooking, customer_name, note,
+          order_number, session_id, user_id, customer_id, status, cooking, customer_name, note,
           subtotal, discount, total, payment_method, payment_breakdown_json,
           payment_account_id, payment_account_name, payment_account_alias, payment_account_cbu,
           payment_account_qr, payment_account_amount,
           channel_id, channel_name, channel_adjustment_percent, channel_adjustment_amount,
           cash_paid, change_amount, delivered_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         orderNumber,
         openSession ? openSession.id : null,
         req.user.id,
+        resolvedCustomerId,
         initialStatus,
         cooking,
-        String(customerName || '').trim(),
+        finalCustomerName,
         String(note || '').trim(),
         subtotal,
         discount,
@@ -248,10 +322,14 @@ export function createOrdersRouter(db, runtime = {}) {
         channelAdjustmentAmount,
         finalCashPaid,
         changeAmount,
-        initialStatus === 'delivered' ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null
+        initialStatus === 'delivered' ? localTimestamp() : null
       );
 
       const orderId = Number(orderRes.lastInsertRowid);
+
+      if (resolvedCustomerId) {
+        db.prepare('UPDATE customers SET stamps_count = stamps_count + 1 WHERE id = ?').run(resolvedCustomerId);
+      }
 
       const insertItem = db.prepare(`
         INSERT INTO order_items (order_id, product_id, product_name, product_code, unit_price, unit_cost, qty, unit_type, subtotal)
@@ -361,13 +439,13 @@ export function createOrdersRouter(db, runtime = {}) {
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const lim = Math.min(300, Math.max(10, Number(limit) || 100));
     const rows = db.prepare(`SELECT * FROM orders ${where} ORDER BY id DESC LIMIT ?`).all(...params, lim);
-    res.json(rows.map((r) => hydrateOrder(db, r)));
+    res.json(rows.map((r) => maskOrderForBlindClose(db, req.user, hydrateOrder(db, r))));
   });
 
   router.get('/orders/:id', auth, (req, res) => {
     const row = db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(req.params.id));
     if (!row) return res.status(404).json({ error: 'Pedido no encontrado.' });
-    res.json(hydrateOrder(db, row));
+    res.json(maskOrderForBlindClose(db, req.user, hydrateOrder(db, row)));
   });
 
   router.patch('/orders/:id/deliver', auth, (req, res) => {
@@ -379,6 +457,133 @@ export function createOrdersRouter(db, runtime = {}) {
     }
     db.prepare("UPDATE orders SET status = 'delivered', delivered_at = datetime('now', 'localtime') WHERE id = ?").run(id);
     res.json(hydrateOrder(db, db.prepare('SELECT * FROM orders WHERE id = ?').get(id)));
+  });
+
+  router.patch('/orders/:id/payment', auth, (req, res) => {
+    if (req.user.role !== 'owner' && !req.user.canCancelOrders) {
+      return res.status(403).json({ error: 'No tenés permiso para cambiar medios de pago.' });
+    }
+    const id = Number(req.params.id);
+    const {
+      paymentMethod,
+      paymentBreakdown = {},
+      paymentAccountId = null,
+      cashPaid = 0
+    } = req.body || {};
+
+    if (!['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'].includes(paymentMethod)) {
+      return res.status(400).json({ error: 'Medio de pago inválido.' });
+    }
+
+    const updatedOrder = runInTransaction(db, () => {
+      const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
+      if (!existing) {
+        throw Object.assign(new Error('Pedido no encontrado.'), { status: 404 });
+      }
+      if (existing.status === 'cancelled') {
+        throw Object.assign(new Error('No se puede cambiar el pago de un pedido anulado.'), { status: 400 });
+      }
+      if (existing.session_id) {
+        const sess = db.prepare('SELECT status FROM cash_sessions WHERE id = ?').get(existing.session_id);
+        if (sess && sess.status === 'closed') {
+          throw Object.assign(
+            new Error('No se puede modificar el pago de un pedido de una caja ya cerrada.'),
+            { status: 409 }
+          );
+        }
+      }
+
+      const total = Number(existing.total) || 0;
+      let normalizedBreakdown = {};
+      if (paymentMethod === 'Mixto') {
+        const ef = Math.max(0, Math.round(Number(paymentBreakdown.Efectivo) || 0));
+        const tr = Math.max(0, Math.round(Number(paymentBreakdown['Transferencia / QR']) || 0));
+        const tj = Math.max(0, Math.round(Number(paymentBreakdown.Tarjeta) || 0));
+        const sum = ef + tr + tj;
+        if (sum !== total) {
+          throw Object.assign(
+            new Error(`El pago mixto ($${sum.toLocaleString('es-AR')}) debe coincidir con el total ($${total.toLocaleString('es-AR')}).`),
+            { status: 400 }
+          );
+        }
+        normalizedBreakdown = {
+          ...(ef > 0 ? { Efectivo: ef } : {}),
+          ...(tr > 0 ? { 'Transferencia / QR': tr } : {}),
+          ...(tj > 0 ? { Tarjeta: tj } : {})
+        };
+      } else {
+        normalizedBreakdown = { [paymentMethod]: total };
+      }
+
+      const finalCashPaid = paymentMethod === 'Efectivo'
+        ? Math.max(0, Math.round(Number(cashPaid) || total))
+        : 0;
+      const changeAmount = paymentMethod === 'Efectivo'
+        ? Math.max(0, finalCashPaid - total)
+        : 0;
+
+      const posSettings = { ...DEFAULT_POS_SETTINGS, ...(getSetting(db, 'pos', {}) || {}) };
+      const transferAmount = Number(normalizedBreakdown['Transferencia / QR']) || 0;
+      let resolvedAccount = { id: null, name: '', alias: '', cbu: '', qr: '', amount: 0 };
+      if (posSettings.enableMultiAccounts && transferAmount > 0) {
+        let acc = null;
+        if (paymentAccountId) {
+          acc = db.prepare('SELECT * FROM payment_accounts WHERE id = ? AND active = 1').get(Number(paymentAccountId));
+        }
+        if (!acc) {
+          acc = db.prepare('SELECT * FROM payment_accounts WHERE active = 1 ORDER BY sort_order ASC, id ASC LIMIT 1').get();
+        }
+        if (acc) {
+          resolvedAccount = {
+            id: acc.id,
+            name: acc.name || '',
+            alias: acc.alias || '',
+            cbu: acc.cbu || '',
+            qr: acc.static_qr || '',
+            amount: transferAmount
+          };
+        }
+      }
+
+      let nextNote = String(existing.note || '').trim();
+      if (existing.payment_method !== paymentMethod) {
+        const audit = `[Pago: ${existing.payment_method} → ${paymentMethod}]`;
+        nextNote = nextNote ? `${nextNote} ${audit}` : audit;
+      }
+
+      db.prepare(`
+        UPDATE orders
+        SET payment_method = ?,
+            payment_breakdown_json = ?,
+            payment_account_id = ?,
+            payment_account_name = ?,
+            payment_account_alias = ?,
+            payment_account_cbu = ?,
+            payment_account_qr = ?,
+            payment_account_amount = ?,
+            cash_paid = ?,
+            change_amount = ?,
+            note = ?
+        WHERE id = ?
+      `).run(
+        paymentMethod,
+        JSON.stringify(normalizedBreakdown),
+        resolvedAccount.id,
+        resolvedAccount.name,
+        resolvedAccount.alias,
+        resolvedAccount.cbu,
+        resolvedAccount.qr,
+        resolvedAccount.amount,
+        finalCashPaid,
+        changeAmount,
+        nextNote,
+        id
+      );
+
+      return hydrateOrder(db, db.prepare('SELECT * FROM orders WHERE id = ?').get(id));
+    });
+
+    res.json({ ok: true, order: maskOrderForBlindClose(db, req.user, updatedOrder) });
   });
 
   router.post('/orders/:id/cancel', auth, (req, res) => {
@@ -395,6 +600,15 @@ export function createOrdersRouter(db, runtime = {}) {
       }
       if (existing.status === 'cancelled') {
         throw Object.assign(new Error('El pedido ya estaba anulado.'), { status: 400 });
+      }
+      if (existing.session_id) {
+        const sess = db.prepare('SELECT status FROM cash_sessions WHERE id = ?').get(existing.session_id);
+        if (sess && sess.status === 'closed') {
+          throw Object.assign(
+            new Error('No se puede anular un pedido de una caja ya cerrada.'),
+            { status: 409 }
+          );
+        }
       }
 
       const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(id);

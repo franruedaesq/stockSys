@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getSetting, localDateString, roundQty, runInTransaction } from '../db/database.js';
+import { getSetting, localDateString, localTimestamp, roundQty, runInTransaction } from '../db/database.js';
 import { DEFAULT_SHOP_SETTINGS } from '../db/seed.js';
 import { requireAuth, requireStockAccess } from '../middleware/auth.js';
 import { buildAiSkillPrompt, extractTextFromPdfBase64, parseRemitoDraft } from '../services/remitoParser.js';
@@ -132,6 +132,8 @@ export function createStockRouter(db) {
     const remitoNumber = String(body.remitoNumber || '').trim();
     const supplier = String(body.supplier || '').trim();
     const remitoDate = String(body.remitoDate || '').trim();
+    const receiptTotal = Math.max(0, Math.round(Number(body.receiptTotal) || 0));
+    const paymentStatus = body.paymentStatus === 'pending' ? 'pending' : 'paid';
 
     const validEntries = entries.filter((e) => Number(e.productId) > 0 && Number(e.qty) > 0);
     if (validEntries.length === 0) {
@@ -139,6 +141,24 @@ export function createStockRouter(db) {
     }
 
     const results = runInTransaction(db, () => {
+      let receiptId = null;
+      if (remitoNumber || supplier || receiptTotal > 0 || paymentStatus === 'pending') {
+        const recRes = db.prepare(`
+          INSERT INTO stock_receipts (remito_number, supplier, remito_date, total_amount, payment_status, paid_at, note, user_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          remitoNumber,
+          supplier || 'Sin proveedor',
+          remitoDate || localDateString(),
+          receiptTotal,
+          paymentStatus,
+          paymentStatus === 'paid' ? localTimestamp() : null,
+          note,
+          req.user.id
+        );
+        receiptId = Number(recRes.lastInsertRowid);
+      }
+
       const out = [];
       for (const entry of validEntries) {
         const product = db.prepare(`
@@ -174,10 +194,10 @@ export function createStockRouter(db) {
           .run(newStock, product.id);
         db.prepare(`
           INSERT INTO stock_movements (
-            product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used,
+            product_id, user_id, order_id, receipt_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used,
             remito_number, supplier, remito_date, reason, note, stock_after
-          ) VALUES (?, ?, NULL, 'in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(product.id, req.user.id, delta, unitMode, rawQty, unitsPerBoxUsed, remitoNumber, supplier, remitoDate, reason, note, newStock);
+          ) VALUES (?, ?, NULL, ?, 'in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(product.id, req.user.id, receiptId, delta, unitMode, rawQty, unitsPerBoxUsed, remitoNumber, supplier, remitoDate, reason, note, newStock);
 
         out.push({
           productId: product.id,
@@ -476,6 +496,64 @@ export function createStockRouter(db) {
       stockAfter: roundQty(r.stock_after),
       createdAt: r.created_at
     })));
+  });
+
+  // Supplier receipts ledger (used when enableSupplierLedger is ON)
+  router.get('/stock/receipts', auth, (req, res) => {
+    const rows = db.prepare(`
+      SELECT sr.*, u.name AS user_name
+      FROM stock_receipts sr
+      LEFT JOIN users u ON u.id = sr.user_id
+      ORDER BY sr.id DESC
+      LIMIT 150
+    `).all();
+    const debtMap = new Map();
+    for (const r of rows) {
+      if (r.payment_status === 'pending') {
+        const sup = r.supplier || 'Sin proveedor';
+        const prev = debtMap.get(sup) || { supplier: sup, pendingCount: 0, pendingTotal: 0 };
+        prev.pendingCount += 1;
+        prev.pendingTotal += Number(r.total_amount) || 0;
+        debtMap.set(sup, prev);
+      }
+    }
+    res.json({
+      receipts: rows.map((r) => ({
+        id: r.id,
+        remitoNumber: r.remito_number || '',
+        supplier: r.supplier || 'Sin proveedor',
+        remitoDate: r.remito_date || '',
+        totalAmount: Number(r.total_amount) || 0,
+        paymentStatus: r.payment_status,
+        paidAt: r.paid_at,
+        note: r.note || '',
+        userName: r.user_name || 'Sistema',
+        createdAt: r.created_at
+      })),
+      debtBySupplier: Array.from(debtMap.values()).sort((a, b) => b.pendingTotal - a.pendingTotal),
+      totalPendingDebt: Array.from(debtMap.values()).reduce((acc, d) => acc + d.pendingTotal, 0)
+    });
+  });
+
+  router.patch('/stock/receipts/:id/pay', auth, canStock, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM stock_receipts WHERE id = ?').get(id);
+    if (!existing) return res.status(404).json({ error: 'Remito no encontrado.' });
+    const nextStatus = req.body?.paymentStatus === 'pending' ? 'pending' : 'paid';
+    db.prepare(`
+      UPDATE stock_receipts
+      SET payment_status = ?, paid_at = ?
+      WHERE id = ?
+    `).run(nextStatus, nextStatus === 'paid' ? localTimestamp() : null, id);
+    const updated = db.prepare('SELECT * FROM stock_receipts WHERE id = ?').get(id);
+    res.json({
+      ok: true,
+      receipt: {
+        id: updated.id,
+        paymentStatus: updated.payment_status,
+        paidAt: updated.paid_at
+      }
+    });
   });
 
   return router;

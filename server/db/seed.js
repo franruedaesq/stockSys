@@ -17,6 +17,7 @@ export const DEFAULT_POS_SETTINGS = {
   showOvenPanel: true,
   showOvenStrip: true,
   showOvenInEmptyCart: true,
+  showCookingToggle: true,
   cardDensity: 'compact',
   cardInputMode: 'click',
   qtyRepeatMode: 'sum',
@@ -28,7 +29,22 @@ export const DEFAULT_POS_SETTINGS = {
   enableMultiAccounts: false,
   enableBarcodeScanner: false,
   enableSalesChannels: false,
-  enableDecimalQty: false
+  enableDecimalQty: false,
+  enableWhatsappSummary: false,
+  enableQuickNotes: false,
+  quickNoteChips: ['Bien doradas', 'Poco picante', 'Sin servilletas', 'Separar en 2 bolsas'],
+  enableScheduledOrders: false,
+  enableCustomerDisplay: false,
+  enableCustomers: false,
+  enableSupplierLedger: false,
+  enableCombos: false,
+  showOnboardingWizard: false,
+  enableFiscalArca: false,
+  enableMercadoPagoQr: false
+};
+
+export const DEFAULT_SYSTEM_SETTINGS = {
+  mirrorBackupDir: ''
 };
 
 export const DEFAULT_PRINTER_SETTINGS = {
@@ -200,6 +216,7 @@ export function seedDatabase(db) {
     if (!getSetting(db, 'shop')) setSetting(db, 'shop', DEFAULT_SHOP_SETTINGS);
     if (!getSetting(db, 'pos')) setSetting(db, 'pos', DEFAULT_POS_SETTINGS);
     if (!getSetting(db, 'printer')) setSetting(db, 'printer', DEFAULT_PRINTER_SETTINGS);
+    if (!getSetting(db, 'system')) setSetting(db, 'system', DEFAULT_SYSTEM_SETTINGS);
     setSetting(db, 'seeded', true);
   });
 }

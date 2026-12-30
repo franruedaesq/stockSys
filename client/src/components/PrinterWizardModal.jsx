@@ -31,6 +31,7 @@ export default function PrinterWizardModal({ open, initialConfig, onClose, onSav
   const [sending, setSending] = useState(false);
   const [sendMsg, setSendMsg] = useState('');
   const [sendErr, setSendErr] = useState('');
+  const [fellBackToSilent, setFellBackToSilent] = useState(false);
   const [testingCut, setTestingCut] = useState(false);
 
   const runScan = useCallback(async () => {
@@ -54,6 +55,7 @@ export default function PrinterWizardModal({ open, initialConfig, onClose, onSav
       setStep(1);
       setSendMsg('');
       setSendErr('');
+      setFellBackToSilent(false);
       setShowDriverGuide(false);
       setDraft({
         mode: initialConfig?.mode || 'lan',
@@ -73,6 +75,7 @@ export default function PrinterWizardModal({ open, initialConfig, onClose, onSav
     setDraft((d) => ({ ...d, mode: 'lan', lanIp: ip, lanPort: port }));
     setSendMsg('');
     setSendErr('');
+    setFellBackToSilent(false);
     setStep(2);
   }
 
@@ -80,6 +83,7 @@ export default function PrinterWizardModal({ open, initialConfig, onClose, onSav
     setDraft((d) => ({ ...d, mode: 'usb', usbPrinterName: name }));
     setSendMsg('');
     setSendErr('');
+    setFellBackToSilent(false);
     setStep(2);
   }
 
@@ -88,11 +92,13 @@ export default function PrinterWizardModal({ open, initialConfig, onClose, onSav
     setSending(true);
     setSendErr('');
     setSendMsg('');
+    setFellBackToSilent(false);
     try {
       const res = await apiFetch('/api/printer/calibrate', { method: 'POST', body: cfg });
       if (res.result?.fallbackFrom === 'usb') {
         setDraft((d) => ({ ...d, mode: 'electron_silent' }));
-        setSendMsg('USB RAW falló y se usó Driver Windows automáticamente. ¿Salió el ticket legible?');
+        setFellBackToSilent(true);
+        setSendMsg(res.result.message || 'Windows/antivirus bloqueó el modo USB directo; se imprimió con Driver silencioso de Windows.');
       } else if (res.result?.sent) {
         setSendMsg(`Ticket enviado (${res.result.target}). Revisá el papel y pasá al paso 3.`);
       } else {
@@ -323,9 +329,25 @@ export default function PrinterWizardModal({ open, initialConfig, onClose, onSav
             </div>
 
             {sendMsg && (
-              <div className="p-2.5 rounded-xl bg-[#DCFCE7] border border-[#BBF7D0] text-[#15803D] font-medium flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>{sendMsg}</span>
+              <div className={`p-2.5 rounded-xl border font-medium space-y-2 ${
+                fellBackToSilent ? 'bg-[#FEF3C7] border-[#FCD34D] text-[#92400E]' : 'bg-[#DCFCE7] border-[#BBF7D0] text-[#15803D]'
+              }`}>
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{sendMsg}</span>
+                </div>
+                {fellBackToSilent && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onSave({ ...draft, mode: 'electron_silent' });
+                      onClose();
+                    }}
+                    className="w-full py-2 px-3 rounded-lg bg-[#292524] hover:bg-[#1C1917] text-white font-semibold cursor-pointer"
+                  >
+                    Guardar Driver Windows como predeterminado
+                  </button>
+                )}
               </div>
             )}
             {sendErr && (

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
+  Clock,
   Download,
   Flame,
   HelpCircle,
@@ -20,6 +21,7 @@ import { Modal } from './ui.jsx';
 
 const NAV_ITEMS = [
   { id: 'pos', label: 'Mostrador', icon: ShoppingBag, access: 'all' },
+  { id: 'scheduled', label: 'Encargos', icon: Clock, access: 'scheduled' },
   { id: 'stock', label: 'Stock', icon: Package, access: 'all' },
   { id: 'cash', label: 'Caja', icon: Wallet, access: 'all' },
   { id: 'catalog', label: 'Catálogo', icon: BookOpen, access: 'owner' },
@@ -103,6 +105,7 @@ export default function Layout({ activePage, onNavigate, ovenOrders = [], onDeli
   const visibleNav = NAV_ITEMS.filter((item) => {
     if (item.access === 'owner') return isOwner;
     if (item.access === 'config') return canConfig;
+    if (item.access === 'scheduled') return Boolean(settings.pos?.enableScheduledOrders);
     return true;
   });
 

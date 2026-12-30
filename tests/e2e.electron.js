@@ -1,0 +1,419 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { app, BrowserWindow } from 'electron';
+import { openDatabase } from '../server/db/database.js';
+import { seedDatabase } from '../server/db/seed.js';
+import { createApp } from '../server/app.js';
+
+app.commandLine.appendSwitch('js-flags', '--experimental-sqlite');
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Global 90s watchdog so CI / local runs never hang silently
+const watchdog = setTimeout(() => {
+  console.error('[E2E TIMEOUT] Exceeded 90s watchdog');
+  process.exit(1);
+}, 90000);
+watchdog.unref?.();
+
+async function evalJs(win, code) {
+  return win.webContents.executeJavaScript(code, true);
+}
+
+async function waitForText(win, text, timeoutMs = 6000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const found = await evalJs(win, `document.body.innerText.includes(${JSON.stringify(text)})`);
+    if (found) return;
+    await delay(100);
+  }
+  const snippet = await evalJs(win, 'document.body.innerText.slice(0, 600)');
+  throw new Error(`Timed out waiting for text "${text}". Current screen:\n${snippet}`);
+}
+
+async function hasText(win, text) {
+  return evalJs(win, `document.body.innerText.includes(${JSON.stringify(text)})`);
+}
+
+async function clickBtn(win, text, { exact = false, index = 0, scope = null } = {}) {
+  const ok = await evalJs(win, `(() => {
+    const root = ${scope ? `document.querySelector(${JSON.stringify(scope)})` : 'document'};
+    if (!root) return false;
+    const target = ${JSON.stringify(text)};
+    const btns = Array.from(root.querySelectorAll('button')).filter((b) => {
+      if (b.disabled) return false;
+      const t = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+      return ${exact} ? t === target : t.includes(target);
+    });
+    const el = btns[${index}];
+    if (!el) return false;
+    el.scrollIntoView({ block: 'center' });
+    el.click();
+    return true;
+  })()`);
+  if (!ok) throw new Error(`Button not found or disabled: "${text}" (exact=${exact}, index=${index})`);
+  await delay(180);
+}
+
+async function clickByTitle(win, title) {
+  const ok = await evalJs(win, `(() => {
+    const el = document.querySelector(${JSON.stringify(`button[title="${title}"]`)});
+    if (!el) return false;
+    el.scrollIntoView({ block: 'center' });
+    el.click();
+    return true;
+  })()`);
+  if (!ok) throw new Error(`Button with title not found: "${title}"`);
+  await delay(180);
+}
+
+async function toggleSwitchByLabel(win, labelText) {
+  const ok = await evalJs(win, `(() => {
+    const el = document.querySelector(${JSON.stringify(`button[role="switch"][aria-label="${labelText}"]`)});
+    if (!el) return false;
+    el.scrollIntoView({ block: 'center' });
+    el.click();
+    return true;
+  })()`);
+  if (!ok) throw new Error(`Switch not found: "${labelText}"`);
+  await delay(250);
+}
+
+async function setInputValue(win, selector, value, { index = 0, focus = true } = {}) {
+  const ok = await evalJs(win, `(() => {
+    const els = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+    const el = els[${index}];
+    if (!el) return false;
+    if (${focus}) {
+      el.focus();
+      el.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    }
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+    setter.call(el, ${JSON.stringify(String(value))});
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  if (!ok) throw new Error(`Input not found: ${selector} [${index}]`);
+  await delay(140);
+}
+
+async function pressKey(win, key, selector = null) {
+  await evalJs(win, `(() => {
+    const el = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : 'document.activeElement || window'};
+    if (!el) return false;
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await delay(200);
+}
+
+async function loginWithPin(win, userLabel, pin) {
+  await waitForText(win, userLabel);
+  await clickBtn(win, userLabel);
+  for (const ch of pin) {
+    await clickBtn(win, ch, { exact: true });
+  }
+  await clickBtn(win, 'Entrar');
+  await waitForText(win, 'Mostrador');
+  await delay(300);
+}
+
+async function logout(win) {
+  await clickByTitle(win, 'Cambiar de usuario');
+  await waitForText(win, 'Entrar');
+  await delay(200);
+}
+
+async function run() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-e2e-'));
+  const dbPath = path.join(tmpDir, 'e2e.db');
+  const backupsDir = path.join(tmpDir, 'backups');
+  const db = openDatabase(dbPath);
+  seedDatabase(db);
+
+  const expressApp = createApp(db, {
+    isDesktop: true,
+    appVersion: '1.0.4',
+    dbPath,
+    backupsDir,
+    printHtmlSilent: async () => ({ sent: true, mode: 'electron_silent', target: 'MockPOS80' })
+  });
+  const server = http.createServer(expressApp);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const pageErrors = [];
+  const win = new BrowserWindow({
+    show: false,
+    width: 1366,
+    height: 840,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+
+  win.webContents.on('console-message', (_, level, message) => {
+    if (level >= 3 && !String(message).includes('favicon')) {
+      pageErrors.push(`CONSOLE[${level}]: ${message}`);
+    }
+  });
+  win.webContents.on('render-process-gone', (_, details) => {
+    pageErrors.push(`RENDER_GONE: ${JSON.stringify(details)}`);
+  });
+
+  const step = (label) => console.log(`  ✔ ${label}`);
+
+  try {
+    await win.loadURL(baseUrl);
+    await evalJs(win, `
+      window.__e2eErrors = [];
+      window.addEventListener('error', (e) => window.__e2eErrors.push(e.message || String(e)));
+      window.addEventListener('unhandledrejection', (e) => window.__e2eErrors.push(String(e.reason || e)));
+    `);
+
+    // 1. Login Owner (1234)
+    await loginWithPin(win, 'Dueño', '1234');
+    step('1. Login Dueño (1234) OK');
+
+    // 2. Verify OFF isolation across Mostrador, Catálogo, and Stock
+    assert.equal(await hasText(win, 'PedidosYa'), false, 'PedidosYa must be hidden when OFF');
+    assert.equal(await hasText(win, 'WhatsApp'), false, 'WhatsApp must be hidden when OFF');
+    assert.equal(await hasText(win, 'Horneadas'), true, 'Horneadas should show by default');
+    assert.equal(await hasText(win, 'Crudas'), true, 'Crudas should show by default');
+
+    await clickBtn(win, 'Catálogo');
+    await waitForText(win, 'Carne Criolla');
+    await clickByTitle(win, 'Editar');
+    await waitForText(win, 'Editar producto');
+    await clickBtn(win, 'Avanzado');
+    assert.equal(await hasText(win, 'Código de barras (USB)'), false, 'Barcode field must be hidden when OFF');
+    assert.equal(await hasText(win, 'Unidad de venta'), false, 'Unit type selector must be hidden when OFF');
+    await clickBtn(win, 'Cancelar');
+
+    await clickBtn(win, 'Stock');
+    await waitForText(win, '+ Remito / Ingreso');
+    await clickBtn(win, '+ Remito / Ingreso');
+    await waitForText(win, 'Borrador');
+    assert.equal(await hasText(win, 'Lector USB'), false, 'Lector USB must be hidden when OFF');
+    await clickBtn(win, 'Cancelar');
+    step('2. Aislamiento total con los 4 módulos en OFF OK');
+
+    // 3. Mostrador: high qty alert + create orphan order (#101) before opening cash
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Pedido vacío');
+    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '33 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await waitForText(win, 'Cancelar');
+    assert.equal(await evalJs(win, `document.body.innerText.includes('33')`), true, 'High qty modal should appear');
+    await clickBtn(win, 'Cancelar');
+
+    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '2 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await waitForText(win, '2 u.');
+    await clickBtn(win, 'Cobrar');
+    await waitForText(win, 'NO VÁLIDO COMO FACTURA');
+    assert.equal(await hasText(win, '#101'), true, 'Order #101 should appear in preview');
+    await clickBtn(win, 'Listo');
+    step('3. Alerta cantidad alta y pedido huérfano #101 OK');
+
+    // 4. Cash: attach orphan order on open + change payment method Efectivo -> Tarjeta
+    await clickBtn(win, 'Caja');
+    await waitForText(win, 'Abrir caja');
+    assert.equal(await hasText(win, 'Incluir 1 pedido(s) cobrado(s) hoy antes de abrir caja'), true);
+    await clickBtn(win, 'Abrir', { exact: true });
+    await waitForText(win, '#101');
+    assert.equal(await hasText(win, 'Efectivo'), true);
+
+    await clickByTitle(win, 'Cambiar medio de pago');
+    await waitForText(win, 'Cambiar pago · Pedido #101');
+    await clickBtn(win, 'Tarjeta', { scope: 'div.fixed' });
+    await clickBtn(win, 'Guardar pago');
+    await delay(300);
+    assert.equal(await evalJs(win, `document.querySelector('table')?.innerText.includes('Tarjeta')`), true);
+    step('4. Caja: adjuntar huérfano y cambiar medio de pago OK');
+
+    // 5. Config: hide cooking toggle + enable all 4 expansion modules + setup Accounts, Channel & Kg product
+    await clickBtn(win, 'Config');
+    await waitForText(win, 'Bloques visibles');
+    await toggleSwitchByLabel(win, 'Selector Horneadas / Crudas');
+
+    await clickBtn(win, 'Módulos opcionales');
+    await waitForText(win, 'Cobros, canales y venta');
+    await toggleSwitchByLabel(win, 'Múltiples cuentas de cobro');
+    await toggleSwitchByLabel(win, 'Lector de código de barras USB');
+    await toggleSwitchByLabel(win, 'Canales de venta');
+    await toggleSwitchByLabel(win, 'Venta por peso / decimales');
+
+    // Create Account 1 (cap 5000, with static QR)
+    await clickBtn(win, 'Nueva cuenta');
+    await setInputValue(win, 'div.fixed input[placeholder*="Cuenta 1"]', 'Cuenta 1');
+    await setInputValue(win, 'div.fixed input[placeholder*="local.empanadas"]', 'uno.mp');
+    await setInputValue(win, 'div.fixed input[placeholder*="0 = sin tope"]', '5000');
+    await setInputValue(win, 'div.fixed textarea', '000201010211');
+    await clickBtn(win, 'Guardar', { scope: 'div.fixed' });
+    await waitForText(win, 'uno.mp');
+
+    // Create Account 2 (cap 50000)
+    await clickBtn(win, 'Nueva cuenta');
+    await setInputValue(win, 'div.fixed input[placeholder*="Cuenta 1"]', 'Cuenta 2');
+    await setInputValue(win, 'div.fixed input[placeholder*="local.empanadas"]', 'dos.mp');
+    await setInputValue(win, 'div.fixed input[placeholder*="0 = sin tope"]', '50000');
+    await clickBtn(win, 'Guardar', { scope: 'div.fixed' });
+    await waitForText(win, 'dos.mp');
+
+    // Edit PedidosYa channel to +15%
+    const pyEditOk = await evalJs(win, `(() => {
+      const rows = Array.from(document.querySelectorAll('div')).filter((d) =>
+        d.className && typeof d.className === 'string' && d.className.includes('flex items-center justify-between') && d.innerText.includes('PedidosYa') && d.querySelector('button[title="Editar"]')
+      );
+      const row = rows[rows.length - 1];
+      if (!row) return false;
+      row.querySelector('button[title="Editar"]').click();
+      return true;
+    })()`);
+    if (!pyEditOk) throw new Error('Could not open PedidosYa edit modal');
+    await waitForText(win, 'Editar canal de venta');
+    await setInputValue(win, 'div.fixed input[type="number"]', '15');
+    await clickBtn(win, 'Guardar', { scope: 'div.fixed' });
+    await waitForText(win, '+15% recargo');
+
+    // Create Kg product with barcode in Catálogo
+    await clickBtn(win, 'Catálogo');
+    await waitForText(win, 'Productos');
+    await clickBtn(win, 'Producto', { exact: true });
+    await waitForText(win, 'Nuevo producto');
+    assert.equal(await hasText(win, 'Kg (decimales)'), true, 'Kg selector must show when ON');
+    await setInputValue(win, 'div.fixed input[type="text"]', 'Helado', { index: 0 });
+    await setInputValue(win, 'div.fixed input[placeholder="MZ"]', 'HE');
+    await setInputValue(win, 'div.fixed input[type="number"]', '10000', { index: 0 });
+    await setInputValue(win, 'div.fixed input[type="number"]', '10', { index: 4 });
+    await clickBtn(win, 'Kg (decimales)', { scope: 'div.fixed' });
+    await clickBtn(win, 'Avanzado', { scope: 'div.fixed' });
+    assert.equal(await hasText(win, 'Código de barras (USB)'), true, 'Barcode field must show when ON');
+    await setInputValue(win, 'div.fixed input[placeholder*="779"]', '7799990001');
+    await clickBtn(win, 'Guardar', { scope: 'div.fixed' });
+    await waitForText(win, 'Helado');
+    step('5. Config ON + Cuentas + Canal + Producto Kg con código de barras OK');
+
+    // 6. Mostrador with ALL 4 optional modules ON + cooking toggle OFF
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Helado');
+    assert.equal(await evalJs(win, `Boolean(document.querySelector('aside')?.innerText.includes('Horneadas'))`), false, 'Cooking toggle should be hidden');
+
+    // Scan barcode -> +1 kg Helado
+    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '7799990001');
+    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await waitForText(win, '1 kg');
+
+    // Decimal command -> +0.5 kg Helado = 1.5 kg ($15.000)
+    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '0.5 helado');
+    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await waitForText(win, '1.5 kg');
+
+    // Channel PedidosYa (+15%) -> $17.250
+    await clickBtn(win, 'PedidosYa');
+    await waitForText(win, '$17.250');
+
+    // Payment Transf. / QR -> shows Account chips -> Cobrar -> Ticket shows Alias + QR <svg>
+    await clickBtn(win, 'Transf. / QR');
+    await waitForText(win, 'Cuenta 1');
+    await waitForText(win, 'Cuenta 2');
+    await clickBtn(win, 'Cobrar');
+    await waitForText(win, 'DATOS PARA TRANSFERENCIA');
+    assert.equal(await hasText(win, 'uno.mp'), true, 'Ticket preview must show Alias uno.mp');
+    assert.equal(await hasText(win, 'PedidosYa'), true, 'Ticket preview must show channel PedidosYa');
+    assert.equal(await evalJs(win, `Boolean(document.querySelector('#printable-receipt svg'))`), true, 'QR SVG must render offline');
+    await clickBtn(win, 'Listo');
+
+    // Verify Account 1 now shows "Tope"
+    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '1 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await clickBtn(win, 'Transf. / QR');
+    await waitForText(win, 'Tope');
+    await clickBtn(win, 'Vaciar');
+    step('6. Mostrador ON: barcode + 0.5kg + PedidosYa + cuentas + tope + QR SVG OK');
+
+    // 7. Blind cash close as Employee (0000) + Guide role filtering
+    await clickBtn(win, 'Config');
+    await waitForText(win, 'Arqueo ciego de caja para empleados');
+    await toggleSwitchByLabel(win, 'Arqueo ciego de caja para empleados');
+    await logout(win);
+
+    await loginWithPin(win, 'Empleado', '0000');
+    await clickBtn(win, 'Caja');
+    await waitForText(win, 'Arqueo ciego activo');
+    assert.equal(await evalJs(win, `document.querySelector('thead')?.innerText.includes('Total')`), false, 'Total column must be hidden in blind mode');
+    assert.equal(await evalJs(win, `document.querySelector('thead')?.innerText.includes('Pago')`), false, 'Pago column must be hidden in blind mode');
+    await clickByTitle(win, 'Ver / Reimprimir comanda');
+    await waitForText(win, 'HORNO · HORNEADAS');
+    assert.equal(await hasText(win, 'Ticket Cliente'), false, 'Employee blind preview must hide Ticket Cliente');
+    await pressKey(win, 'Escape');
+    await delay(200);
+
+    await clickBtn(win, 'Guía');
+    await waitForText(win, 'Mostrador');
+    assert.equal(await hasText(win, 'Config, Usuarios y Día 0'), false, 'Employee must not see Owner guide sections');
+    await logout(win);
+    step('7. Arqueo ciego Empleado (tabla + comanda) y filtro de Guía OK');
+
+    // 8. Owner Reports (byChannel, Imprimir, Objetivo) + Guide Módulos opcionales
+    await loginWithPin(win, 'Dueño', '1234');
+    await clickBtn(win, 'Reportes');
+    await waitForText(win, 'Ventas por canal');
+    assert.equal(await hasText(win, 'PedidosYa'), true);
+    await clickBtn(win, 'Rendición a Franquicia');
+    await waitForText(win, 'Imprimir');
+    await clickBtn(win, 'Rotación y Freezer');
+    await waitForText(win, 'Objetivo');
+    await clickBtn(win, 'Inteligencia');
+    await waitForText(win, 'Mapa de calor (Día × Franja horaria)');
+    await waitForText(win, 'Eventos del día');
+    await waitForText(win, 'Copiar análisis para tu IA');
+
+    await clickBtn(win, 'Guía');
+    await waitForText(win, 'Config, Usuarios y Día 0');
+    await clickBtn(win, 'Módulos opcionales');
+    await waitForText(win, 'Múltiples cuentas de cobro');
+
+    // Verify /turnero public route OFF vs ON
+    await win.loadURL(`${baseUrl}/turnero`);
+    await waitForText(win, 'Turnero desactivado');
+    await win.loadURL(baseUrl);
+    await waitForText(win, 'Mostrador');
+    await clickBtn(win, 'Config');
+    await clickBtn(win, 'Módulos opcionales');
+    await toggleSwitchByLabel(win, 'Turnero de pantalla');
+    await win.loadURL(`${baseUrl}/turnero`);
+    await waitForText(win, 'EN HORNO');
+    step('8. Reportes (incl. Inteligencia), Guía Dueño y Turnero OFF/ON OK');
+
+    const runtimeErrors = await evalJs(win, 'window.__e2eErrors || []');
+    const allErrors = [...pageErrors, ...runtimeErrors];
+    if (allErrors.length > 0) {
+      throw new Error(`Browser errors detected:\n${allErrors.join('\n')}`);
+    }
+
+    console.log('\nE2E_ALL_PASS (8/8 scenarios, 0 browser errors)');
+  } finally {
+    clearTimeout(watchdog);
+    if (!win.isDestroyed()) win.destroy();
+    server.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    app.quit();
+  }
+}
+
+app.whenReady().then(() => {
+  run().catch((err) => {
+    console.error('\n[E2E FAILED]', err);
+    app.exit(1);
+  });
+});

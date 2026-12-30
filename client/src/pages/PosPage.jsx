@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Flame, HelpCircle, Plus, RotateCcw, Settings, Trash2, Wallet } from 'lucide-react';
+import { Check, Clock, Flame, HelpCircle, Plus, RotateCcw, Settings, Trash2, Wallet } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
-import { fmtMoney, fmtQty, fmtShortMoney, minutesSince, roundQty } from '../lib/format.js';
+import { fmtMoney, fmtQty, fmtShortMoney, minutesSince, roundQty, todayISO } from '../lib/format.js';
 import {
   getCmdMatches,
   needsHighQtyConfirm,
@@ -12,6 +12,7 @@ import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import HighQtyConfirmModal from '../components/HighQtyConfirmModal.jsx';
 import ReceiptPreviewModal from '../components/ReceiptPreviewModal.jsx';
+import { Modal } from '../components/ui.jsx';
 
 const PAYMENTS = ['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'];
 
@@ -45,6 +46,12 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   const [selectedAccountId, setSelectedAccountId] = useState(null);
   const [salesChannels, setSalesChannels] = useState([]);
   const [selectedChannelId, setSelectedChannelId] = useState(null);
+  const [customers, setCustomers] = useState([]);
+  const [selectedCustomerId, setSelectedCustomerId] = useState(null);
+  const [combos, setCombos] = useState([]);
+  const [comboDiscount, setComboDiscount] = useState(0);
+  const [scheduledModalOpen, setScheduledModalOpen] = useState(false);
+  const [schForm, setSchForm] = useState({ pickupDate: todayISO(), pickupTime: '21:00', phone: '', paymentStatus: 'pending' });
   const [loading, setLoading] = useState(true);
 
   const [cart, setCart] = useState({});
@@ -84,6 +91,11 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   const barcodeEnabled = Boolean(posCfg.enableBarcodeScanner);
   const channelsEnabled = Boolean(posCfg.enableSalesChannels);
   const decimalEnabled = Boolean(posCfg.enableDecimalQty);
+  const quickNotesEnabled = Boolean(posCfg.enableQuickNotes);
+  const quickNoteChips = Array.isArray(posCfg.quickNoteChips) ? posCfg.quickNoteChips : [];
+  const customersEnabled = Boolean(posCfg.enableCustomers);
+  const combosEnabled = Boolean(posCfg.enableCombos);
+  const scheduledEnabled = Boolean(posCfg.enableScheduledOrders);
 
   const loadPosData = useCallback(async () => {
     try {
@@ -95,6 +107,8 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       ];
       if (multiAccountsEnabled) reqs.push(apiFetch('/api/payment-accounts'));
       if (channelsEnabled) reqs.push(apiFetch('/api/sales-channels'));
+      if (customersEnabled) reqs.push(apiFetch('/api/customers'));
+      if (combosEnabled) reqs.push(apiFetch('/api/combos'));
       const results = await Promise.all(reqs);
       const [prods, cats, cash, promoList] = results;
       let idx = 4;
@@ -106,12 +120,16 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       else setPaymentAccounts([]);
       if (channelsEnabled) setSalesChannels(results[idx++] || []);
       else setSalesChannels([]);
+      if (customersEnabled) setCustomers(results[idx++] || []);
+      else setCustomers([]);
+      if (combosEnabled) setCombos(results[idx++] || []);
+      else setCombos([]);
     } catch (err) {
       showToast(err.message, { type: 'error' });
     } finally {
       setLoading(false);
     }
-  }, [showToast, multiAccountsEnabled, channelsEnabled]);
+  }, [showToast, multiAccountsEnabled, channelsEnabled, customersEnabled, combosEnabled]);
 
   useEffect(() => {
     loadPosData();
@@ -198,7 +216,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       }
       if (d > bestDisc) bestDisc = d;
     }
-    const disc = Math.min(sub, bestDisc);
+    const disc = Math.min(sub, bestDisc + comboDiscount);
     const base = Math.max(0, sub - disc);
     const adjPct = activeChannel ? Number(activeChannel.adjustmentPercent || 0) : 0;
     const cAdj = channelsEnabled ? Math.round(base * (adjPct / 100)) : 0;
@@ -210,7 +228,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       channelAdj: cAdj,
       total: Math.max(0, base + cAdj)
     };
-  }, [cartItems, promos, activeChannel, channelsEnabled]);
+  }, [cartItems, promos, comboDiscount, activeChannel, channelsEnabled]);
 
   const triggerFlash = useCallback((id) => {
     setLastChangedId(id);
@@ -219,6 +237,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   }, []);
 
   const allowNeg = Boolean(posCfg.allowNegativeStock);
+  const showCooking = posCfg.showCookingToggle !== false;
 
   const applyQtyChange = useCallback((id, qty, { forceDelta = false, source = 'cards', refocusCmd = false } = {}) => {
     const p = productMap[id];
@@ -394,6 +413,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     setCart({});
     setCooking('Horneadas');
     setCustomerName('');
+    setSelectedCustomerId(null);
     setNote('');
     setShowMeta(false);
     setPaymentMethod('Efectivo');
@@ -401,9 +421,75 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     setMixedPay({ Efectivo: '', 'Transferencia / QR': '', Tarjeta: '' });
     setSelectedAccountId(null);
     setSelectedChannelId(null);
+    setComboDiscount(0);
     setCmdHistory([]);
     if (cardFilter === 'Seleccionados') setCardFilter('Todas');
   }, [cardFilter]);
+
+  function applyCombo(combo) {
+    if (!combo?.items?.length) return;
+    setCart((prev) => {
+      const next = { ...prev };
+      for (const it of combo.items) {
+        if (!it.productId) continue;
+        next[it.productId] = roundQty((next[it.productId] || 0) + Number(it.qty));
+      }
+      return next;
+    });
+    if (combo.discountAmount > 0) {
+      setComboDiscount((d) => d + Number(combo.discountAmount));
+    }
+    setRightTab('cart');
+    showToast(`Combo "${combo.name}" agregado`, { type: 'success', duration: 1600 });
+  }
+
+  async function loadCustomerLastOrder(cust) {
+    if (!cust) return;
+    try {
+      const res = await apiFetch(`/api/customers/${cust.id}/last-order`);
+      if (!res.items || res.items.length === 0) {
+        showToast(`${cust.name} todavía no tiene pedidos previos`, { type: 'warning' });
+        return;
+      }
+      const nextCart = {};
+      for (const it of res.items) {
+        if (productMap[it.productId]) nextCart[it.productId] = roundQty(it.qty);
+      }
+      setCart(nextCart);
+      setCustomerName(cust.name);
+      setSelectedCustomerId(cust.id);
+      setRightTab('cart');
+      showToast(`"Lo de siempre" de ${cust.name} cargado`, { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function handleSaveScheduled(e) {
+    e.preventDefault();
+    if (units === 0) return;
+    try {
+      await apiFetch('/api/scheduled-orders', {
+        method: 'POST',
+        body: {
+          customerName,
+          customerPhone: schForm.phone,
+          pickupDate: schForm.pickupDate,
+          pickupTime: schForm.pickupTime,
+          cooking: showCooking ? cooking : 'Horneadas',
+          note,
+          paymentStatus: schForm.paymentStatus,
+          paymentMethod: paymentMethod === 'Mixto' ? 'Efectivo' : paymentMethod,
+          items: cartItems.map((i) => ({ productId: i.product.id, qty: i.qty }))
+        }
+      });
+      setScheduledModalOpen(false);
+      clearCart();
+      showToast('Encargo programado guardado', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
 
   const cashNum = Number(cashPaid) || 0;
   const hasCashShortfall = paymentMethod === 'Efectivo' && cashPaid !== '' && cashNum > 0 && cashNum < total;
@@ -423,6 +509,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     }
 
     const payloadItems = cartItems.map((i) => ({ productId: i.product.id, qty: i.qty }));
+    const effectiveCooking = showCooking ? cooking : 'Horneadas';
     const breakdown = {
       Efectivo: Number(mixedPay.Efectivo) || 0,
       'Transferencia / QR': Number(mixedPay['Transferencia / QR']) || 0,
@@ -435,9 +522,11 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
         method: 'POST',
         body: {
           items: payloadItems,
-          cooking,
+          cooking: effectiveCooking,
           customerName,
+          customerId: customersEnabled ? selectedCustomerId : null,
           note,
+          discountManual: comboDiscount,
           paymentMethod,
           paymentBreakdown: paymentMethod === 'Mixto' ? breakdown : {},
           paymentAccountId: multiAccountsEnabled ? resolvedAccountId : null,
@@ -492,7 +581,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     } finally {
       setSubmitting(false);
     }
-  }, [units, submitting, pendingHighQty, receiptData, hasCashShortfall, mixedInvalid, mixedSum, total, cashNum, cartItems, mixedPay, cooking, customerName, note, paymentMethod, multiAccountsEnabled, resolvedAccountId, channelsEnabled, activeChannel, settings.printer, clearCart, loadPosData, onRefreshOven, showToast, posCfg.showKeyboardBlock]);
+  }, [units, submitting, pendingHighQty, receiptData, hasCashShortfall, mixedInvalid, mixedSum, total, cashNum, cartItems, mixedPay, cooking, showCooking, customerName, customersEnabled, selectedCustomerId, comboDiscount, note, paymentMethod, multiAccountsEnabled, resolvedAccountId, channelsEnabled, activeChannel, settings.printer, clearCart, loadPosData, onRefreshOven, showToast, posCfg.showKeyboardBlock]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -776,6 +865,24 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             >
               <Wallet className="w-3.5 h-3.5" /> Caja cerrada · Abrir
             </button>
+          </div>
+        )}
+
+        {/* Optional Combos strip (HIDDEN when OFF or no active combos) */}
+        {combosEnabled && combos.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {combos.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => applyCombo(c)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-[#F3D7CA] bg-[#FFF7F2] hover:border-[#D95D39] text-xs font-medium text-[#1C1917] cursor-pointer"
+              >
+                <span className="font-mono text-[#D95D39] font-semibold">{c.code}</span>
+                <span>{c.name}</span>
+                <span className="tabular-nums text-[#78716C]">{fmtMoney(c.price)}</span>
+              </button>
+            ))}
           </div>
         )}
 
@@ -1303,21 +1410,23 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
           ) : null
         ) : (
         <div className="p-3 border-t border-[#EFEAE2] bg-white space-y-2 shrink-0">
-          {/* Cooking */}
-          <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] rounded-lg p-0.5 text-xs">
-            {['Horneadas', 'Crudas'].map((c) => (
-              <button
-                key={c}
-                type="button"
-                onClick={() => setCooking(c)}
-                className={`py-1 rounded-md transition cursor-pointer ${
-                  cooking === c ? 'bg-white text-[#1C1917] font-semibold shadow-xs' : 'text-[#78716C] hover:text-[#1C1917]'
-                }`}
-              >
-                {c}
-              </button>
-            ))}
-          </div>
+          {/* Cooking (optional from Config > Mostrador) */}
+          {showCooking && (
+            <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] rounded-lg p-0.5 text-xs">
+              {['Horneadas', 'Crudas'].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setCooking(c)}
+                  className={`py-1 rounded-md transition cursor-pointer ${
+                    cooking === c ? 'bg-white text-[#1C1917] font-semibold shadow-xs' : 'text-[#78716C] hover:text-[#1C1917]'
+                  }`}
+                >
+                  {c}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Collapsible Cliente / Nota */}
           {!showMeta ? (
@@ -1331,13 +1440,44 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </button>
           ) : (
             <div className="space-y-1.5">
-              <input
-                type="text"
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                placeholder="Cliente (opcional)"
-                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
-              />
+              <div className="space-y-1">
+                <input
+                  type="text"
+                  list={customersEnabled ? 'stocksys-customers-list' : undefined}
+                  value={customerName}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCustomerName(val);
+                    if (customersEnabled) {
+                      const match = customers.find((c) => c.name.toLowerCase() === val.trim().toLowerCase());
+                      setSelectedCustomerId(match ? match.id : null);
+                    }
+                  }}
+                  placeholder="Cliente (opcional)"
+                  className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
+                />
+                {customersEnabled && customers.length > 0 && (
+                  <datalist id="stocksys-customers-list">
+                    {customers.map((c) => <option key={c.id} value={c.name} />)}
+                  </datalist>
+                )}
+                {customersEnabled && selectedCustomerId && (() => {
+                  const cust = customers.find((c) => c.id === selectedCustomerId);
+                  if (!cust) return null;
+                  return (
+                    <div className="flex items-center justify-between gap-1 text-[11px] px-1">
+                      <span className="text-[#78716C]">{cust.stampsCount} sellos</span>
+                      <button
+                        type="button"
+                        onClick={() => loadCustomerLastOrder(cust)}
+                        className="text-[#D95D39] font-semibold hover:underline cursor-pointer"
+                      >
+                        Lo de siempre
+                      </button>
+                    </div>
+                  );
+                })()}
+              </div>
               <input
                 type="text"
                 value={note}
@@ -1345,6 +1485,27 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                 placeholder="Nota horno (ej: picantes aparte)"
                 className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
               />
+              {quickNotesEnabled && quickNoteChips.length > 0 && (
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {quickNoteChips.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => {
+                        setNote((prev) => {
+                          const trimmed = prev.trim();
+                          if (!trimmed) return chip;
+                          if (trimmed.includes(chip)) return trimmed;
+                          return `${trimmed} · ${chip}`;
+                        });
+                      }}
+                      className="px-2 py-0.5 rounded-full border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#D95D39] text-[10px] text-[#57534E] cursor-pointer"
+                    >
+                      + {chip}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -1507,6 +1668,20 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
+          {/* Optional Save as Scheduled Order button (HIDDEN when OFF) */}
+          {scheduledEnabled && units > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSchForm((f) => ({ ...f, pickupDate: todayISO() }));
+                setScheduledModalOpen(true);
+              }}
+              className="w-full py-1.5 px-2.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] text-xs font-medium text-[#44403C] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Clock className="w-3.5 h-3.5" /> Guardar como encargo
+            </button>
+          )}
+
           {/* Unified CTA with total */}
           <button
             type="button"
@@ -1546,6 +1721,32 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
           if (req) applyQtyChange(req.id, fixedQty, { ...req, refocusCmd: req.source === 'keyboard' });
         }}
       />
+
+      {/* Scheduled Order Modal */}
+      <Modal open={scheduledModalOpen} onClose={() => setScheduledModalOpen(false)} title="Guardar como encargo" subtitle={`${units} ítems · ${fmtMoney(total)}`} maxWidth="max-w-sm">
+        <form onSubmit={handleSaveScheduled} className="space-y-2.5 text-xs">
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="text-[#57534E] font-medium block mb-1">Fecha retiro</label>
+              <input type="date" required value={schForm.pickupDate} onChange={(e) => setSchForm((f) => ({ ...f, pickupDate: e.target.value }))} className="w-full px-2 py-1.5 rounded-lg border border-[#D6CFC5]" />
+            </div>
+            <div>
+              <label className="text-[#57534E] font-medium block mb-1">Hora retiro</label>
+              <input type="time" required value={schForm.pickupTime} onChange={(e) => setSchForm((f) => ({ ...f, pickupTime: e.target.value }))} className="w-full px-2 py-1.5 rounded-lg border border-[#D6CFC5]" />
+            </div>
+          </div>
+          <input type="text" placeholder="Nombre cliente" value={customerName} onChange={(e) => setCustomerName(e.target.value)} className="w-full px-2.5 py-1.5 rounded-lg border border-[#D6CFC5]" />
+          <input type="text" placeholder="Teléfono (opc.)" value={schForm.phone} onChange={(e) => setSchForm((f) => ({ ...f, phone: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#D6CFC5]" />
+          <select value={schForm.paymentStatus} onChange={(e) => setSchForm((f) => ({ ...f, paymentStatus: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] bg-[#FAF8F5]">
+            <option value="pending">Paga al retirar</option>
+            <option value="paid">Ya pagado</option>
+          </select>
+          <div className="flex justify-end gap-2 pt-1">
+            <button type="button" onClick={() => setScheduledModalOpen(false)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] cursor-pointer">Cancelar</button>
+            <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Guardar encargo</button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Receipt preview */}
       {receiptData && (

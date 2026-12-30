@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Ban, Lock, Plus, Printer, Trash2, Unlock } from 'lucide-react';
+import { ArrowLeftRight, Ban, Copy, Lock, Plus, Printer, Trash2, Unlock } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
-import { fmtDateTime, fmtMoney } from '../lib/format.js';
+import { fmtDateTime, fmtMoney, fmtShortMoney, todayISO } from '../lib/format.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
@@ -10,6 +10,7 @@ import { Modal } from '../components/ui.jsx';
 
 const EXPENSE_CATS = ['proveedor', 'insumos', 'retiro', 'delivery', 'otro'];
 const CANCEL_REASONS = ['Error de carga', 'Cliente canceló', 'Sin stock'];
+const DAY_EVENT_CHIPS = ['Partido en el club', 'Lluvia', 'Feriado', 'Semana Santa / Pascua'];
 
 export default function CashPage({ onRefreshOven }) {
   const { user } = useAuth();
@@ -23,14 +24,23 @@ export default function CashPage({ onRefreshOven }) {
   const [loading, setLoading] = useState(true);
 
   const [openingCash, setOpeningCash] = useState('0');
+  const [orphanInfo, setOrphanInfo] = useState({ count: 0, total: null, blindMode: false });
+  const [attachOrphans, setAttachOrphans] = useState(true);
   const [expAmount, setExpAmount] = useState('');
   const [expCat, setExpCat] = useState('insumos');
   const [expDesc, setExpDesc] = useState('');
   const [countedCash, setCountedCash] = useState('');
   const [closeNotes, setCloseNotes] = useState('');
+  const [closeEventTags, setCloseEventTags] = useState([]);
   const [showCloseModal, setShowCloseModal] = useState(false);
   const [cancelOrder, setCancelOrder] = useState(null);
   const [cancelReason, setCancelReason] = useState('');
+  const [payOrder, setPayOrder] = useState(null);
+  const [payMethod, setPayMethod] = useState('Efectivo');
+  const [payCashPaid, setPayCashPaid] = useState('');
+  const [payMixed, setPayMixed] = useState({ Efectivo: '', 'Transferencia / QR': '', Tarjeta: '' });
+  const [payAccounts, setPayAccounts] = useState([]);
+  const [payAccountId, setPayAccountId] = useState(null);
   const [previewOrder, setPreviewOrder] = useState(null);
 
   const load = useCallback(async () => {
@@ -40,6 +50,11 @@ export default function CashPage({ onRefreshOven }) {
         apiFetch('/api/cash/history')
       ]);
       setSession(cur.session);
+      setOrphanInfo({
+        count: Number(cur.orphanTodayOrdersCount) || 0,
+        total: cur.orphanTodayTotal,
+        blindMode: Boolean(cur.blindMode)
+      });
       setHistory(hist);
       if (cur.session) {
         const ordList = await apiFetch(`/api/orders?sessionId=${cur.session.id}&limit=150`);
@@ -61,8 +76,65 @@ export default function CashPage({ onRefreshOven }) {
   async function handleOpenCash(e) {
     e.preventDefault();
     try {
-      await apiFetch('/api/cash/open', { method: 'POST', body: { openingCash: Number(openingCash) || 0 } });
-      showToast('Caja abierta', { type: 'success' });
+      const res = await apiFetch('/api/cash/open', {
+        method: 'POST',
+        body: { openingCash: Number(openingCash) || 0, attachTodayOrphans: attachOrphans }
+      });
+      const extra = res.attachedOrphansCount > 0 ? ` · ${res.attachedOrphansCount} pedido(s) previos incluidos` : '';
+      showToast(`Caja abierta${extra}`, { type: 'success' });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function openChangePayment(order) {
+    setPayOrder(order);
+    setPayMethod(order.payment_method || 'Efectivo');
+    setPayCashPaid(order.cash_paid > 0 ? String(order.cash_paid) : String(order.total || 0));
+    const bd = order.payment_breakdown || {};
+    setPayMixed({
+      Efectivo: bd.Efectivo ? String(bd.Efectivo) : '',
+      'Transferencia / QR': bd['Transferencia / QR'] ? String(bd['Transferencia / QR']) : '',
+      Tarjeta: bd.Tarjeta ? String(bd.Tarjeta) : ''
+    });
+    setPayAccountId(order.payment_account_id || null);
+    if (settings?.pos?.enableMultiAccounts) {
+      try {
+        const list = await apiFetch('/api/payment-accounts');
+        setPayAccounts(list);
+        if (!order.payment_account_id && list.length > 0) {
+          const avail = list.find((a) => !a.limitReached) || list[0];
+          setPayAccountId(avail.id);
+        }
+      } catch {
+        setPayAccounts([]);
+      }
+    } else {
+      setPayAccounts([]);
+    }
+  }
+
+  async function handleSavePaymentChange(e) {
+    e.preventDefault();
+    if (!payOrder) return;
+    try {
+      const breakdown = {
+        Efectivo: Number(payMixed.Efectivo) || 0,
+        'Transferencia / QR': Number(payMixed['Transferencia / QR']) || 0,
+        Tarjeta: Number(payMixed.Tarjeta) || 0
+      };
+      await apiFetch(`/api/orders/${payOrder.id}/payment`, {
+        method: 'PATCH',
+        body: {
+          paymentMethod: payMethod,
+          paymentBreakdown: payMethod === 'Mixto' ? breakdown : {},
+          paymentAccountId: settings?.pos?.enableMultiAccounts ? payAccountId : null,
+          cashPaid: payMethod === 'Efectivo' ? (Number(payCashPaid) || payOrder.total) : 0
+        }
+      });
+      setPayOrder(null);
+      showToast('Medio de pago actualizado', { type: 'success' });
       await load();
     } catch (err) {
       showToast(err.message, { type: 'error' });
@@ -94,20 +166,44 @@ export default function CashPage({ onRefreshOven }) {
     }
   }
 
+  async function handleCopyWhatsappSummary(sessionId) {
+    try {
+      const res = await apiFetch(`/api/cash/sessions/${sessionId}/whatsapp-summary`);
+      await navigator.clipboard.writeText(res.text);
+      showToast('Resumen copiado para WhatsApp', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
   async function handleCloseCash(e) {
     e.preventDefault();
     try {
+      const tagsToSave = [...closeEventTags];
       const res = await apiFetch('/api/cash/close', {
         method: 'POST',
         body: { countedCash: Number(countedCash), notes: closeNotes }
       });
+      if (tagsToSave.length > 0) {
+        const d = todayISO();
+        await Promise.all(
+          tagsToSave.map((tag) => apiFetch('/api/day-events', { method: 'POST', body: { eventDate: d, tag } }).catch(() => {}))
+        );
+      }
       setShowCloseModal(false);
       setCountedCash('');
       setCloseNotes('');
+      setCloseEventTags([]);
       if (res.session.blindMode) {
         showToast('Caja cerrada · El Dueño verá la diferencia en el historial', { type: 'success' });
       } else {
-        showToast(`Caja cerrada · Diferencia ${fmtMoney(res.session.difference)}`, { type: 'success' });
+        showToast(`Caja cerrada · Diferencia ${fmtMoney(res.session.difference)}`, {
+          type: 'success',
+          duration: 6500,
+          action: settings?.pos?.enableWhatsappSummary
+            ? { label: 'Copiar WhatsApp', onClick: () => handleCopyWhatsappSummary(res.session.id) }
+            : undefined
+        });
       }
       await load();
     } catch (err) {
@@ -164,6 +260,20 @@ export default function CashPage({ onRefreshOven }) {
               className="w-full text-center py-2 text-xl font-semibold rounded-xl border border-[#D6CFC5] tabular-nums focus:outline-none focus:border-[#D95D39]"
             />
           </div>
+          {orphanInfo.count > 0 && (
+            <label className="flex items-start gap-2 text-left text-xs p-2.5 rounded-xl bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={attachOrphans}
+                onChange={(e) => setAttachOrphans(e.target.checked)}
+                className="mt-0.5 accent-[#D95D39]"
+              />
+              <span>
+                Incluir <strong>{orphanInfo.count}</strong> pedido(s) cobrado(s) hoy antes de abrir caja
+                {!orphanInfo.blindMode && orphanInfo.total > 0 ? ` (${fmtMoney(orphanInfo.total)})` : ''}
+              </span>
+            </label>
+          )}
           <button type="submit" className="w-full py-2.5 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold text-sm cursor-pointer">
             Abrir
           </button>
@@ -314,21 +424,21 @@ export default function CashPage({ onRefreshOven }) {
                   <tr>
                     <th className="px-3.5 py-2">#</th>
                     <th className="px-3 py-2">Detalle</th>
-                    <th className="px-3 py-2">Pago</th>
-                    <th className="px-3 py-2 text-right">Total</th>
+                    {!isBlind && <th className="px-3 py-2">Pago</th>}
+                    {!isBlind && <th className="px-3 py-2 text-right">Total</th>}
                     <th className="px-3 py-2 text-center">Estado</th>
                     <th className="px-3.5 py-2 text-right">Acciones</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F0EBE3]">
                   {orders.length === 0 ? (
-                    <tr><td colSpan={6} className="py-8 text-center text-[#A8A29E]">Sin pedidos aún</td></tr>
+                    <tr><td colSpan={isBlind ? 4 : 6} className="py-8 text-center text-[#A8A29E]">Sin pedidos aún</td></tr>
                   ) : orders.map((o) => (
                     <tr key={o.id} className={o.status === 'cancelled' ? 'opacity-45 bg-[#FAF8F5]' : 'hover:bg-[#FAF8F5]'}>
                       <td className="px-3.5 py-2 font-medium tabular-nums">#{o.order_number}</td>
                       <td className="px-3 py-2 text-[#44403C]">{o.items.map((i) => `${i.qty}× ${i.product_name}`).join(', ')}</td>
-                      <td className="px-3 py-2 text-[#57534E]">{o.payment_method === 'Transferencia / QR' ? 'Transf./QR' : o.payment_method}</td>
-                      <td className="px-3 py-2 text-right font-semibold tabular-nums">{fmtMoney(o.total)}</td>
+                      {!isBlind && <td className="px-3 py-2 text-[#57534E]">{o.payment_method === 'Transferencia / QR' ? 'Transf./QR' : o.payment_method}</td>}
+                      {!isBlind && <td className="px-3 py-2 text-right font-semibold tabular-nums">{fmtMoney(o.total)}</td>}
                       <td className="px-3 py-2 text-center">
                         <span className={`px-2 py-0.5 rounded-full font-medium ${
                           o.status === 'cancelled' ? 'bg-[#FEE2E2] text-[#B91C1C]' :
@@ -343,11 +453,21 @@ export default function CashPage({ onRefreshOven }) {
                           <button
                             type="button"
                             onClick={() => setPreviewOrder(o)}
-                            title="Ver / Reimprimir ticket"
+                            title={isBlind ? 'Ver / Reimprimir comanda' : 'Ver / Reimprimir ticket'}
                             className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] text-[#57534E] hover:text-[#1C1917] inline-flex items-center justify-center cursor-pointer"
                           >
                             <Printer className="w-3.5 h-3.5" />
                           </button>
+                          {canCancel && o.status !== 'cancelled' && !isBlind && (
+                            <button
+                              type="button"
+                              onClick={() => openChangePayment(o)}
+                              title="Cambiar medio de pago"
+                              className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#D95D39] text-[#57534E] hover:text-[#D95D39] inline-flex items-center justify-center cursor-pointer"
+                            >
+                              <ArrowLeftRight className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           {canCancel && o.status !== 'cancelled' && (
                             <button
                               type="button"
@@ -405,16 +525,28 @@ export default function CashPage({ onRefreshOven }) {
                   }`}>
                     {h.blindMode ? 'Oculto' : h.difference >= 0 ? `+${fmtMoney(h.difference)}` : fmtMoney(h.difference)}
                   </td>
-                  <td className="px-3.5 py-2 text-right">
+                  <td className="px-3.5 py-2 text-right whitespace-nowrap">
                     {!h.blindMode && (
-                      <button
-                        type="button"
-                        onClick={() => handlePrintCashClose(h.id)}
-                        title="Imprimir cierre 80mm"
-                        className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] text-[#57534E] inline-flex items-center justify-center cursor-pointer"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="inline-flex items-center gap-1">
+                        {settings?.pos?.enableWhatsappSummary && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyWhatsappSummary(h.id)}
+                            title="Copiar resumen WhatsApp"
+                            className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#15803D] text-[#57534E] hover:text-[#15803D] inline-flex items-center justify-center cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handlePrintCashClose(h.id)}
+                          title="Imprimir cierre 80mm"
+                          className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] text-[#57534E] inline-flex items-center justify-center cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     )}
                   </td>
                 </tr>
@@ -481,6 +613,27 @@ export default function CashPage({ onRefreshOven }) {
               className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD3]"
             />
 
+            <div className="space-y-1">
+              <div className="text-[11px] text-[#78716C]">Evento del día (opcional, para Inteligencia)</div>
+              <div className="flex flex-wrap gap-1">
+                {DAY_EVENT_CHIPS.map((tag) => {
+                  const active = closeEventTags.includes(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => setCloseEventTags((prev) => active ? prev.filter((t) => t !== tag) : [...prev, tag])}
+                      className={`px-2 py-0.5 rounded-full border text-[11px] cursor-pointer ${
+                        active ? 'bg-[#292524] text-white border-[#292524]' : 'bg-[#FAF8F5] border-[#E4DDD3] text-[#57534E]'
+                      }`}
+                    >
+                      {tag}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="flex justify-end gap-2 pt-1">
               <button type="button" onClick={() => setShowCloseModal(false)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">
                 Cancelar
@@ -534,6 +687,106 @@ export default function CashPage({ onRefreshOven }) {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Change Payment Method Modal */}
+      <Modal
+        open={Boolean(payOrder)}
+        onClose={() => setPayOrder(null)}
+        title={payOrder ? `Cambiar pago · Pedido #${payOrder.order_number}` : ''}
+        subtitle={payOrder ? `Total ${fmtMoney(payOrder.total)} · No modifica stock` : ''}
+        maxWidth="max-w-sm"
+      >
+        {payOrder && (
+          <form onSubmit={handleSavePaymentChange} className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-1.5">
+              {['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'].map((pm) => (
+                <button
+                  key={pm}
+                  type="button"
+                  onClick={() => setPayMethod(pm)}
+                  className={`py-2 px-2 rounded-lg border font-medium cursor-pointer ${
+                    payMethod === pm
+                      ? 'bg-[#292524] text-white border-[#292524]'
+                      : 'bg-[#FAF8F5] text-[#44403C] border-[#E4DDD3]'
+                  }`}
+                >
+                  {pm === 'Transferencia / QR' ? 'Transf. / QR' : pm}
+                </button>
+              ))}
+            </div>
+
+            {payMethod === 'Efectivo' && (
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Paga con ($)</label>
+                <input
+                  type="number"
+                  min={payOrder.total}
+                  value={payCashPaid}
+                  onChange={(e) => setPayCashPaid(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-semibold tabular-nums"
+                />
+              </div>
+            )}
+
+            {payMethod === 'Mixto' && (
+              <div className="space-y-1.5 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+                {['Efectivo', 'Transferencia / QR', 'Tarjeta'].map((m) => (
+                  <div key={m} className="flex items-center justify-between gap-2">
+                    <span className="text-[#57534E]">{m === 'Transferencia / QR' ? 'Transf./QR' : m}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      value={payMixed[m]}
+                      onChange={(e) => setPayMixed((p) => ({ ...p, [m]: e.target.value }))}
+                      placeholder="0"
+                      className="w-28 text-right px-2 py-1 rounded border border-[#E4DDD3] bg-white font-medium tabular-nums"
+                    />
+                  </div>
+                ))}
+                <div className="flex justify-between pt-1 border-t border-[#E4DDD3] font-medium tabular-nums">
+                  <span>Suma</span>
+                  <span>
+                    {fmtMoney((Number(payMixed.Efectivo) || 0) + (Number(payMixed['Transferencia / QR']) || 0) + (Number(payMixed.Tarjeta) || 0))} / {fmtMoney(payOrder.total)}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {settings?.pos?.enableMultiAccounts && payAccounts.length >= 2 && (
+              payMethod === 'Transferencia / QR' || (payMethod === 'Mixto' && Number(payMixed['Transferencia / QR']) > 0)
+            ) && (
+              <div className="space-y-1">
+                <label className="font-medium text-[#57534E] block">Cuenta de transferencia</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {payAccounts.map((acc) => (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      onClick={() => setPayAccountId(acc.id)}
+                      className={`px-2.5 py-1.5 rounded-lg border text-left cursor-pointer ${
+                        payAccountId === acc.id
+                          ? 'bg-[#FFF3EC] border-[#D95D39] text-[#1C1917] font-medium'
+                          : 'bg-[#FAF8F5] border-[#E4DDD3] text-[#57534E]'
+                      }`}
+                    >
+                      {acc.name} · {fmtShortMoney(acc.monthTotal)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setPayOrder(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">
+                Cancelar
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">
+                Guardar pago
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
 
       {previewOrder && (

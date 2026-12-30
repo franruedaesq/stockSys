@@ -7,7 +7,7 @@ import http from 'node:http';
 import { createBackupSnapshot, getSchemaVersion, openDatabase, localDateString } from '../server/db/database.js';
 import { DatabaseSync } from 'node:sqlite';
 import { seedDatabase } from '../server/db/seed.js';
-import { clearAllSessions } from '../server/middleware/auth.js';
+import { applyOwnerPinRescue, clearAllSessions } from '../server/middleware/auth.js';
 import { createApp } from '../server/app.js';
 import {
   buildCalibrationTicket,
@@ -18,6 +18,9 @@ import {
   buildPrintableHtml,
   buildTestTicket
 } from '../server/services/escpos.js';
+import { buildAfipQrUrl, defaultFiscalProvider } from '../server/services/fiscalProvider.js';
+import { createMercadoPagoProvider } from '../server/services/mercadopagoProvider.js';
+import { printDocument } from '../server/services/printer.js';
 
 async function startTestServer(runtime = {}) {
   clearAllSessions();
@@ -480,7 +483,7 @@ test('printer calibration ticket, cut modes, 42/48 cols, codePages, and electron
   }
 });
 
-test('SQLite migration v1 -> v3 preserves existing data, creates backups, and sets user_version = 3', () => {
+test('SQLite migration v1 -> v4 preserves existing data, creates backups, and sets user_version = 4', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-mig-test-'));
   const dbFile = path.join(tmpDir, 'legacy.db');
   try {
@@ -502,9 +505,15 @@ test('SQLite migration v1 -> v3 preserves existing data, creates backups, and se
     `);
     raw.close();
 
-    // Open with openDatabase -> triggers v1 -> v2 -> v3 migration + backups
+    // Open with openDatabase -> triggers v1 -> v2 -> v3 -> v4 migration + backups
     const migrated = openDatabase(dbFile);
-    assert.equal(getSchemaVersion(migrated), 3);
+    assert.equal(getSchemaVersion(migrated), 4);
+    assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
+    const expectedTables = ['scheduled_orders', 'day_events', 'customers', 'stock_receipts', 'combos', 'combo_items', 'fiscal_invoices'];
+    const existingTables = new Set(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
+    for (const t of expectedTables) {
+      assert.equal(existingTables.has(t), true, `Missing migrated table: ${t}`);
+    }
     const prods = migrated.prepare('SELECT code, stock, is_consignment, uses_freezer, unit_type FROM products ORDER BY id').all();
     assert.equal(prods.length, 2);
     assert.equal(prods[0].stock, 30);
@@ -536,6 +545,8 @@ test('SQLite migration v1 -> v3 preserves existing data, creates backups, and se
     // Pre-migration backups exist
     const backupsV2 = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v2'));
     assert.equal(backupsV2.length, 1);
+    const backupsV4 = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v4'));
+    assert.equal(backupsV4.length, 1);
     migrated.close();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -937,5 +948,495 @@ test('Fase 2: CSV catalog, remito metadata, multi-accounts + QR, sales channels,
     assert.ok(rep.byChannel.some((c) => c.channelName === 'PedidosYa' && c.revenue === 6900));
   } finally {
     await close();
+  }
+});
+
+test('Fase 2.5 Hardening: delivered_at local, orphan attach, blind orders masking, change payment, closed cash lock, backup on close, and USB fallback', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-harden-'));
+  const { db, req, close } = await startTestServer({ backupsDir: tmpDir });
+  try {
+    const ownerToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } })).data.token;
+    const empToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } })).data.token;
+    const prods = (await req('/api/products', { token: ownerToken })).data;
+    const criolla = prods.find((p) => p.code === 'CR');
+    const stockBefore = criolla.stock;
+
+    // 1. showOvenPanel: false -> delivered_at uses localTimestamp() matching created_at
+    await req('/api/settings/pos', {
+      method: 'PUT',
+      token: ownerToken,
+      body: { showOvenPanel: false, showCookingToggle: false, blindCashClose: true, enableMultiAccounts: true }
+    });
+    const orphanOrderRes = await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: criolla.id, qty: 2 }], paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(orphanOrderRes.status, 201);
+    const orphanOrder = orphanOrderRes.data.order;
+    assert.equal(orphanOrder.status, 'delivered');
+    assert.equal(orphanOrder.delivered_at.slice(0, 16), orphanOrder.created_at.slice(0, 16));
+
+    // 2. GET /api/cash/current reports orphan today order (masked for employee)
+    const curOwner = (await req('/api/cash/current', { token: ownerToken })).data;
+    assert.equal(curOwner.orphanTodayOrdersCount, 1);
+    assert.equal(curOwner.orphanTodayTotal, criolla.price * 2);
+    const curEmp = (await req('/api/cash/current', { token: empToken })).data;
+    assert.equal(curEmp.orphanTodayOrdersCount, 1);
+    assert.equal(curEmp.orphanTodayTotal, null);
+
+    // 3. Open cash with attachTodayOrphans: true -> attaches orphan order
+    const openRes = (await req('/api/cash/open', {
+      method: 'POST',
+      token: ownerToken,
+      body: { openingCash: 10000, attachTodayOrphans: true }
+    })).data;
+    assert.equal(openRes.attachedOrphansCount, 1);
+    assert.equal(openRes.session.expectedCash, 10000 + criolla.price * 2);
+
+    // 4. blindCashClose masks GET /api/orders & GET /api/orders/:id for Employee, NOT Owner
+    const empOrders = (await req(`/api/orders?sessionId=${openRes.session.id}`, { token: empToken })).data;
+    assert.equal(empOrders.length, 1);
+    assert.equal(empOrders[0].total, null);
+    assert.equal(empOrders[0].subtotal, null);
+    assert.equal(empOrders[0].payment_method, null);
+    assert.equal(empOrders[0].payment_breakdown, null);
+    assert.equal(empOrders[0].items[0].subtotal, null);
+    assert.equal(empOrders[0].blindMode, true);
+    const empSingle = (await req(`/api/orders/${orphanOrder.id}`, { token: empToken })).data;
+    assert.equal(empSingle.total, null);
+
+    const ownerOrders = (await req(`/api/orders?sessionId=${openRes.session.id}`, { token: ownerToken })).data;
+    assert.equal(ownerOrders[0].total, criolla.price * 2);
+
+    // 5. PATCH /api/orders/:id/payment: Employee without permission gets 403
+    const forbiddenPay = await req(`/api/orders/${orphanOrder.id}/payment`, {
+      method: 'PATCH',
+      token: empToken,
+      body: { paymentMethod: 'Transferencia / QR' }
+    });
+    assert.equal(forbiddenPay.status, 403);
+
+    // Owner changes payment Efectivo -> Transferencia / QR with account; stock MUST NOT change
+    const acc = (await req('/api/payment-accounts', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Cuenta A', alias: 'cuenta.a.mp', cbu: '0001' }
+    })).data;
+    const stockMid = (await req('/api/products', { token: ownerToken })).data.find((p) => p.code === 'CR').stock;
+    assert.equal(stockMid, stockBefore - 2);
+    const changed = await req(`/api/orders/${orphanOrder.id}/payment`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { paymentMethod: 'Transferencia / QR', paymentAccountId: acc.id }
+    });
+    assert.equal(changed.status, 200);
+    assert.equal(changed.data.order.payment_method, 'Transferencia / QR');
+    assert.equal(changed.data.order.payment_account_alias, 'cuenta.a.mp');
+    assert.equal(changed.data.order.payment_account_amount, criolla.price * 2);
+    assert.ok(changed.data.order.note.includes('Efectivo → Transferencia / QR'));
+    const stockAfterPay = (await req('/api/products', { token: ownerToken })).data.find((p) => p.code === 'CR').stock;
+    assert.equal(stockAfterPay, stockMid);
+
+    // 6. Close cash -> creates cash-close backup & freezes history
+    const closed = await req('/api/cash/close', {
+      method: 'POST',
+      token: ownerToken,
+      body: { countedCash: 9500 }
+    });
+    assert.equal(closed.status, 200);
+    assert.equal(closed.data.session.expectedCash, 10000);
+    assert.equal(closed.data.session.difference, -500);
+
+    const closeBackups = fs.readdirSync(tmpDir).filter((f) => f.startsWith('stocksys-cash-close-') && f.endsWith('.db'));
+    assert.equal(closeBackups.length, 1);
+
+    // 7. Closed session blocks cancel & payment change with 409; history stays frozen
+    const blockedCancel = await req(`/api/orders/${orphanOrder.id}/cancel`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { reason: 'Tarde' }
+    });
+    assert.equal(blockedCancel.status, 409);
+
+    const blockedPay = await req(`/api/orders/${orphanOrder.id}/payment`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { paymentMethod: 'Tarjeta' }
+    });
+    assert.equal(blockedPay.status, 409);
+
+    const hist = (await req('/api/cash/history', { token: ownerToken })).data;
+    assert.equal(hist[0].expectedCash, 10000);
+    assert.equal(hist[0].difference, -500);
+
+    // 8. Check direct DB closed-session integrity even if row mutated externally
+    db.prepare("UPDATE orders SET status = 'cancelled' WHERE id = ?").run(orphanOrder.id);
+    const histFrozen = (await req('/api/cash/history', { token: ownerToken })).data;
+    assert.equal(histFrozen[0].expectedCash, 10000);
+    assert.equal(histFrozen[0].difference, -500);
+
+    // 9. USB RAW failure falls back cleanly to electron_silent with Spanish message
+    const fb = await printDocument({
+      printerConfig: { mode: 'usb', usbPrinterName: 'NO_EXISTE_POS80', allowSilentFallback: true },
+      rawBuffer: Buffer.from([0x1b, 0x40]),
+      html: '<html><body>Test</body></html>',
+      runtime: {
+        printHtmlSilent: async () => ({ sent: true, mode: 'electron_silent', target: 'POS80' })
+      }
+    });
+    assert.equal(fb.sent, true);
+    assert.equal(fb.fallbackFrom, 'usb');
+    assert.ok(fb.message.includes('Driver silencioso'));
+  } finally {
+    await close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Combinaciones cruzadas: Promo + Canal + Kg + Mixto + Cuenta -> cambio a Efectivo -> Anulación + rescate PIN', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-cross-'));
+  const { db, req, close } = await startTestServer({ backupsDir: tmpDir });
+  try {
+    const ownerToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } })).data.token;
+    await req('/api/settings/pos', {
+      method: 'PUT',
+      token: ownerToken,
+      body: { enableSalesChannels: true, enableMultiAccounts: true, enableDecimalQty: true }
+    });
+
+    // Enable promo: 10% off from 2 units
+    const promos = (await req('/api/promos', { token: ownerToken })).data;
+    if (promos.length > 0) {
+      await req(`/api/promos/${promos[0].id}`, {
+        method: 'PATCH',
+        token: ownerToken,
+        body: { minQty: 2, discountType: 'percent', discountValue: 10, active: true }
+      });
+    } else {
+      await req('/api/promos', {
+        method: 'POST',
+        token: ownerToken,
+        body: { name: 'Promo 10%', minQty: 2, discountType: 'percent', discountValue: 10, active: true }
+      });
+    }
+
+    // Channel PedidosYa +15%
+    const channels = (await req('/api/sales-channels', { token: ownerToken })).data;
+    const py = channels.find((c) => c.name === 'PedidosYa');
+    await req(`/api/sales-channels/${py.id}`, { method: 'PATCH', token: ownerToken, body: { adjustmentPercent: 15 } });
+
+    // Accounts
+    const acc1 = (await req('/api/payment-accounts', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Cuenta 1', alias: 'c1.mp', monthlyLimit: 5000 }
+    })).data;
+    await req('/api/payment-accounts', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Cuenta 2', alias: 'c2.mp', monthlyLimit: 50000 }
+    });
+
+    // Product Kg (stock 5, price 10000)
+    const cats = (await req('/api/categories', { token: ownerToken })).data;
+    const helado = (await req('/api/products', {
+      method: 'POST',
+      token: ownerToken,
+      body: { categoryId: cats[0].id, code: 'HL', name: 'Helado', price: 10000, unitType: 'kg', stock: 5 }
+    })).data;
+    const criolla = (await req('/api/products', { token: ownerToken })).data.find((p) => p.code === 'CR');
+    const crStockInit = criolla.stock;
+
+    // Order: 2x Criolla ($5600) + 0.5kg Helado ($5000) = $10600 - 10% ($1060) = $9540 + 15% ($1431) = $10971
+    // Paid Mixto: Efectivo 5971 + Transf 5000 (Cuenta 1)
+    const ordRes = await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        items: [{ productId: criolla.id, qty: 2 }, { productId: helado.id, qty: 0.5 }],
+        channelId: py.id,
+        paymentMethod: 'Mixto',
+        paymentBreakdown: { Efectivo: 5971, 'Transferencia / QR': 5000 },
+        paymentAccountId: acc1.id,
+        skipPrint: true
+      }
+    });
+    assert.equal(ordRes.status, 201);
+    const ord = ordRes.data.order;
+    assert.equal(ord.subtotal, 10600);
+    assert.equal(ord.discount, 1060);
+    assert.equal(ord.channel_adjustment_amount, 1431);
+    assert.equal(ord.total, 10971);
+    assert.equal(ord.payment_account_amount, 5000);
+
+    // Check Account 1 reached monthly cap & stocks decreased cleanly
+    let accs = (await req('/api/payment-accounts', { token: ownerToken })).data;
+    assert.equal(accs.find((a) => a.id === acc1.id).monthTotal, 5000);
+    assert.equal(accs.find((a) => a.id === acc1.id).limitReached, true);
+    let pAfter = (await req('/api/products', { token: ownerToken })).data;
+    assert.equal(pAfter.find((p) => p.id === helado.id).stock, 4.5);
+    assert.equal(pAfter.find((p) => p.id === criolla.id).stock, crStockInit - 2);
+
+    // Change Mixto -> Efectivo: clears account usage, keeps stock unchanged
+    const chPay = await req(`/api/orders/${ord.id}/payment`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { paymentMethod: 'Efectivo', cashPaid: 11000 }
+    });
+    assert.equal(chPay.status, 200);
+    assert.equal(chPay.data.order.payment_account_id, null);
+    assert.equal(chPay.data.order.payment_account_amount, 0);
+    assert.equal(chPay.data.order.change_amount, 29);
+
+    accs = (await req('/api/payment-accounts', { token: ownerToken })).data;
+    assert.equal(accs.find((a) => a.id === acc1.id).monthTotal, 0);
+    assert.equal(accs.find((a) => a.id === acc1.id).limitReached, false);
+    pAfter = (await req('/api/products', { token: ownerToken })).data;
+    assert.equal(pAfter.find((p) => p.id === helado.id).stock, 4.5);
+
+    // Cancel order -> restores exact REAL stocks without float drift
+    const cancelRes = await req(`/api/orders/${ord.id}/cancel`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { reason: 'Prueba cruzada' }
+    });
+    assert.equal(cancelRes.status, 200);
+    pAfter = (await req('/api/products', { token: ownerToken })).data;
+    assert.equal(pAfter.find((p) => p.id === helado.id).stock, 5);
+    assert.equal(pAfter.find((p) => p.id === criolla.id).stock, crStockInit);
+
+    // Owner PIN rescue helper: change owner PIN -> write reset-owner-pin.txt -> run rescue -> verify 1234 works & file removed
+    const users = (await req('/api/users', { token: ownerToken })).data;
+    const owner = users.find((u) => u.role === 'owner');
+    await req(`/api/users/${owner.id}`, { method: 'PATCH', token: ownerToken, body: { pin: '9876' } });
+    const oldLogin = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+    assert.equal(oldLogin.status, 401);
+
+    const rescueFile = path.join(tmpDir, 'reset-owner-pin.txt');
+    fs.writeFileSync(rescueFile, '', 'utf8');
+    const rescueRes = applyOwnerPinRescue(db, tmpDir);
+    assert.equal(rescueRes.rescued, true);
+    assert.equal(fs.existsSync(rescueFile), false);
+    const rescuedLogin = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+    assert.equal(rescuedLogin.status, 200);
+  } finally {
+    await close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.0 Evolución: mirror backup, whatsapp summary, encargos, turnero, inteligencia, clientes, proveedores, combos y stubs Pro', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-v110-'));
+  const backupsDir = path.join(tmpDir, 'backups');
+  const mirrorDir = path.join(tmpDir, 'mirror');
+  const { db, req, close } = await startTestServer({ backupsDir });
+  try {
+    const ownerToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } })).data.token;
+    const empToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } })).data.token;
+    const prods = (await req('/api/products', { token: ownerToken })).data;
+    const criolla = prods.find((p) => p.code === 'CR');
+    const pollo = prods.find((p) => p.code === 'PO');
+    const crStockInit = criolla.stock;
+
+    // 1. All new v1.1.0 optional modules default to OFF
+    const initCfg = (await req('/api/settings', { token: ownerToken })).data;
+    assert.equal(initCfg.pos.enableWhatsappSummary, false);
+    assert.equal(initCfg.pos.enableQuickNotes, false);
+    assert.equal(initCfg.pos.enableScheduledOrders, false);
+    assert.equal(initCfg.pos.enableCustomerDisplay, false);
+    assert.equal(initCfg.pos.enableCustomers, false);
+    assert.equal(initCfg.pos.enableSupplierLedger, false);
+    assert.equal(initCfg.pos.enableCombos, false);
+    assert.equal(initCfg.pos.showOnboardingWizard, false);
+    assert.equal(initCfg.pos.enableFiscalArca, false);
+    assert.equal(initCfg.pos.enableMercadoPagoQr, false);
+
+    // Pro stubs remain disabled even if a client tries to flip them ON
+    await req('/api/settings/pos', {
+      method: 'PUT',
+      token: ownerToken,
+      body: { enableFiscalArca: true, enableMercadoPagoQr: true }
+    });
+    const afterPro = (await req('/api/settings', { token: ownerToken })).data;
+    assert.equal(afterPro.pos.enableFiscalArca, false);
+    assert.equal(afterPro.pos.enableMercadoPagoQr, false);
+
+    // 2. Mirror backup config + test-mirror + automatic copy on cash-close
+    const testMir = await req('/api/system/test-mirror', { method: 'POST', token: ownerToken, body: { mirrorBackupDir: mirrorDir } });
+    assert.equal(testMir.status, 200);
+    assert.equal(testMir.data.ok, true);
+    await req('/api/settings/system', { method: 'PUT', token: ownerToken, body: { mirrorBackupDir: mirrorDir } });
+
+    // 3. Turnero public route: OFF returns enabled: false (no auth required)
+    const turneroOff = await req('/api/public/turnero');
+    assert.equal(turneroOff.status, 200);
+    assert.equal(turneroOff.data.enabled, false);
+
+    // Turn ON v1.1.0 modules
+    await req('/api/settings/pos', {
+      method: 'PUT',
+      token: ownerToken,
+      body: {
+        enableWhatsappSummary: true,
+        enableQuickNotes: true,
+        enableScheduledOrders: true,
+        enableCustomerDisplay: true,
+        enableCustomers: true,
+        enableSupplierLedger: true,
+        enableCombos: true,
+        blindCashClose: true
+      }
+    });
+
+    // 4. Open cash session + Customers + last-order + stamps_count
+    const sess = (await req('/api/cash/open', { method: 'POST', token: ownerToken, body: { openingCash: 5000 } })).data.session;
+    const cust = (await req('/api/customers', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Lucía Pérez', phone: '3515551234', address: 'Belgrano 100' }
+    })).data;
+    const ordRes = await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        items: [{ productId: criolla.id, qty: 3 }],
+        customerId: cust.id,
+        customerName: cust.name,
+        paymentMethod: 'Efectivo',
+        skipPrint: true
+      }
+    });
+    assert.equal(ordRes.status, 201);
+    const custAfter = (await req('/api/customers', { token: ownerToken })).data.find((c) => c.id === cust.id);
+    assert.equal(custAfter.stampsCount, 1);
+    const lastOrd = (await req(`/api/customers/${cust.id}/last-order`, { token: ownerToken })).data;
+    assert.equal(lastOrd.items[0].productId, criolla.id);
+    assert.equal(lastOrd.items[0].qty, 3);
+
+    // 5. Turnero ON returns inOven order without prices or PIN
+    const turneroOn = await req('/api/public/turnero');
+    assert.equal(turneroOn.status, 200);
+    assert.equal(turneroOn.data.enabled, true);
+    assert.equal(turneroOn.data.inOven.length, 1);
+    assert.equal(turneroOn.data.inOven[0].orderNumber, ordRes.data.order.order_number);
+    assert.equal(turneroOn.data.inOven[0].total, undefined);
+
+    // 6. Scheduled order (Encargo) -> send-to-oven creates real order & deducts stock
+    const today = localDateString();
+    const sch = (await req('/api/scheduled-orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        customerName: 'Pedro',
+        pickupDate: today,
+        pickupTime: '21:30',
+        items: [{ productId: pollo.id, qty: 4 }],
+        paymentStatus: 'pending',
+        paymentMethod: 'Transferencia / QR'
+      }
+    })).data;
+    assert.equal(sch.status, 'scheduled');
+    const poBefore = (await req('/api/products', { token: ownerToken })).data.find((p) => p.id === pollo.id).stock;
+    const sent = await req(`/api/scheduled-orders/${sch.id}/send-to-oven`, { method: 'POST', token: ownerToken, body: { paymentMethod: 'Efectivo' } });
+    assert.equal(sent.status, 200);
+    assert.equal(sent.data.scheduled.status, 'sent_to_oven');
+    const poAfter = (await req('/api/products', { token: ownerToken })).data.find((p) => p.id === pollo.id).stock;
+    assert.equal(poAfter, poBefore - 4);
+
+    // 7. WhatsApp cash close summary (403 for blind Employee, 200 for Owner) + mirror backup created on close
+    await req('/api/cash/close', { method: 'POST', token: ownerToken, body: { countedCash: 5000 + criolla.price * 3 + pollo.price * 4 } });
+    const waEmp = await req(`/api/cash/sessions/${sess.id}/whatsapp-summary`, { token: empToken });
+    assert.equal(waEmp.status, 403);
+    const waOwner = await req(`/api/cash/sessions/${sess.id}/whatsapp-summary`, { token: ownerToken });
+    assert.equal(waOwner.status, 200);
+    assert.ok(waOwner.data.text.includes('Cierre de Caja'));
+    assert.ok(fs.readdirSync(mirrorDir).some((f) => f.includes('cash-close')));
+
+    // 8. Supplier ledger (stock_receipts pending -> paid)
+    const recIn = await req('/api/stock/in', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        remitoNumber: 'R-777',
+        supplier: 'Molino Sur',
+        receiptTotal: 45000,
+        paymentStatus: 'pending',
+        items: [{ productId: criolla.id, qty: 1, unitMode: 'box' }]
+      }
+    });
+    assert.equal(recIn.status, 201);
+    let ledger = (await req('/api/stock/receipts', { token: ownerToken })).data;
+    assert.equal(ledger.totalPendingDebt, 45000);
+    assert.equal(ledger.debtBySupplier[0].supplier, 'Molino Sur');
+    await req(`/api/stock/receipts/${ledger.receipts[0].id}/pay`, { method: 'PATCH', token: ownerToken, body: { paymentStatus: 'paid' } });
+    ledger = (await req('/api/stock/receipts', { token: ownerToken })).data;
+    assert.equal(ledger.totalPendingDebt, 0);
+
+    // 9. Combos CRUD
+    const combo = (await req('/api/combos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Combo Duo',
+        code: 'DUO',
+        price: 10000,
+        items: [{ productId: criolla.id, qty: 2 }, { productId: pollo.id, qty: 2 }]
+      }
+    })).data;
+    assert.equal(combo.code, 'DUO');
+    assert.ok(combo.discountAmount > 0);
+    const comboUpd = await req(`/api/combos/${combo.id}`, { method: 'PATCH', token: ownerToken, body: { price: 9500 } });
+    assert.equal(comboUpd.data.price, 9500);
+    const comboDel = await req(`/api/combos/${combo.id}`, { method: 'DELETE', token: ownerToken });
+    assert.equal(comboDel.status, 200);
+
+    // 10. Day events + Intelligence report
+    const ev = await req('/api/day-events', { method: 'POST', token: ownerToken, body: { eventDate: today, tag: 'Lluvia', note: 'Tormenta' } });
+    assert.equal(ev.status, 201);
+    const intel = (await req(`/api/reports/intelligence?from=${today}&to=${today}`, { token: ownerToken })).data;
+    assert.equal(intel.heatmap.length, 7);
+    assert.ok(intel.monthlyTrend.current.revenue > 0);
+    assert.ok(Array.isArray(intel.freezerRecommendations));
+    assert.equal(intel.eventImpact[0].tag, 'Lluvia');
+    assert.ok(intel.topCustomers.some((c) => c.name === 'Pedro'));
+    assert.ok(intel.topCustomers.some((c) => c.name === 'Lucía Pérez'));
+    assert.ok(intel.aiAnalysisPrompt.includes('Lluvia'));
+    await req(`/api/day-events/${ev.data.id}`, { method: 'DELETE', token: ownerToken });
+
+    // 11. Fiscal ARCA + Mercado Pago stubs & CAE/QR rendering when fiscal_invoice present
+    assert.equal(defaultFiscalProvider.getStatus().ready, false);
+    assert.equal((await defaultFiscalProvider.emitInvoice()).ok, false);
+    const mp = createMercadoPagoProvider(db);
+    assert.equal(mp.getStatus().ready, false);
+    assert.equal((await mp.createDynamicQrOrder()).ok, false);
+
+    const qrPayload = buildAfipQrUrl({ cuit: 20123456789, ptoVta: 1, nroCmp: 42, importe: 8400, codAut: 74123456789012 });
+    assert.ok(qrPayload.startsWith('https://www.afip.gob.ar/fe/qr/?p='));
+    const ordWithFiscal = {
+      ...ordRes.data.order,
+      fiscal_invoice: {
+        invoice_type: 'C',
+        point_of_sale: 1,
+        invoice_number: 42,
+        cae: '74123456789012',
+        cae_due_date: '2027-01-10',
+        qr_payload: qrPayload
+      }
+    };
+    const escFiscal = buildCustomerTicket(ordWithFiscal, { name: 'Local Fiscal' }, {});
+    assert.ok(escFiscal.includes(Buffer.from('FACTURA C')));
+    assert.ok(escFiscal.includes(Buffer.from('74123456789012')));
+    const htmlFiscal = buildPrintableHtml(ordWithFiscal, { name: 'Local Fiscal' }, {}, 'customer');
+    assert.ok(htmlFiscal.includes('FACTURA C'));
+    assert.ok(htmlFiscal.includes('74123456789012'));
+    assert.ok(htmlFiscal.includes('<svg'));
+
+    // Criolla stock check (initial - 3 sold + 48 box in)
+    const crFinal = (await req('/api/products', { token: ownerToken })).data.find((p) => p.id === criolla.id).stock;
+    assert.equal(crFinal, crStockInit - 3 + 48);
+  } finally {
+    await close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -12,6 +12,9 @@ import { createPrinterRouter } from './routes/printer.js';
 import { createSettingsRouter } from './routes/settings.js';
 import { createPaymentAccountsRouter } from './routes/paymentAccounts.js';
 import { createSalesChannelsRouter } from './routes/salesChannels.js';
+import { createScheduledOrdersRouter } from './routes/scheduledOrders.js';
+import { createCustomersRouter } from './routes/customers.js';
+import { createCombosRouter } from './routes/combos.js';
 
 export function createApp(db, runtime = {}) {
   const app = express();
@@ -31,12 +34,15 @@ export function createApp(db, runtime = {}) {
   app.use('/api', createProductsRouter(db));
   app.use('/api', createStockRouter(db));
   app.use('/api', createOrdersRouter(db, runtime));
-  app.use('/api', createCashRouter(db));
+  app.use('/api', createCashRouter(db, runtime));
   app.use('/api', createReportsRouter(db));
   app.use('/api', createPrinterRouter(db, runtime));
   app.use('/api', createSettingsRouter(db, runtime));
   app.use('/api', createPaymentAccountsRouter(db));
   app.use('/api', createSalesChannelsRouter(db));
+  app.use('/api', createScheduledOrdersRouter(db));
+  app.use('/api', createCustomersRouter(db));
+  app.use('/api', createCombosRouter(db));
 
   // Unknown API route handler
   app.use('/api', (req, res) => {

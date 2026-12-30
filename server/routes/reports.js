@@ -296,6 +296,220 @@ export function createReportsRouter(db) {
     res.json(getReportData(db, from, to));
   });
 
+  // Day events (tags for weather, football match, holidays, Easter, etc.)
+  router.get('/day-events', auth, (req, res) => {
+    const rows = db.prepare('SELECT * FROM day_events ORDER BY event_date DESC, id DESC LIMIT 200').all();
+    res.json(rows.map((r) => ({
+      id: r.id,
+      eventDate: r.event_date,
+      tag: r.tag,
+      note: r.note || '',
+      createdAt: r.created_at
+    })));
+  });
+
+  router.post('/day-events', auth, (req, res) => {
+    const { eventDate, tag, note = '' } = req.body || {};
+    const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(String(eventDate || '')) ? String(eventDate) : localDateString();
+    const cleanTag = String(tag || '').trim().slice(0, 60);
+    if (!cleanTag) {
+      return res.status(400).json({ error: 'Indicá una etiqueta de evento.' });
+    }
+    db.prepare(`
+      INSERT INTO day_events (event_date, tag, note, user_id)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(event_date, tag) DO UPDATE SET note = excluded.note
+    `).run(cleanDate, cleanTag, String(note || '').trim(), req.user.id);
+    const saved = db.prepare('SELECT * FROM day_events WHERE event_date = ? AND tag = ?').get(cleanDate, cleanTag);
+    res.status(201).json({
+      id: saved.id,
+      eventDate: saved.event_date,
+      tag: saved.tag,
+      note: saved.note || ''
+    });
+  });
+
+  router.delete('/day-events/:id', auth, requireOwner, (req, res) => {
+    db.prepare('DELETE FROM day_events WHERE id = ?').run(Number(req.params.id));
+    res.json({ ok: true });
+  });
+
+  // Local Business Intelligence panel (100% offline, $0)
+  router.get('/reports/intelligence', auth, requireOwner, (req, res) => {
+    const today = localDateString();
+    const d90 = new Date(Date.now() - 89 * 86400000);
+    const defaultFrom = localDateString(d90);
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from || '')) ? String(req.query.from) : defaultFrom;
+    const to = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to || '')) ? String(req.query.to) : today;
+    const fromTs = `${from} 00:00:00`;
+    const toTs = `${to} 23:59:59`;
+
+    const orders = db.prepare(`
+      SELECT id, total, customer_name, customer_id, created_at
+      FROM orders
+      WHERE status != 'cancelled' AND created_at BETWEEN ? AND ?
+      ORDER BY created_at ASC
+    `).all(fromTs, toTs);
+
+    // 1. Heatmap: 7 days (Lun=0 .. Dom=6) x 4 slots
+    const DAYS = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
+    const SLOTS = [
+      { id: 'morning', label: 'Mañana (<12h)' },
+      { id: 'lunch', label: 'Mediodía (12–15h)' },
+      { id: 'afternoon', label: 'Tarde (15–19h)' },
+      { id: 'night', label: 'Noche (19h+)' }
+    ];
+    const heatmap = DAYS.map((day) => ({
+      day,
+      slots: SLOTS.map((s) => ({ slot: s.id, label: s.label, orders: 0, revenue: 0 }))
+    }));
+
+    const dailyRevenue = new Map();
+    const custMap = new Map();
+    for (const o of orders) {
+      const str = String(o.created_at || '');
+      const datePart = str.slice(0, 10);
+      const hour = Number(str.slice(11, 13)) || 0;
+      const dt = new Date(`${datePart}T12:00:00`);
+      const jsDay = dt.getDay(); // 0=Dom..6=Sab
+      const monIdx = (jsDay + 6) % 7;
+      const slotIdx = hour < 12 ? 0 : hour < 15 ? 1 : hour < 19 ? 2 : 3;
+      heatmap[monIdx].slots[slotIdx].orders += 1;
+      heatmap[monIdx].slots[slotIdx].revenue += Number(o.total) || 0;
+
+      const prevD = dailyRevenue.get(datePart) || { date: datePart, orders: 0, revenue: 0 };
+      prevD.orders += 1;
+      prevD.revenue += Number(o.total) || 0;
+      dailyRevenue.set(datePart, prevD);
+
+      const cName = String(o.customer_name || '').trim();
+      if (cName) {
+        const key = cName.toLowerCase();
+        const prevC = custMap.get(key) || { name: cName, orders: 0, totalSpent: 0 };
+        prevC.orders += 1;
+        prevC.totalSpent += Number(o.total) || 0;
+        custMap.set(key, prevC);
+      }
+    }
+
+    // 2. Monthly trend (last 6 months + current vs previous)
+    const monthlyRows = db.prepare(`
+      SELECT substr(created_at, 1, 7) AS ym, COUNT(*) AS orders, COALESCE(SUM(total), 0) AS revenue
+      FROM orders
+      WHERE status != 'cancelled'
+      GROUP BY ym
+      ORDER BY ym DESC
+      LIMIT 6
+    `).all().reverse();
+
+    const curYm = today.slice(0, 7);
+    const prevDate = new Date(Number(today.slice(0, 4)), Number(today.slice(5, 7)) - 2, 1);
+    const prevYm = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
+    const curMonth = monthlyRows.find((m) => m.ym === curYm) || { ym: curYm, orders: 0, revenue: 0 };
+    const prevMonth = monthlyRows.find((m) => m.ym === prevYm) || { ym: prevYm, orders: 0, revenue: 0 };
+    const deltaPercent = prevMonth.revenue > 0
+      ? Number((((curMonth.revenue - prevMonth.revenue) / prevMonth.revenue) * 100).toFixed(1))
+      : null;
+
+    // 3. Freezer recommendations
+    const repData = getReportData(db, from, to);
+    const freezerRecommendations = [];
+    for (const item of repData.freezerRotation.items) {
+      if (item.tier === 'none') {
+        freezerRecommendations.push({
+          type: 'sin_ventas',
+          productName: item.name,
+          code: item.code,
+          currentStock: item.currentStock,
+          targetStock: item.targetStock,
+          message: `Sin ventas en el período (${item.currentStock} u. ocupando freezer). Evaluar discontinuar o reducir.`
+        });
+      } else if (item.tier === 'high' && item.coverageDays !== null && item.coverageDays < 7) {
+        freezerRecommendations.push({
+          type: 'subir_objetivo',
+          productName: item.name,
+          code: item.code,
+          currentStock: item.currentStock,
+          targetStock: item.targetStock,
+          message: `Alta rotación (${item.sharePercent}%). Solo ${item.coverageDays} d de cobertura: conviene subir el stock objetivo.`
+        });
+      } else if (item.tier === 'low' && item.currentStock > 0) {
+        freezerRecommendations.push({
+          type: 'reducir_espacio',
+          productName: item.name,
+          code: item.code,
+          currentStock: item.currentStock,
+          targetStock: item.targetStock,
+          message: `Baja rotación (${item.sharePercent}% de la venta). Candidata a ceder lugar en el freezer.`
+        });
+      }
+    }
+
+    // 4. Day events impact vs normal days
+    const events = db.prepare('SELECT * FROM day_events ORDER BY event_date DESC, id DESC LIMIT 100').all();
+    const taggedDates = new Set(events.map((e) => e.event_date));
+    const normalDays = Array.from(dailyRevenue.values()).filter((d) => !taggedDates.has(d.date));
+    const normalAvgRevenue = normalDays.length > 0
+      ? Math.round(normalDays.reduce((a, d) => a + d.revenue, 0) / normalDays.length)
+      : 0;
+
+    const tagMap = new Map();
+    for (const e of events) {
+      const dayStat = dailyRevenue.get(e.event_date);
+      if (!dayStat) continue;
+      const prev = tagMap.get(e.tag) || { tag: e.tag, days: 0, totalRevenue: 0, totalOrders: 0 };
+      prev.days += 1;
+      prev.totalRevenue += dayStat.revenue;
+      prev.totalOrders += dayStat.orders;
+      tagMap.set(e.tag, prev);
+    }
+    const eventImpact = Array.from(tagMap.values()).map((t) => {
+      const avgRevenue = Math.round(t.totalRevenue / t.days);
+      const diffPct = normalAvgRevenue > 0 ? Number((((avgRevenue - normalAvgRevenue) / normalAvgRevenue) * 100).toFixed(1)) : null;
+      return { ...t, avgRevenue, diffPct };
+    }).sort((a, b) => b.avgRevenue - a.avgRevenue);
+
+    // 5. Top customers
+    const topCustomers = Array.from(custMap.values())
+      .sort((a, b) => b.totalSpent - a.totalSpent)
+      .slice(0, 10);
+
+    // 6. BYO-AI analysis prompt ($0)
+    const aiAnalysisPrompt = [
+      `Analizá el rendimiento de mi local de empanadas entre ${from} y ${to} y sugerime decisiones prácticas de compras, stock de freezer y promociones:`,
+      '',
+      `- Ventas mes actual (${curYm}): $${curMonth.revenue.toLocaleString('es-AR')} (${curMonth.orders} pedidos)`,
+      `- Mes anterior (${prevYm}): $${prevMonth.revenue.toLocaleString('es-AR')} (${prevMonth.orders} pedidos)${deltaPercent !== null ? ` [var: ${deltaPercent > 0 ? '+' : ''}${deltaPercent}%]` : ''}`,
+      `- Promedio diario en días normales: $${normalAvgRevenue.toLocaleString('es-AR')}`,
+      '',
+      'Top variedades:',
+      ...repData.ranking.slice(0, 8).map((r, i) => `${i + 1}. ${r.name}: ${r.unitsSold} u. ($${r.revenue.toLocaleString('es-AR')})`),
+      '',
+      ...(freezerRecommendations.length > 0 ? ['Alertas de freezer:', ...freezerRecommendations.slice(0, 8).map((r) => `- ${r.productName}: ${r.message}`), ''] : []),
+      ...(eventImpact.length > 0 ? ['Impacto de eventos:', ...eventImpact.map((e) => `- ${e.tag}: prom. $${e.avgRevenue.toLocaleString('es-AR')}/día (${e.days} día/s)`), ''] : []),
+      'Respondé en español rioplatense con 5 recomendaciones accionables y directas.'
+    ].join('\n');
+
+    res.json({
+      from,
+      to,
+      slots: SLOTS,
+      heatmap,
+      monthlyTrend: {
+        current: curMonth,
+        previous: prevMonth,
+        deltaPercent,
+        series: monthlyRows
+      },
+      freezerRecommendations,
+      normalAvgRevenue,
+      dayEvents: events.map((e) => ({ id: e.id, eventDate: e.event_date, tag: e.tag, note: e.note || '' })),
+      eventImpact,
+      topCustomers,
+      aiAnalysisPrompt
+    });
+  });
+
   router.get('/reports/export/stock.csv', auth, requireOwner, (req, res) => {
     const { from, to } = parseRange(req.query);
     const data = getReportData(db, from, to);

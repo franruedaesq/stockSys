@@ -23,12 +23,16 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            client/package-lock.json
 
       - name: Install server & Electron dependencies
-        run: npm install
+        run: npm ci
 
       - name: Install client dependencies
-        run: npm --prefix client install
+        run: npm --prefix client ci
 
       - name: Run automated tests
         run: npm test
@@ -72,8 +76,17 @@ jobs:
             'electron/main.js',
             'server/app.js',
             'server/lib/smartMatch.js',
+            'server/routes/paymentAccounts.js',
+            'server/routes/salesChannels.js',
+            'server/routes/scheduledOrders.js',
+            'server/routes/customers.js',
+            'server/routes/combos.js',
+            'server/services/fiscalProvider.js',
+            'server/services/mercadopagoProvider.js',
             'client/dist/index.html',
             'client/dist/guide/pos-keyboard.jpg',
+            'client/dist/guide/reports-intelligence.jpg',
+            'node_modules/qrcode/package.json',
             'build/icon.ico'
           ];
           const missing = required.filter((r) => !hasPath(header, r));

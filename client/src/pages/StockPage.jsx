@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ClipboardList, History, MessageCircle, Minus, Pencil, Plus, Search } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
-import { fmtDateTime } from '../lib/format.js';
+import { fmtDate, fmtDateTime, fmtMoney } from '../lib/format.js';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal } from '../components/ui.jsx';
 import StockIntakeModal from '../components/StockIntakeModal.jsx';
@@ -19,6 +20,8 @@ const MOV_LABELS = {
 
 export default function StockPage() {
   const { user } = useAuth();
+  const { settings } = useSettings();
+  const supplierLedgerEnabled = Boolean(settings?.pos?.enableSupplierLedger);
   const { showToast } = useToast();
   const canEdit = user?.role === 'owner' || user?.canManageStock;
 
@@ -27,6 +30,7 @@ export default function StockPage() {
   const [products, setProducts] = useState([]);
   const [boxTemplates, setBoxTemplates] = useState([]);
   const [movements, setMovements] = useState([]);
+  const [receiptData, setReceiptData] = useState({ receipts: [], debtBySupplier: [], totalPendingDebt: 0 });
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [onlyAlerts, setOnlyAlerts] = useState(false);
@@ -44,22 +48,25 @@ export default function StockPage() {
 
   const load = useCallback(async () => {
     try {
-      const [sum, movs, prods, tpls] = await Promise.all([
+      const reqs = [
         apiFetch('/api/stock/summary'),
         apiFetch('/api/stock/movements?limit=120'),
         apiFetch('/api/products'),
         apiFetch('/api/box-templates')
-      ]);
+      ];
+      if (supplierLedgerEnabled) reqs.push(apiFetch('/api/stock/receipts'));
+      const [sum, movs, prods, tpls, recs] = await Promise.all(reqs);
       setSummary(sum);
       setMovements(movs);
       setProducts(prods);
       setBoxTemplates(tpls);
+      if (supplierLedgerEnabled && recs) setReceiptData(recs);
     } catch (err) {
       showToast(err.message, { type: 'error' });
     } finally {
       setLoading(false);
     }
-  }, [showToast]);
+  }, [showToast, supplierLedgerEnabled]);
 
   useEffect(() => {
     load();
@@ -200,6 +207,22 @@ export default function StockPage() {
           >
             <History className="w-3.5 h-3.5" /> Historial
           </button>
+          {supplierLedgerEnabled && (
+            <button
+              type="button"
+              onClick={() => setTab('suppliers')}
+              className={`px-3 py-1.5 rounded-lg font-medium border cursor-pointer ${
+                tab === 'suppliers' ? 'bg-[#292524] text-white border-[#292524]' : 'bg-white text-[#57534E] border-[#E4DDD3]'
+              }`}
+            >
+              Proveedores
+              {receiptData.totalPendingDebt > 0 && (
+                <span className="ml-1.5 px-1.5 py-0.5 rounded-full bg-[#FEF3C7] text-[#92400E] text-[10px] tabular-nums">
+                  {fmtMoney(receiptData.totalPendingDebt)}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {tab === 'freezer' && (
@@ -320,6 +343,67 @@ export default function StockPage() {
               ))}
             </tbody>
           </table>
+        </div>
+      ) : tab === 'suppliers' && supplierLedgerEnabled ? (
+        <div className="space-y-3 text-xs">
+          {receiptData.debtBySupplier.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {receiptData.debtBySupplier.map((d) => (
+                <div key={d.supplier} className="rounded-2xl p-3.5 bg-[#FFFBEB] border border-[#FCD34D]">
+                  <div className="text-[#92400E] font-medium">{d.supplier} ({d.pendingCount} pend.)</div>
+                  <div className="text-xl font-semibold tabular-nums text-[#78350F] mt-0.5">{fmtMoney(d.pendingTotal)}</div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="bg-white border border-[#E4DDD3] rounded-2xl shadow-xs overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-[#FAF8F5] border-b border-[#EFEAE2] text-[#78716C] font-medium text-left">
+                <tr>
+                  <th className="px-3.5 py-2">Fecha</th>
+                  <th className="px-3 py-2">Remito</th>
+                  <th className="px-3 py-2">Proveedor</th>
+                  <th className="px-3 py-2 text-right">Monto</th>
+                  <th className="px-3 py-2 text-center">Estado</th>
+                  <th className="px-3.5 py-2 text-right">Acción</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F0EBE3]">
+                {receiptData.receipts.length === 0 ? (
+                  <tr><td colSpan={6} className="py-8 text-center text-[#A8A29E]">Sin remitos registrados</td></tr>
+                ) : receiptData.receipts.map((r) => (
+                  <tr key={r.id}>
+                    <td className="px-3.5 py-2 text-[#78716C] tabular-nums">{fmtDate(r.remitoDate) || fmtDateTime(r.createdAt)}</td>
+                    <td className="px-3 py-2 font-mono">{r.remitoNumber || '—'}</td>
+                    <td className="px-3 py-2 font-medium">{r.supplier}</td>
+                    <td className="px-3 py-2 text-right tabular-nums font-semibold">{r.totalAmount > 0 ? fmtMoney(r.totalAmount) : '—'}</td>
+                    <td className="px-3 py-2 text-center">
+                      <span className={`px-2 py-0.5 rounded-full font-medium ${r.paymentStatus === 'paid' ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-[#FEF3C7] text-[#92400E]'}`}>
+                        {r.paymentStatus === 'paid' ? 'Pagado' : 'Pendiente'}
+                      </span>
+                    </td>
+                    <td className="px-3.5 py-2 text-right">
+                      {canEdit && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiFetch(`/api/stock/receipts/${r.id}/pay`, {
+                              method: 'PATCH',
+                              body: { paymentStatus: r.paymentStatus === 'paid' ? 'pending' : 'paid' }
+                            });
+                            await load();
+                          }}
+                          className="px-2.5 py-1 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer"
+                        >
+                          {r.paymentStatus === 'paid' ? 'Marcar pend.' : 'Marcar pagado'}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       ) : (
         <div className="bg-white border border-[#E4DDD3] rounded-2xl shadow-xs overflow-x-auto">

@@ -126,8 +126,16 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
         {cOpts.showHeader !== false && shopConfig.headerText && (
           <div className="whitespace-pre-line mt-0.5">{shopConfig.headerText}</div>
         )}
-        <div className="mt-0.5">COMPROBANTE NO FISCAL</div>
-        <div className="font-bold">NO VÁLIDO COMO FACTURA</div>
+        {order.fiscal_invoice?.cae ? (
+          <div className="font-bold mt-0.5">
+            FACTURA {order.fiscal_invoice.invoice_type || 'C'} N° {String(order.fiscal_invoice.point_of_sale || 1).padStart(4, '0')}-{String(order.fiscal_invoice.invoice_number || 0).padStart(8, '0')}
+          </div>
+        ) : (
+          <>
+            <div className="mt-0.5">COMPROBANTE NO FISCAL</div>
+            <div className="font-bold">NO VÁLIDO COMO FACTURA</div>
+          </>
+        )}
         {cOpts.showOrderNumber !== false && (
           <div className="font-bold mt-0.5">Pedido #{order.order_number} · {fmtDateTime(order.created_at)}</div>
         )}
@@ -236,6 +244,14 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
         </div>
       )}
 
+      {order.fiscal_invoice?.cae && (
+        <div className="text-center mt-2.5 pt-2 border-t border-dashed border-neutral-800 space-y-0.5">
+          <div className="font-bold">CAE: {order.fiscal_invoice.cae}</div>
+          {order.fiscal_invoice.cae_due_date && <div>Vto. CAE: {order.fiscal_invoice.cae_due_date}</div>}
+          {order.fiscal_invoice.qr_payload && <OfflineQrSvg value={order.fiscal_invoice.qr_payload} size={140} />}
+        </div>
+      )}
+
       <div className="text-center mt-3 pt-2 border-t border-dashed border-neutral-800">
         <div>Unidades: {totalUnits} ({order.cooking || 'Horneadas'})</div>
         {cOpts.showFooter !== false && shopConfig.footerMessage && (
@@ -247,9 +263,14 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
 }
 
 export default function ReceiptPreviewModal({ order, printWarnings = [], shopConfig, printerConfig, onClose, title = 'Pedido confirmado' }) {
-  const [tab, setTab] = useState('customer');
+  const isBlindOrder = Boolean(order?.blindMode);
+  const [tab, setTab] = useState(isBlindOrder ? 'kitchen' : 'customer');
   const [printing, setPrinting] = useState(false);
   const [msg, setMsg] = useState('');
+
+  useEffect(() => {
+    if (order?.blindMode) setTab('kitchen');
+  }, [order]);
 
   useEffect(() => {
     if (!order) return;
@@ -310,26 +331,28 @@ export default function ReceiptPreviewModal({ order, printWarnings = [], shopCon
           <ThermalTicketPreview order={order} shopConfig={shopConfig} printerConfig={printerConfig} tab={tab} />
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={() => setTab('customer')}
-            className={`py-1.5 text-xs font-medium rounded-lg border cursor-pointer ${
-              tab === 'customer' ? 'bg-[#292524] text-white border-[#292524]' : 'border-[#E4DDD3] bg-[#FAF8F5] text-[#44403C]'
-            }`}
-          >
-            Ticket Cliente
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('kitchen')}
-            className={`py-1.5 text-xs font-medium rounded-lg border cursor-pointer ${
-              tab === 'kitchen' ? 'bg-[#292524] text-white border-[#292524]' : 'border-[#E4DDD3] bg-[#FAF8F5] text-[#44403C]'
-            }`}
-          >
-            Comanda Horno
-          </button>
-        </div>
+        {!isBlindOrder && (
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => setTab('customer')}
+              className={`py-1.5 text-xs font-medium rounded-lg border cursor-pointer ${
+                tab === 'customer' ? 'bg-[#292524] text-white border-[#292524]' : 'border-[#E4DDD3] bg-[#FAF8F5] text-[#44403C]'
+              }`}
+            >
+              Ticket Cliente
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('kitchen')}
+              className={`py-1.5 text-xs font-medium rounded-lg border cursor-pointer ${
+                tab === 'kitchen' ? 'bg-[#292524] text-white border-[#292524]' : 'border-[#E4DDD3] bg-[#FAF8F5] text-[#44403C]'
+              }`}
+            >
+              Comanda Horno
+            </button>
+          </div>
+        )}
 
         {msg && <div className="text-xs text-center text-[#57534E]">{msg}</div>}
 
@@ -343,7 +366,7 @@ export default function ReceiptPreviewModal({ order, printWarnings = [], shopCon
             <Printer className="w-3.5 h-3.5" />
             {printing ? 'Enviando...' : tab === 'customer' ? 'Imprimir Ticket' : 'Imprimir Comanda'}
           </button>
-          {isPhysical && (
+          {isPhysical && !isBlindOrder && (
             <button
               type="button"
               onClick={() => handlePrint(otherType)}

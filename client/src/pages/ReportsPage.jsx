@@ -4,6 +4,7 @@ import { apiFetch, downloadWithAuth } from '../lib/api.js';
 import { daysAgoISO, fmtMoney, monthStartISO, todayISO } from '../lib/format.js';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
+import IntelligenceTab from '../components/IntelligenceTab.jsx';
 
 const TIER_META = {
   high: { label: 'Alta rotación', cls: 'bg-[#DCFCE7] text-[#15803D]' },
@@ -56,7 +57,8 @@ export default function ReportsPage() {
   const tabs = [
     { id: 'overview', label: 'Resumen' },
     ...(consignmentEnabled ? [{ id: 'consignment', label: 'Rendición a Franquicia' }] : []),
-    { id: 'freezer', label: 'Rotación y Freezer' }
+    { id: 'freezer', label: 'Rotación y Freezer' },
+    { id: 'intelligence', label: 'Inteligencia' }
   ];
 
   return (
@@ -115,7 +117,9 @@ export default function ReportsPage() {
         ))}
       </div>
 
-      {loading || !data ? (
+      {tab === 'intelligence' ? (
+        <IntelligenceTab from={from} to={to} />
+      ) : loading || !data ? (
         <div className="py-12 text-center text-sm text-[#78716C]">Cargando...</div>
       ) : tab === 'overview' ? (
         <>

@@ -1,77 +1,84 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, Edit2, Plus, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ArrowDown, ArrowUp, Copy, Edit2, Plus, Trash2, Tv, Users, X } from 'lucide-react';
+import QRCode from 'qrcode';
 import { apiFetch } from '../lib/api.js';
 import { fmtMoney, fmtShortMoney } from '../lib/format.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal, Switch } from './ui.jsx';
 
+function SmallQrSvg({ value, size = 128 }) {
+  const data = useMemo(() => {
+    const payload = String(value || '').trim();
+    if (!payload) return null;
+    try {
+      const qr = QRCode.create(payload, { errorCorrectionLevel: 'M' });
+      const count = qr.modules.size;
+      const total = count + 4;
+      let d = '';
+      for (let r = 0; r < count; r++) {
+        for (let c = 0; c < count; c++) {
+          if (qr.modules.get(r, c)) d += `M${c + 2},${r + 2}h1v1h-1z`;
+        }
+      }
+      return { total, d };
+    } catch {
+      return null;
+    }
+  }, [value]);
+  if (!data) return null;
+  return (
+    <svg viewBox={`0 0 ${data.total} ${data.total}`} width={size} height={size} shapeRendering="crispEdges" className="bg-white border border-[#E4DDD3] rounded-lg">
+      <path d={data.d} fill="#000" />
+    </svg>
+  );
+}
+
 export default function OptionalModulesTab({ posForm, onToggle }) {
   const { showToast } = useToast();
 
-  // Payment accounts state
   const [accounts, setAccounts] = useState([]);
   const [accModal, setAccModal] = useState(null);
 
-  // Sales channels state
   const [channels, setChannels] = useState([]);
   const [chModal, setChModal] = useState(null);
 
+  const [newChip, setNewChip] = useState('');
+  const [lanUrls, setLanUrls] = useState([]);
+
+  const [customers, setCustomers] = useState([]);
+  const [custModal, setCustModal] = useState(null);
+
   const loadAccounts = useCallback(async () => {
-    try {
-      const list = await apiFetch('/api/payment-accounts?includeInactive=true');
-      setAccounts(list);
-    } catch {
-      // Ignore when offline/initial
-    }
+    try { setAccounts(await apiFetch('/api/payment-accounts?includeInactive=true')); } catch { /* ignore */ }
   }, []);
-
   const loadChannels = useCallback(async () => {
+    try { setChannels(await apiFetch('/api/sales-channels?includeInactive=true')); } catch { /* ignore */ }
+  }, []);
+  const loadCustomers = useCallback(async () => {
+    try { setCustomers(await apiFetch('/api/customers?includeInactive=true')); } catch { /* ignore */ }
+  }, []);
+  const loadLanUrls = useCallback(async () => {
     try {
-      const list = await apiFetch('/api/sales-channels?includeInactive=true');
-      setChannels(list);
-    } catch {
-      // Ignore
-    }
+      const res = await apiFetch('/api/system/lan-urls');
+      setLanUrls(res.urls || []);
+    } catch { /* ignore */ }
   }, []);
 
-  useEffect(() => {
-    if (posForm.enableMultiAccounts) loadAccounts();
-  }, [posForm.enableMultiAccounts, loadAccounts]);
+  useEffect(() => { if (posForm.enableMultiAccounts) loadAccounts(); }, [posForm.enableMultiAccounts, loadAccounts]);
+  useEffect(() => { if (posForm.enableSalesChannels) loadChannels(); }, [posForm.enableSalesChannels, loadChannels]);
+  useEffect(() => { if (posForm.enableCustomers) loadCustomers(); }, [posForm.enableCustomers, loadCustomers]);
+  useEffect(() => { if (posForm.enableCustomerDisplay) loadLanUrls(); }, [posForm.enableCustomerDisplay, loadLanUrls]);
 
-  useEffect(() => {
-    if (posForm.enableSalesChannels) loadChannels();
-  }, [posForm.enableSalesChannels, loadChannels]);
-
-  // --- Payment accounts handlers ---
+  // --- Payment accounts ---
   async function saveAccount(e) {
     e.preventDefault();
     const d = accModal.data;
     try {
-      const body = {
-        name: d.name,
-        alias: d.alias,
-        cbu: d.cbu,
-        monthlyLimit: Number(d.monthlyLimit) || 0,
-        staticQr: d.staticQr || '',
-        active: Boolean(d.active)
-      };
-      if (accModal.mode === 'create') {
-        await apiFetch('/api/payment-accounts', { method: 'POST', body });
-        showToast('Cuenta agregada', { type: 'success' });
-      } else {
-        await apiFetch(`/api/payment-accounts/${d.id}`, { method: 'PATCH', body });
-        showToast('Cuenta actualizada', { type: 'success' });
-      }
+      const body = { name: d.name, alias: d.alias, cbu: d.cbu, monthlyLimit: Number(d.monthlyLimit) || 0, staticQr: d.staticQr || '', active: Boolean(d.active) };
+      if (accModal.mode === 'create') await apiFetch('/api/payment-accounts', { method: 'POST', body });
+      else await apiFetch(`/api/payment-accounts/${d.id}`, { method: 'PATCH', body });
       setAccModal(null);
-      await loadAccounts();
-    } catch (err) {
-      showToast(err.message, { type: 'error' });
-    }
-  }
-
-  async function toggleAccountActive(acc) {
-    try {
-      await apiFetch(`/api/payment-accounts/${acc.id}`, { method: 'PATCH', body: { active: !acc.active } });
+      showToast('Cuenta guardada', { type: 'success' });
       await loadAccounts();
     } catch (err) {
       showToast(err.message, { type: 'error' });
@@ -85,53 +92,20 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
     [copy[idx], copy[swap]] = [copy[swap], copy[idx]];
     setAccounts(copy);
     try {
-      await apiFetch('/api/payment-accounts/reorder', {
-        method: 'PATCH',
-        body: { orderedIds: copy.map((a) => a.id) }
-      });
-    } catch (err) {
-      showToast(err.message, { type: 'error' });
-      await loadAccounts();
-    }
+      await apiFetch('/api/payment-accounts/reorder', { method: 'PATCH', body: { orderedIds: copy.map((a) => a.id) } });
+    } catch (err) { showToast(err.message, { type: 'error' }); await loadAccounts(); }
   }
 
-  async function deleteAccount(acc) {
-    try {
-      const res = await apiFetch(`/api/payment-accounts/${acc.id}`, { method: 'DELETE' });
-      showToast(res.message || 'Cuenta eliminada', { type: res.deactivated ? 'warning' : 'success' });
-      await loadAccounts();
-    } catch (err) {
-      showToast(err.message, { type: 'error' });
-    }
-  }
-
-  // --- Sales channels handlers ---
+  // --- Channels ---
   async function saveChannel(e) {
     e.preventDefault();
     const d = chModal.data;
     try {
-      const body = {
-        name: d.name,
-        adjustmentPercent: Number(d.adjustmentPercent) || 0,
-        active: Boolean(d.active)
-      };
-      if (chModal.mode === 'create') {
-        await apiFetch('/api/sales-channels', { method: 'POST', body });
-        showToast('Canal agregado', { type: 'success' });
-      } else {
-        await apiFetch(`/api/sales-channels/${d.id}`, { method: 'PATCH', body });
-        showToast('Canal actualizado', { type: 'success' });
-      }
+      const body = { name: d.name, adjustmentPercent: Number(d.adjustmentPercent) || 0, active: Boolean(d.active) };
+      if (chModal.mode === 'create') await apiFetch('/api/sales-channels', { method: 'POST', body });
+      else await apiFetch(`/api/sales-channels/${d.id}`, { method: 'PATCH', body });
       setChModal(null);
-      await loadChannels();
-    } catch (err) {
-      showToast(err.message, { type: 'error' });
-    }
-  }
-
-  async function toggleChannelActive(ch) {
-    try {
-      await apiFetch(`/api/sales-channels/${ch.id}`, { method: 'PATCH', body: { active: !ch.active } });
+      showToast('Canal guardado', { type: 'success' });
       await loadChannels();
     } catch (err) {
       showToast(err.message, { type: 'error' });
@@ -145,169 +119,256 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
     [copy[idx], copy[swap]] = [copy[swap], copy[idx]];
     setChannels(copy);
     try {
-      await apiFetch('/api/sales-channels/reorder', {
-        method: 'PATCH',
-        body: { orderedIds: copy.map((c) => c.id) }
-      });
+      await apiFetch('/api/sales-channels/reorder', { method: 'PATCH', body: { orderedIds: copy.map((c) => c.id) } });
+    } catch (err) { showToast(err.message, { type: 'error' }); await loadChannels(); }
+  }
+
+  // --- Quick note chips ---
+  const chips = Array.isArray(posForm.quickNoteChips) ? posForm.quickNoteChips : [];
+  async function addQuickChip(e) {
+    e.preventDefault();
+    const clean = newChip.trim();
+    if (!clean || chips.includes(clean)) return;
+    setNewChip('');
+    await onToggle({ quickNoteChips: [...chips, clean] });
+  }
+
+  // --- Customers ---
+  async function saveCustomer(e) {
+    e.preventDefault();
+    const d = custModal.data;
+    try {
+      const body = { name: d.name, phone: d.phone, address: d.address, notes: d.notes, stampsCount: Number(d.stampsCount) || 0 };
+      if (custModal.mode === 'create') await apiFetch('/api/customers', { method: 'POST', body });
+      else await apiFetch(`/api/customers/${d.id}`, { method: 'PATCH', body });
+      setCustModal(null);
+      showToast('Cliente guardado', { type: 'success' });
+      await loadCustomers();
     } catch (err) {
       showToast(err.message, { type: 'error' });
-      await loadChannels();
     }
   }
 
-  async function deleteChannel(ch) {
-    try {
-      const res = await apiFetch(`/api/sales-channels/${ch.id}`, { method: 'DELETE' });
-      showToast(res.message || 'Canal eliminado', { type: res.deactivated ? 'warning' : 'success' });
-      await loadChannels();
-    } catch (err) {
-      showToast(err.message, { type: 'error' });
-    }
-  }
+  const turneroUrl = lanUrls[0] || `${window.location.origin}/turnero`;
 
   return (
     <div className="max-w-3xl mx-auto space-y-3 text-xs">
-      <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-1">
-        <h2 className="font-semibold text-sm text-[#1C1917]">Módulos opcionales de expansión</h2>
-        <p className="text-[#78716C] pb-2">
-          Todos vienen apagados por defecto para mantener el Mostrador simple. Activá solo lo que necesite el local.
-        </p>
+      {/* GROUP 1: Cobros, Canales y Venta */}
+      <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-2.5">
+        <div>
+          <h2 className="font-semibold text-sm text-[#1C1917]">Cobros, canales y venta</h2>
+          <p className="text-[#78716C]">Todos vienen apagados por defecto para mantener el Mostrador limpio.</p>
+        </div>
 
         {/* 1. Multi Accounts */}
         <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="font-semibold text-[#1C1917]">Múltiples cuentas de cobro · Modo gratis ($0)</div>
-              <div className="text-[#78716C]">
-                Rota Alias/CBU/QR estático en Transferencia según tope mensual. Sin comisiones ni APIs. Solo se muestra en Mostrador si hay 2+ cuentas activas.
-              </div>
+              <div className="text-[#78716C]">Rota Alias/CBU/QR estático en Transferencia según tope mensual. Solo visible en Mostrador si hay 2+ cuentas activas.</div>
             </div>
-            <Switch
-              checked={Boolean(posForm.enableMultiAccounts)}
-              onChange={(v) => onToggle({ enableMultiAccounts: v })}
-              label="Múltiples cuentas de cobro"
-            />
+            <Switch checked={Boolean(posForm.enableMultiAccounts)} onChange={(v) => onToggle({ enableMultiAccounts: v })} label="Múltiples cuentas de cobro" />
           </div>
-
           {posForm.enableMultiAccounts && (
-            <div className="pt-3 border-t border-[#F0EBE3] space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-[#57534E]">Cuentas configuradas ({accounts.length})</span>
-                <button
-                  type="button"
-                  onClick={() => setAccModal({
-                    mode: 'create',
-                    data: { name: '', alias: '', cbu: '', monthlyLimit: '', staticQr: '', active: true }
-                  })}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer hover:bg-[#1C1917]"
-                >
+            <div className="pt-3 border-t border-[#F0EBE3] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[#57534E]">Cuentas ({accounts.length})</span>
+                <button type="button" onClick={() => setAccModal({ mode: 'create', data: { name: '', alias: '', cbu: '', monthlyLimit: '', staticQr: '', active: true } })} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#292524] text-white font-medium cursor-pointer">
                   <Plus className="w-3.5 h-3.5" /> Nueva cuenta
                 </button>
               </div>
-
-              {accounts.length === 0 ? (
-                <div className="p-3 rounded-lg bg-[#FAF8F5] border border-dashed border-[#D6CFC5] text-[#78716C]">
-                  Todavía no hay cuentas cargadas. Agregá al menos 2 para que aparezcan como chips en el Mostrador al cobrar por Transferencia.
+              {accounts.map((acc, idx) => (
+                <div key={acc.id} className={`p-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${acc.active ? 'bg-[#FAF8F5] border-[#E4DDD3]' : 'opacity-60 border-[#EFEAE2]'}`}>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-semibold">{acc.name}</span>
+                      {acc.alias && <code className="px-1.5 py-0.5 rounded bg-white border border-[#E4DDD3] text-[11px]">{acc.alias}</code>}
+                      {acc.staticQr && <span className="px-1.5 py-0.5 rounded bg-[#EEF2FF] text-[#3730A3] font-medium text-[11px]">QR</span>}
+                      {acc.limitReached && <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] font-medium text-[11px]">Tope</span>}
+                    </div>
+                    <div className="text-[11px] text-[#78716C] tabular-nums">
+                      Mes: {fmtMoney(acc.monthTotal)}{acc.monthlyLimit > 0 ? ` / ${fmtMoney(acc.monthlyLimit)}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button type="button" onClick={() => moveAccount(idx, -1)} disabled={idx === 0} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-30 cursor-pointer"><ArrowUp className="w-3.5 h-3.5" /></button>
+                    <button type="button" onClick={() => moveAccount(idx, 1)} disabled={idx === accounts.length - 1} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-30 cursor-pointer"><ArrowDown className="w-3.5 h-3.5" /></button>
+                    <button type="button" onClick={() => setAccModal({ mode: 'edit', data: { ...acc, monthlyLimit: acc.monthlyLimit || '' } })} className="p-1 rounded border border-[#E4DDD3] bg-white cursor-pointer"><Edit2 className="w-3.5 h-3.5" /></button>
+                    <Switch checked={acc.active} onChange={async () => { await apiFetch(`/api/payment-accounts/${acc.id}`, { method: 'PATCH', body: { active: !acc.active } }); loadAccounts(); }} label={`Activar ${acc.name}`} />
+                    <button type="button" onClick={async () => { await apiFetch(`/api/payment-accounts/${acc.id}`, { method: 'DELETE' }); loadAccounts(); }} className="p-1 rounded border border-[#FECACA] bg-white text-[#B91C1C] cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
+                  </div>
                 </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {accounts.map((acc, idx) => {
-                    const pct = acc.monthlyLimit > 0 ? Math.min(100, Math.round((acc.monthTotal / acc.monthlyLimit) * 100)) : 0;
-                    return (
-                      <div key={acc.id} className={`p-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${acc.active ? 'bg-[#FAF8F5] border-[#E4DDD3]' : 'bg-[#F5F2EC]/60 border-[#EFEAE2] opacity-60'}`}>
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold text-[#1C1917]">{acc.name}</span>
-                            {acc.alias && <code className="px-1.5 py-0.5 rounded bg-white border border-[#E4DDD3] text-[11px]">{acc.alias}</code>}
-                            {acc.staticQr && <span className="px-1.5 py-0.5 rounded bg-[#EEF2FF] text-[#3730A3] font-medium text-[11px]">QR</span>}
-                            {acc.limitReached && <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] font-medium text-[11px]">Tope alcanzado</span>}
-                          </div>
-                          <div className="text-[11px] text-[#78716C] tabular-nums">
-                            Mes actual: <strong className="text-[#44403C]">{fmtMoney(acc.monthTotal)}</strong>
-                            {acc.monthlyLimit > 0 && ` / ${fmtMoney(acc.monthlyLimit)} (${pct}%)`}
-                            {acc.cbu && ` · CBU: ${acc.cbu}`}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button type="button" onClick={() => moveAccount(idx, -1)} disabled={idx === 0} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-30 cursor-pointer" title="Subir"><ArrowUp className="w-3.5 h-3.5" /></button>
-                          <button type="button" onClick={() => moveAccount(idx, 1)} disabled={idx === accounts.length - 1} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-30 cursor-pointer" title="Bajar"><ArrowDown className="w-3.5 h-3.5" /></button>
-                          <button type="button" onClick={() => setAccModal({ mode: 'edit', data: { ...acc, monthlyLimit: acc.monthlyLimit || '' } })} className="p-1 rounded border border-[#E4DDD3] bg-white cursor-pointer" title="Editar"><Edit2 className="w-3.5 h-3.5" /></button>
-                          <Switch checked={acc.active} onChange={() => toggleAccountActive(acc)} label={`Activar ${acc.name}`} />
-                          <button type="button" onClick={() => deleteAccount(acc)} className="p-1 rounded border border-[#FECACA] bg-white text-[#B91C1C] cursor-pointer" title="Eliminar"><Trash2 className="w-3.5 h-3.5" /></button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+              ))}
             </div>
           )}
         </div>
 
-        {/* 2. Barcode Scanner */}
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 mt-2.5 flex items-start justify-between gap-3">
+        {/* 2. Barcode */}
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
           <div>
             <div className="font-semibold text-[#1C1917]">Lector de código de barras USB</div>
-            <div className="text-[#78716C]">
-              Habilita el campo <code>Código de barras</code> en Catálogo, el escaneo directo en la barra rápida del Mostrador (+1 u.) y el modo lector en Ingreso de Stock (+1 caja / +1 u.).
-            </div>
+            <div className="text-[#78716C]">Habilita <code>Código de barras</code> en Catálogo, escaneo directo en Mostrador (+1 u.) y modo lector en Remitos.</div>
           </div>
-          <Switch
-            checked={Boolean(posForm.enableBarcodeScanner)}
-            onChange={(v) => onToggle({ enableBarcodeScanner: v })}
-            label="Lector de código de barras USB"
-          />
+          <Switch checked={Boolean(posForm.enableBarcodeScanner)} onChange={(v) => onToggle({ enableBarcodeScanner: v })} label="Lector de código de barras USB" />
         </div>
 
         {/* 3. Sales Channels */}
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 mt-2.5 space-y-3">
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="font-semibold text-[#1C1917]">Canales de venta</div>
-              <div className="text-[#78716C]">
-                Permite elegir Mostrador, WhatsApp o PedidosYa en el carrito con recargo/descuento opcional y desglose en Reportes. Apagado, todo se guarda como Mostrador.
-              </div>
+              <div className="text-[#78716C]">Mostrador, WhatsApp o PedidosYa con recargo/descuento opcional y desglose en Reportes.</div>
             </div>
-            <Switch
-              checked={Boolean(posForm.enableSalesChannels)}
-              onChange={(v) => onToggle({ enableSalesChannels: v })}
-              label="Canales de venta"
-            />
+            <Switch checked={Boolean(posForm.enableSalesChannels)} onChange={(v) => onToggle({ enableSalesChannels: v })} label="Canales de venta" />
           </div>
-
           {posForm.enableSalesChannels && (
-            <div className="pt-3 border-t border-[#F0EBE3] space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
+            <div className="pt-3 border-t border-[#F0EBE3] space-y-2">
+              <div className="flex items-center justify-between">
                 <span className="font-medium text-[#57534E]">Canales ({channels.length})</span>
-                <button
-                  type="button"
-                  onClick={() => setChModal({ mode: 'create', data: { name: '', adjustmentPercent: '0', active: true } })}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer hover:bg-[#1C1917]"
-                >
+                <button type="button" onClick={() => setChModal({ mode: 'create', data: { name: '', adjustmentPercent: '0', active: true } })} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#292524] text-white font-medium cursor-pointer">
                   <Plus className="w-3.5 h-3.5" /> Nuevo canal
                 </button>
               </div>
-              <div className="space-y-1.5">
-                {channels.map((ch, idx) => (
-                  <div key={ch.id} className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${ch.active ? 'bg-[#FAF8F5] border-[#E4DDD3]' : 'bg-[#F5F2EC]/60 border-[#EFEAE2] opacity-60'}`}>
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-[#1C1917]">{ch.name}</span>
-                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium tabular-nums ${
-                        ch.adjustmentPercent > 0 ? 'bg-[#FEF3C7] text-[#92400E]'
-                          : ch.adjustmentPercent < 0 ? 'bg-[#DCFCE7] text-[#15803D]'
-                            : 'bg-white border border-[#E4DDD3] text-[#78716C]'
-                      }`}>
-                        {ch.adjustmentPercent > 0 ? `+${ch.adjustmentPercent}% recargo` : ch.adjustmentPercent < 0 ? `${ch.adjustmentPercent}% desc.` : '0%'}
-                      </span>
+              {channels.map((ch, idx) => (
+                <div key={ch.id} className={`p-2 rounded-xl border flex items-center justify-between gap-2 ${ch.active ? 'bg-[#FAF8F5] border-[#E4DDD3]' : 'opacity-60 border-[#EFEAE2]'}`}>
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold">{ch.name}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium tabular-nums ${ch.adjustmentPercent > 0 ? 'bg-[#FEF3C7] text-[#92400E]' : ch.adjustmentPercent < 0 ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-white border border-[#E4DDD3] text-[#78716C]'}`}>
+                      {ch.adjustmentPercent > 0 ? `+${ch.adjustmentPercent}% recargo` : ch.adjustmentPercent < 0 ? `${ch.adjustmentPercent}% desc.` : '0%'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button type="button" onClick={() => moveChannel(idx, -1)} disabled={idx === 0} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-30 cursor-pointer"><ArrowUp className="w-3.5 h-3.5" /></button>
+                    <button type="button" onClick={() => moveChannel(idx, 1)} disabled={idx === channels.length - 1} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-30 cursor-pointer"><ArrowDown className="w-3.5 h-3.5" /></button>
+                    <button type="button" onClick={() => setChModal({ mode: 'edit', data: { ...ch } })} title="Editar" className="p-1 rounded border border-[#E4DDD3] bg-white cursor-pointer"><Edit2 className="w-3.5 h-3.5" /></button>
+                    <Switch checked={ch.active} onChange={async () => { await apiFetch(`/api/sales-channels/${ch.id}`, { method: 'PATCH', body: { active: !ch.active } }); loadChannels(); }} label={`Activar ${ch.name}`} />
+                    {ch.name.toLowerCase() !== 'mostrador' && (
+                      <button type="button" onClick={async () => { await apiFetch(`/api/sales-channels/${ch.id}`, { method: 'DELETE' }); loadChannels(); }} className="p-1 rounded border border-[#FECACA] bg-white text-[#B91C1C] cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 4. Decimal Qty / Kg */}
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
+          <div>
+            <div className="font-semibold text-[#1C1917]">Venta por peso / decimales (Kg)</div>
+            <div className="text-[#78716C]">Habilita unidad <code>Kg</code> en Catálogo para vender con decimales solo en productos marcados como <code>Kg</code>.</div>
+          </div>
+          <Switch checked={Boolean(posForm.enableDecimalQty)} onChange={(v) => onToggle({ enableDecimalQty: v })} label="Venta por peso / decimales" />
+        </div>
+      </div>
+
+      {/* GROUP 2: Operación del Local */}
+      <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-2.5">
+        <h2 className="font-semibold text-sm text-[#1C1917]">Operación del local</h2>
+
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
+          <div>
+            <div className="font-semibold text-[#1C1917]">Resumen de cierre para WhatsApp</div>
+            <div className="text-[#78716C]">Botón de 1 click en Caja para copiar ventas, medios, gastos, diferencia y top 5 variedades del turno.</div>
+          </div>
+          <Switch checked={Boolean(posForm.enableWhatsappSummary)} onChange={(v) => onToggle({ enableWhatsappSummary: v })} label="Resumen de cierre para WhatsApp" />
+        </div>
+
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="font-semibold text-[#1C1917]">Chips de notas rápidas</div>
+              <div className="text-[#78716C]">Etiquetas de 1 click dentro de "+ Cliente / Nota" en el carrito (ej. Bien doradas, Poco picante).</div>
+            </div>
+            <Switch checked={Boolean(posForm.enableQuickNotes)} onChange={(v) => onToggle({ enableQuickNotes: v })} label="Chips de notas rápidas" />
+          </div>
+          {posForm.enableQuickNotes && (
+            <div className="pt-2 border-t border-[#F0EBE3] space-y-2">
+              <div className="flex flex-wrap gap-1.5">
+                {chips.map((c) => (
+                  <span key={c} className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-[#FAF8F5] border border-[#E4DDD3] text-[#44403C]">
+                    {c}
+                    <button type="button" onClick={() => onToggle({ quickNoteChips: chips.filter((x) => x !== c) })} className="text-[#A8A29E] hover:text-[#B91C1C] cursor-pointer"><X className="w-3 h-3" /></button>
+                  </span>
+                ))}
+              </div>
+              <form onSubmit={addQuickChip} className="flex gap-1.5">
+                <input value={newChip} onChange={(e) => setNewChip(e.target.value)} placeholder="Nueva etiqueta..." className="flex-1 px-2.5 py-1.5 rounded-lg border border-[#D6CFC5]" />
+                <button type="submit" className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer">Agregar</button>
+              </form>
+            </div>
+          )}
+        </div>
+
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
+          <div>
+            <div className="font-semibold text-[#1C1917]">Encargos / Pedidos programados</div>
+            <div className="text-[#78716C]">Pestaña <strong>Encargos</strong> con hora de retiro, cuenta regresiva y alerta cuando faltan ≤ 20 min para pasar a Horno.</div>
+          </div>
+          <Switch checked={Boolean(posForm.enableScheduledOrders)} onChange={(v) => onToggle({ enableScheduledOrders: v })} label="Encargos / Pedidos programados" />
+        </div>
+
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="font-semibold text-[#1C1917] flex items-center gap-1.5"><Tv className="w-3.5 h-3.5" /> Turnero de pantalla (/turnero)</div>
+              <div className="text-[#78716C]">Pantalla pública local sin PIN para TV/tablet mostrando EN HORNO y LISTO PARA RETIRAR.</div>
+            </div>
+            <Switch checked={Boolean(posForm.enableCustomerDisplay)} onChange={(v) => onToggle({ enableCustomerDisplay: v })} label="Turnero de pantalla" />
+          </div>
+          {posForm.enableCustomerDisplay && (
+            <div className="pt-2 border-t border-[#F0EBE3] flex flex-wrap items-center gap-3">
+              <SmallQrSvg value={turneroUrl} size={96} />
+              <div className="space-y-1.5 min-w-0 flex-1">
+                <div className="text-[#57534E]">Abrí este link en una tablet/TV en el mismo Wi-Fi:</div>
+                <code className="block px-2.5 py-1.5 rounded-lg bg-[#FAF8F5] border border-[#E4DDD3] break-all">{turneroUrl}</code>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(turneroUrl);
+                    showToast('URL del turnero copiada', { type: 'success' });
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E4DDD3] bg-white font-medium cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" /> Copiar link
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* GROUP 3: Clientes, Proveedores y Combos */}
+      <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-2.5">
+        <h2 className="font-semibold text-sm text-[#1C1917]">Clientes, proveedores y combos</h2>
+
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="font-semibold text-[#1C1917] flex items-center gap-1.5"><Users className="w-3.5 h-3.5" /> Libreta de clientes frecuentes</div>
+              <div className="text-[#78716C]">Autocompletado en Mostrador, botón "Lo de siempre" y contador local de sellos.</div>
+            </div>
+            <Switch checked={Boolean(posForm.enableCustomers)} onChange={(v) => onToggle({ enableCustomers: v })} label="Libreta de clientes frecuentes" />
+          </div>
+          {posForm.enableCustomers && (
+            <div className="pt-2 border-t border-[#F0EBE3] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[#57534E]">Clientes ({customers.length})</span>
+                <button type="button" onClick={() => setCustModal({ mode: 'create', data: { name: '', phone: '', address: '', notes: '', stampsCount: 0 } })} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#292524] text-white font-medium cursor-pointer">
+                  <Plus className="w-3.5 h-3.5" /> Nuevo cliente
+                </button>
+              </div>
+              <div className="max-h-48 overflow-y-auto space-y-1">
+                {customers.map((c) => (
+                  <div key={c.id} className="p-2 rounded-lg bg-[#FAF8F5] border border-[#E4DDD3] flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-semibold">{c.name}</span>
+                      {c.phone && <span className="text-[#78716C]"> · {c.phone}</span>}
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-white border border-[#E4DDD3] text-[10px] font-medium">{c.stampsCount} sellos</span>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button type="button" onClick={() => moveChannel(idx, -1)} disabled={idx === 0} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-30 cursor-pointer" title="Subir"><ArrowUp className="w-3.5 h-3.5" /></button>
-                      <button type="button" onClick={() => moveChannel(idx, 1)} disabled={idx === channels.length - 1} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-30 cursor-pointer" title="Bajar"><ArrowDown className="w-3.5 h-3.5" /></button>
-                      <button type="button" onClick={() => setChModal({ mode: 'edit', data: { ...ch } })} className="p-1 rounded border border-[#E4DDD3] bg-white cursor-pointer" title="Editar"><Edit2 className="w-3.5 h-3.5" /></button>
-                      <Switch checked={ch.active} onChange={() => toggleChannelActive(ch)} label={`Activar ${ch.name}`} />
-                      {ch.name.toLowerCase() !== 'mostrador' && (
-                        <button type="button" onClick={() => deleteChannel(ch)} className="p-1 rounded border border-[#FECACA] bg-white text-[#B91C1C] cursor-pointer" title="Eliminar"><Trash2 className="w-3.5 h-3.5" /></button>
-                      )}
+                    <div className="flex items-center gap-1">
+                      <button type="button" onClick={() => setCustModal({ mode: 'edit', data: { ...c } })} className="p-1 rounded border border-[#E4DDD3] bg-white cursor-pointer"><Edit2 className="w-3 h-3" /></button>
+                      <button type="button" onClick={async () => { await apiFetch(`/api/customers/${c.id}`, { method: 'DELETE' }); loadCustomers(); }} className="p-1 rounded border border-[#FECACA] bg-white text-[#B91C1C] cursor-pointer"><Trash2 className="w-3 h-3" /></button>
                     </div>
                   </div>
                 ))}
@@ -316,89 +377,61 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
           )}
         </div>
 
-        {/* 4. Decimal Qty / Kg */}
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 mt-2.5 flex items-start justify-between gap-3">
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
           <div>
-            <div className="font-semibold text-[#1C1917]">Venta por peso / decimales (Kg)</div>
-            <div className="text-[#78716C]">
-              Habilita la unidad <code>Kg</code> en Catálogo para vender con decimales (ej. <code>0.5</code>) únicamente en productos marcados como <code>Kg</code>. Los demás siguen en enteros.
-            </div>
+            <div className="font-semibold text-[#1C1917]">Cuenta corriente de proveedores / remitos</div>
+            <div className="text-[#78716C]">Seguimiento de remitos <code>Pagado / Pendiente</code> y deuda acumulada por proveedor en <strong>Stock</strong>.</div>
           </div>
-          <Switch
-            checked={Boolean(posForm.enableDecimalQty)}
-            onChange={(v) => onToggle({ enableDecimalQty: v })}
-            label="Venta por peso / decimales"
-          />
+          <Switch checked={Boolean(posForm.enableSupplierLedger)} onChange={(v) => onToggle({ enableSupplierLedger: v })} label="Cuenta corriente de proveedores" />
+        </div>
+
+        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
+          <div>
+            <div className="font-semibold text-[#1C1917]">Combos y promos armables</div>
+            <div className="text-[#78716C]">Habilita pestaña <strong>Combos</strong> en Catálogo y chips de carga rápida en Mostrador descontando stock real de cada ítem.</div>
+          </div>
+          <Switch checked={Boolean(posForm.enableCombos)} onChange={(v) => onToggle({ enableCombos: v })} label="Combos y promos armables" />
+        </div>
+      </div>
+
+      {/* GROUP 4: Future Pro stubs (disabled, no API calls) */}
+      <div className="bg-[#FAF8F5] border border-dashed border-[#D6CFC5] rounded-2xl p-5 space-y-2.5 opacity-80">
+        <div>
+          <h2 className="font-semibold text-sm text-[#44403C]">Próximamente — Fase Pro</h2>
+          <p className="text-[#78716C]">Arquitectura local lista en base de datos, desactivada hasta conectar credenciales.</p>
+        </div>
+        <div className="flex items-start justify-between gap-3 py-1">
+          <div>
+            <div className="font-semibold text-[#44403C]">Facturación ARCA (Factura C)</div>
+            <div className="text-[#78716C]">Próximamente (requiere certificado ARCA).</div>
+          </div>
+          <span className="px-2 py-0.5 rounded-full bg-[#EFEAE2] text-[#78716C] font-medium shrink-0">Próximamente</span>
+        </div>
+        <div className="flex items-start justify-between gap-3 py-1 border-t border-[#E4DDD3]">
+          <div>
+            <div className="font-semibold text-[#44403C]">Mercado Pago QR Dinámico</div>
+            <div className="text-[#78716C]">Próximamente (requiere Access Token MP).</div>
+          </div>
+          <span className="px-2 py-0.5 rounded-full bg-[#EFEAE2] text-[#78716C] font-medium shrink-0">Próximamente</span>
         </div>
       </div>
 
       {/* Account modal */}
-      <Modal
-        open={Boolean(accModal)}
-        onClose={() => setAccModal(null)}
-        title={accModal?.mode === 'create' ? 'Nueva cuenta de cobro' : 'Editar cuenta de cobro'}
-        subtitle="Modo manual gratis ($0 · 0% comisión)"
-        maxWidth="max-w-md"
-      >
+      <Modal open={Boolean(accModal)} onClose={() => setAccModal(null)} title={accModal?.mode === 'create' ? 'Nueva cuenta de cobro' : 'Editar cuenta'} maxWidth="max-w-md">
         {accModal && (
           <form onSubmit={saveAccount} className="space-y-2.5 text-xs">
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Nombre corto *</label>
-              <input
-                required
-                value={accModal.data.name}
-                onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, name: e.target.value } })}
-                placeholder="Ej: Cuenta 1 (Local)"
-                className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] focus:outline-none focus:border-[#D95D39]"
-              />
-            </div>
+            <input required placeholder="Ej: Cuenta 1 (Local)" value={accModal.data.name} onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, name: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5]" />
             <div className="grid grid-cols-2 gap-2">
+              <input placeholder="local.empanadas.mp" value={accModal.data.alias} onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, alias: e.target.value } })} className="px-3 py-2 rounded-lg border border-[#D6CFC5]" />
               <div>
-                <label className="font-medium text-[#57534E] block mb-1">Alias</label>
-                <input
-                  value={accModal.data.alias}
-                  onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, alias: e.target.value } })}
-                  placeholder="local.empanadas.mp"
-                  className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] focus:outline-none focus:border-[#D95D39]"
-                />
-              </div>
-              <div>
-                <label className="font-medium text-[#57534E] block mb-1">Tope mensual ($)</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="1000"
-                  value={accModal.data.monthlyLimit}
-                  onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, monthlyLimit: e.target.value } })}
-                  placeholder="0 = sin tope"
-                  className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] tabular-nums focus:outline-none focus:border-[#D95D39]"
-                />
-                {Number(accModal.data.monthlyLimit) > 0 && (
-                  <div className="text-[11px] text-[#78716C] mt-0.5">Se muestra como {fmtShortMoney(accModal.data.monthlyLimit)}</div>
-                )}
+                <input type="number" min="0" step="1000" placeholder="0 = sin tope" value={accModal.data.monthlyLimit} onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, monthlyLimit: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] tabular-nums" />
+                {Number(accModal.data.monthlyLimit) > 0 && <div className="text-[11px] text-[#78716C] mt-0.5">{fmtShortMoney(accModal.data.monthlyLimit)}</div>}
               </div>
             </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">CBU / CVU</label>
-              <input
-                value={accModal.data.cbu}
-                onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, cbu: e.target.value } })}
-                placeholder="00000031000..."
-                className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-mono focus:outline-none focus:border-[#D95D39]"
-              />
-            </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Texto QR estático (opcional)</label>
-              <textarea
-                rows={3}
-                value={accModal.data.staticQr}
-                onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, staticQr: e.target.value } })}
-                placeholder="Pegá el string EMVCo / QR de tu billetera o dejalo vacío para imprimir solo Alias/CBU"
-                className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-mono text-[11px] focus:outline-none focus:border-[#D95D39]"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setAccModal(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
+            <input placeholder="CBU / CVU" value={accModal.data.cbu} onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, cbu: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-mono" />
+            <textarea rows={3} placeholder="Texto QR estático (opcional)" value={accModal.data.staticQr} onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, staticQr: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-mono text-[11px]" />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setAccModal(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] cursor-pointer">Cancelar</button>
               <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Guardar</button>
             </div>
           </form>
@@ -406,40 +439,29 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
       </Modal>
 
       {/* Channel modal */}
-      <Modal
-        open={Boolean(chModal)}
-        onClose={() => setChModal(null)}
-        title={chModal?.mode === 'create' ? 'Nuevo canal de venta' : 'Editar canal de venta'}
-        subtitle="Positivo = recargo %, negativo = descuento %"
-        maxWidth="max-w-sm"
-      >
+      <Modal open={Boolean(chModal)} onClose={() => setChModal(null)} title={chModal?.mode === 'create' ? 'Nuevo canal de venta' : 'Editar canal de venta'} maxWidth="max-w-sm">
         {chModal && (
           <form onSubmit={saveChannel} className="space-y-2.5 text-xs">
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Nombre *</label>
-              <input
-                required
-                value={chModal.data.name}
-                onChange={(e) => setChModal({ ...chModal, data: { ...chModal.data, name: e.target.value } })}
-                placeholder="Ej: PedidosYa"
-                className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] focus:outline-none focus:border-[#D95D39]"
-              />
+            <input required placeholder="Ej: PedidosYa" value={chModal.data.name} onChange={(e) => setChModal({ ...chModal, data: { ...chModal.data, name: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5]" />
+            <input type="number" step="0.5" min="-100" max="200" placeholder="0 (ej. 15 o -10)" value={chModal.data.adjustmentPercent} onChange={(e) => setChModal({ ...chModal, data: { ...chModal.data, adjustmentPercent: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] tabular-nums" />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setChModal(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] cursor-pointer">Cancelar</button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Guardar</button>
             </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Ajuste porcentual (%)</label>
-              <input
-                type="number"
-                step="0.5"
-                min="-100"
-                max="200"
-                value={chModal.data.adjustmentPercent}
-                onChange={(e) => setChModal({ ...chModal, data: { ...chModal.data, adjustmentPercent: e.target.value } })}
-                placeholder="0 (ej. 15 o -10)"
-                className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] tabular-nums focus:outline-none focus:border-[#D95D39]"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setChModal(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
+          </form>
+        )}
+      </Modal>
+
+      {/* Customer modal */}
+      <Modal open={Boolean(custModal)} onClose={() => setCustModal(null)} title={custModal?.mode === 'create' ? 'Nuevo cliente' : 'Editar cliente'} maxWidth="max-w-sm">
+        {custModal && (
+          <form onSubmit={saveCustomer} className="space-y-2.5 text-xs">
+            <input required placeholder="Nombre *" value={custModal.data.name} onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, name: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5]" />
+            <input placeholder="Teléfono / WhatsApp" value={custModal.data.phone} onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, phone: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5]" />
+            <input placeholder="Dirección" value={custModal.data.address} onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, address: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5]" />
+            <input placeholder="Notas" value={custModal.data.notes} onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, notes: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5]" />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setCustModal(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] cursor-pointer">Cancelar</button>
               <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Guardar</button>
             </div>
           </form>

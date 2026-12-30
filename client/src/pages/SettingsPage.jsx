@@ -9,15 +9,17 @@ import { Modal, Switch } from '../components/ui.jsx';
 import PrinterPage, { SAMPLE_ORDER } from './PrinterPage.jsx';
 import OptionalModulesTab from '../components/OptionalModulesTab.jsx';
 
-export default function SettingsPage({ initialTab = 'pos' }) {
+export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
   const { user } = useAuth();
   const { showToast } = useToast();
   const isOwner = user?.role === 'owner';
-  const { settings, updatePosSettings, updateShopSettings } = useSettings();
+  const { settings, updatePosSettings, updateShopSettings, refreshSettings } = useSettings();
 
   const [tab, setTab] = useState(isOwner ? initialTab : 'pos');
   const [posForm, setPosForm] = useState(settings.pos);
   const [shopForm, setShopForm] = useState(settings.shop);
+  const [mirrorDir, setMirrorDir] = useState(settings.system?.mirrorBackupDir || '');
+  const [testingMirror, setTestingMirror] = useState(false);
   const [users, setUsers] = useState([]);
   const [sysInfo, setSysInfo] = useState(null);
   const [showTechDetails, setShowTechDetails] = useState(false);
@@ -49,7 +51,31 @@ export default function SettingsPage({ initialTab = 'pos' }) {
   useEffect(() => {
     setPosForm(settings.pos);
     setShopForm(settings.shop);
+    setMirrorDir(settings.system?.mirrorBackupDir || '');
   }, [settings]);
+
+  async function saveMirrorDir(e) {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/settings/system', { method: 'PUT', body: { mirrorBackupDir: mirrorDir } });
+      await refreshSettings?.();
+      showToast('Carpeta espejo guardada', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function testMirrorDir() {
+    setTestingMirror(true);
+    try {
+      const res = await apiFetch('/api/system/test-mirror', { method: 'POST', body: { mirrorBackupDir: mirrorDir } });
+      showToast(res.message, { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setTestingMirror(false);
+    }
+  }
 
   useEffect(() => {
     loadOwnerData();
@@ -210,7 +236,8 @@ export default function SettingsPage({ initialTab = 'pos' }) {
                 { key: 'showCodeGuideBlock', title: 'Guía de códigos debajo', desc: 'Tira compacta al pie (siempre disponible en ?)' },
                 { key: 'showOvenPanel', title: 'Panel En Horno', desc: 'Control de pedidos en espera' },
                 { key: 'showOvenStrip', title: 'Tira "En Horno" sobre tarjetas', desc: 'Barra fina de 1 renglón con 1 click para marcar Listo (solo si hay pedidos)' },
-                { key: 'showOvenInEmptyCart', title: 'Mostrar "En Horno" en ticket vacío', desc: 'Aprovecha el panel derecho cuando no estás cargando un pedido' }
+                { key: 'showOvenInEmptyCart', title: 'Mostrar "En Horno" en ticket vacío', desc: 'Aprovecha el panel derecho cuando no estás cargando un pedido' },
+                { key: 'showCookingToggle', title: 'Selector Horneadas / Crudas', desc: 'Ocultalo si el local vende solo horneadas' }
               ].map((item) => (
                 <div key={item.key} className="py-2.5 flex items-center justify-between gap-3">
                   <div>
@@ -460,8 +487,8 @@ export default function SettingsPage({ initialTab = 'pos' }) {
                       <Switch checked={u.canManageStock} onChange={(v) => updateUser(u, { canManageStock: v })} label="Stock" />
                     </div>
                     <div className="flex items-center justify-between">
-                      <span className="text-[#57534E]">Anular pedidos</span>
-                      <Switch checked={u.canCancelOrders} onChange={(v) => updateUser(u, { canCancelOrders: v })} label="Anular" />
+                      <span className="text-[#57534E]">Anular pedidos y corregir medios de pago</span>
+                      <Switch checked={u.canCancelOrders} onChange={(v) => updateUser(u, { canCancelOrders: v })} label="Anular y corregir pagos" />
                     </div>
                     <div className="flex items-center justify-between">
                       <span className="text-[#57534E]">Puede configurar el Mostrador</span>
@@ -480,6 +507,10 @@ export default function SettingsPage({ initialTab = 'pos' }) {
               <Plus className="w-3.5 h-3.5" /> Crear
             </button>
           </form>
+
+          <div className="p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] text-[11px] text-[#78716C]">
+            <strong>Rescate de PIN de Dueño (soporte):</strong> si se olvida el PIN, creá el archivo vacío <code>reset-owner-pin.txt</code> en la carpeta de datos (<code>%APPDATA%\StockSys</code>) y reiniciá StockSys. Restablece el PIN de Dueño a <code>1234</code> y borra el archivo automáticamente.
+          </div>
         </div>
       )}
 
@@ -532,6 +563,22 @@ export default function SettingsPage({ initialTab = 'pos' }) {
                 Guardar backup
               </button>
 
+              {sysInfo?.isDesktop && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await apiFetch('/api/system/open-data-folder', { method: 'POST' });
+                    } catch (err) {
+                      showToast(err.message, { type: 'error' });
+                    }
+                  }}
+                  className="px-3 py-2 rounded-xl border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer"
+                >
+                  Abrir carpeta de backups y logs
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => downloadWithAuth('/api/backup/download')}
@@ -539,7 +586,37 @@ export default function SettingsPage({ initialTab = 'pos' }) {
               >
                 <Database className="w-3.5 h-3.5" /> Descargar .db
               </button>
+
+              {onOpenOnboarding && (
+                <button
+                  type="button"
+                  onClick={onOpenOnboarding}
+                  className="px-3 py-2 rounded-xl border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer"
+                >
+                  Ejecutar asistente de bienvenida
+                </button>
+              )}
             </div>
+
+            <form onSubmit={saveMirrorDir} className="pt-3 border-t border-[#EFEAE2] space-y-2">
+              <div className="font-semibold text-[#1C1917]">Carpeta espejo de backup (opcional)</div>
+              <div className="text-[#78716C]">Ej. carpeta local de Google Drive, OneDrive o Pendrive para copiar cada cierre de caja y backup manual.</div>
+              <div className="flex flex-wrap gap-1.5">
+                <input
+                  type="text"
+                  value={mirrorDir}
+                  onChange={(e) => setMirrorDir(e.target.value)}
+                  placeholder="Ej: C:\Users\Local\Google Drive\BackupsStockSys"
+                  className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] font-mono text-[11px]"
+                />
+                <button type="button" disabled={testingMirror} onClick={testMirrorDir} className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer">
+                  {testingMirror ? 'Probando...' : 'Probar'}
+                </button>
+                <button type="submit" className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer">
+                  Guardar
+                </button>
+              </div>
+            </form>
 
             <div className="pt-2 border-t border-[#EFEAE2]">
               <button

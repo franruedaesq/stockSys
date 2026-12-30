@@ -5,6 +5,7 @@ import { fmtMoney } from '../lib/format.js';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal, Switch } from '../components/ui.jsx';
+import CombosCatalogTab from '../components/CombosCatalogTab.jsx';
 
 const COLOR_PRESETS = [
   { label: 'Rojo', color_hex: '#DC2626', bg_hex: '#FEF2F2', border_hex: '#FECACA' },
@@ -21,6 +22,7 @@ export default function CatalogPage() {
   const posCfg = settings?.pos || {};
   const showBarcodeField = Boolean(posCfg.enableBarcodeScanner);
   const showUnitTypeField = Boolean(posCfg.enableDecimalQty);
+  const combosEnabled = Boolean(posCfg.enableCombos);
   const { showToast } = useToast();
   const [tab, setTab] = useState('products');
   const [products, setProducts] = useState([]);
@@ -516,7 +518,8 @@ export default function CatalogPage() {
             { id: 'products', label: `Productos (${products.length})` },
             { id: 'categories', label: `Categorías (${categories.length})` },
             { id: 'boxes', label: `Cajas Surtidas (${boxTemplates.length})` },
-            { id: 'promos', label: `Promos (${promos.length})` }
+            { id: 'promos', label: `Promos (${promos.length})` },
+            ...(combosEnabled ? [{ id: 'combos', label: 'Combos' }] : [])
           ].map((t) => (
             <button
               key={t.id}
@@ -695,6 +698,10 @@ export default function CatalogPage() {
             </div>
           ))}
         </div>
+      )}
+
+      {tab === 'combos' && combosEnabled && (
+        <CombosCatalogTab products={products} />
       )}
 
       {tab === 'promos' && (
