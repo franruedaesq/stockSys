@@ -3,6 +3,7 @@ import {
   BarChart3,
   BookOpen,
   Flame,
+  HelpCircle,
   LogOut,
   Package,
   Settings,
@@ -106,6 +107,20 @@ export default function Layout({ activePage, onNavigate, ovenOrders = [], onDeli
 
           {/* Right actions */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('guide')}
+              title="Guía de uso"
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                activePage === 'guide'
+                  ? 'bg-[#292524] text-white border-[#292524]'
+                  : 'border-[#E8E2D9] bg-[#FAF8F5] text-[#57534E] hover:bg-[#F5F2EC] hover:text-[#1C1917]'
+              }`}
+            >
+              <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden lg:inline">Guía</span>
+            </button>
+
             {settings.pos?.showOvenPanel !== false && (
               <div className="relative" ref={ovenRef}>
                 <button

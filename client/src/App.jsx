@@ -11,6 +11,7 @@ import CashPage from './pages/CashPage.jsx';
 import CatalogPage from './pages/CatalogPage.jsx';
 import ReportsPage from './pages/ReportsPage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
+import GuidePage from './pages/GuidePage.jsx';
 
 function AppContent() {
   const { user, loading } = useAuth();
@@ -96,6 +97,7 @@ function AppContent() {
       {safePage === 'settings' && canConfig && (
         <SettingsPage initialTab={settingsTab} />
       )}
+      {safePage === 'guide' && <GuidePage onNavigate={navigate} />}
     </Layout>
   );
 }
