@@ -108,7 +108,7 @@ export default function CombosCatalogTab({ products = [] }) {
                   <select value={it.productId} onChange={(e) => setModal((m) => { const copy = [...m.data.items]; copy[idx] = { ...copy[idx], productId: e.target.value }; return { ...m, data: { ...m.data, items: copy } }; })} className="flex-1 px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
                     {products.map((p) => <option key={p.id} value={p.id}>{p.name} ({fmtMoney(p.price)})</option>)}
                   </select>
-                  <input type="number" min="0.1" step="0.5" value={it.qty} onChange={(e) => setModal((m) => { const copy = [...m.data.items]; copy[idx] = { ...copy[idx], qty: e.target.value }; return { ...m, data: { ...m.data, items: copy } }; })} className="w-16 text-center px-1.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
+                  <input type="number" min="0.5" step="0.5" value={it.qty} onChange={(e) => setModal((m) => { const copy = [...m.data.items]; copy[idx] = { ...copy[idx], qty: e.target.value }; return { ...m, data: { ...m.data, items: copy } }; })} className="w-16 text-center px-1.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
                   <button type="button" onClick={() => setModal((m) => ({ ...m, data: { ...m.data, items: m.data.items.filter((_, i) => i !== idx) } }))} className="p-1 text-[#A8A29E] hover:text-[#B91C1C] cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
                 </div>
               ))}

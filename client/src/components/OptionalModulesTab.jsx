@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, Copy, Edit2, Plus, Trash2, Tv, Users, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, Copy, Edit2, Plus, Trash2, Tv, Users, X } from 'lucide-react';
 import QRCode from 'qrcode';
 import { apiFetch } from '../lib/api.js';
 import { fmtMoney, fmtShortMoney } from '../lib/format.js';
 import { useToast } from '../context/ToastContext.jsx';
-import { Modal, Switch } from './ui.jsx';
+import { InfoTip, Modal, Switch } from './ui.jsx';
 
 function SmallQrSvg({ value, size = 128 }) {
   const data = useMemo(() => {
@@ -33,6 +33,33 @@ function SmallQrSvg({ value, size = 128 }) {
   );
 }
 
+function AccordionGroup({ title, activeCount, open, onToggle, children }) {
+  return (
+    <div className="bg-white border border-[#E4DDD3] rounded-2xl shadow-xs overflow-hidden">
+      <button
+        type="button"
+        onClick={onToggle}
+        className="w-full px-5 py-3.5 flex items-center justify-between gap-2 text-left hover:bg-[#FAF8F5] transition cursor-pointer"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="font-semibold text-sm text-[#1C1917]">{title}</h2>
+          <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium tabular-nums ${
+            activeCount > 0 ? 'bg-[#FFF3EC] text-[#B84323]' : 'bg-[#F5F2EC] text-[#78716C]'
+          }`}>
+            {activeCount} {activeCount === 1 ? 'activa' : 'activas'}
+          </span>
+        </div>
+        <ChevronDown className={`w-4 h-4 text-[#78716C] transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+      {open && (
+        <div className="px-5 pb-4 pt-1 border-t border-[#F0EBE3] space-y-2.5">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function OptionalModulesTab({ posForm, onToggle }) {
   const { showToast } = useToast();
 
@@ -47,6 +74,18 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
 
   const [customers, setCustomers] = useState([]);
   const [custModal, setCustModal] = useState(null);
+
+  const g1Active = [posForm.enableMultiAccounts, posForm.enableBarcodeScanner, posForm.enableSalesChannels, posForm.enableDecimalQty].filter(Boolean).length;
+  const g2Active = [posForm.enableWhatsappSummary, posForm.enableQuickNotes, posForm.enableScheduledOrders, posForm.enableCustomerDisplay].filter(Boolean).length;
+  const g3Active = [posForm.enableCustomers, posForm.enableSupplierLedger, posForm.enableCombos].filter(Boolean).length;
+
+  const [openGroups, setOpenGroups] = useState(() => ({
+    payments: g1Active > 0,
+    ops: g2Active > 0,
+    crm: g3Active > 0
+  }));
+
+  const toggleGroup = (key) => setOpenGroups((prev) => ({ ...prev, [key]: !prev[key] }));
 
   const loadAccounts = useCallback(async () => {
     try { setAccounts(await apiFetch('/api/payment-accounts?includeInactive=true')); } catch { /* ignore */ }
@@ -152,25 +191,74 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
   const turneroUrl = lanUrls[0] || `${window.location.origin}/turnero`;
 
   return (
-    <div className="max-w-3xl mx-auto space-y-3 text-xs">
-      {/* GROUP 1: Cobros, Canales y Venta */}
+    <div className="max-w-2xl mx-auto space-y-3 text-xs">
+      {/* CORE: Reglas del local (Owner only) */}
       <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-2.5">
-        <div>
-          <h2 className="font-semibold text-sm text-[#1C1917]">Cobros, canales y venta</h2>
-          <p className="text-[#78716C]">Todos vienen apagados por defecto para mantener el Mostrador limpio.</p>
+        <div className="flex items-center justify-between">
+          <h2 className="font-semibold text-sm text-[#1C1917]">Reglas del local</h2>
+          <span className="text-[11px] text-[#78716C]">Solo Dueño</span>
         </div>
+        <div className="divide-y divide-[#F0EBE3] border border-[#EFEAE2] rounded-xl px-3">
+          {[
+            {
+              key: 'consignmentMode',
+              title: 'Modo Consignación',
+              tip: 'Muestra Rendición a Franquicia en Reportes y campos de costo en Catálogo.'
+            },
+            {
+              key: 'allowNegativeStock',
+              title: 'Permitir vender con stock en 0',
+              tip: 'Avisa en rojo pero deja cobrar; el stock queda negativo hasta cargar el remito.'
+            },
+            {
+              key: 'blindCashClose',
+              title: 'Arqueo ciego para empleados',
+              tip: 'Oculta totales, esperado y diferencia al rol Empleado en Caja y pedidos.'
+            },
+            {
+              key: 'enableIntelligence',
+              title: 'Inteligencia en Reportes',
+              tip: 'Activa la pestaña Inteligencia en Reportes y etiquetas de eventos al cerrar caja.'
+            }
+          ].map((item) => (
+            <div key={item.key} className="py-2.5 flex items-center justify-between gap-3">
+              <div className="inline-flex items-center gap-1.5">
+                <span className="font-medium text-[#1C1917]">{item.title}</span>
+                <InfoTip text={item.tip} />
+              </div>
+              <Switch
+                checked={item.key === 'consignmentMode' || item.key === 'allowNegativeStock' ? posForm[item.key] !== false : Boolean(posForm[item.key])}
+                onChange={(v) => onToggle({ [item.key]: v })}
+                label={item.title}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
 
-        {/* 1. Multi Accounts */}
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-3">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="font-semibold text-[#1C1917]">Múltiples cuentas de cobro · Modo gratis ($0)</div>
-              <div className="text-[#78716C]">Rota Alias/CBU/QR estático en Transferencia según tope mensual. Solo visible en Mostrador si hay 2+ cuentas activas.</div>
+      {/* SECTION LABEL: Extras opcionales */}
+      <div className="flex items-center justify-between px-1 pt-1">
+        <span className="font-semibold text-[#57534E] uppercase tracking-wider text-[11px]">Extras opcionales</span>
+        <span className="text-[#78716C]">Apagados por defecto</span>
+      </div>
+
+      {/* GROUP 1: Cobros, Canales y Venta */}
+      <AccordionGroup
+        title="Cobros, canales y venta"
+        activeCount={g1Active}
+        open={openGroups.payments}
+        onToggle={() => toggleGroup('payments')}
+      >
+        <div className="border border-[#EFEAE2] rounded-xl p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-1.5">
+              <span className="font-semibold text-[#1C1917]">Múltiples cuentas de cobro</span>
+              <InfoTip text="Rota Alias/CBU/QR estático en Transferencia según tope mensual. Visible en Mostrador con 2+ cuentas activas." />
             </div>
             <Switch checked={Boolean(posForm.enableMultiAccounts)} onChange={(v) => onToggle({ enableMultiAccounts: v })} label="Múltiples cuentas de cobro" />
           </div>
           {posForm.enableMultiAccounts && (
-            <div className="pt-3 border-t border-[#F0EBE3] space-y-2">
+            <div className="pt-2.5 border-t border-[#F0EBE3] space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-medium text-[#57534E]">Cuentas ({accounts.length})</span>
                 <button type="button" onClick={() => setAccModal({ mode: 'create', data: { name: '', alias: '', cbu: '', monthlyLimit: '', staticQr: '', active: true } })} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#292524] text-white font-medium cursor-pointer">
@@ -203,26 +291,24 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
           )}
         </div>
 
-        {/* 2. Barcode */}
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
-          <div>
-            <div className="font-semibold text-[#1C1917]">Lector de código de barras USB</div>
-            <div className="text-[#78716C]">Habilita <code>Código de barras</code> en Catálogo, escaneo directo en Mostrador (+1 u.) y modo lector en Remitos.</div>
+        <div className="border border-[#EFEAE2] rounded-xl p-3 flex items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1.5">
+            <span className="font-semibold text-[#1C1917]">Lector de código de barras USB</span>
+            <InfoTip text="Habilita el campo de código de barras en Catálogo, escaneo en Mostrador (+1 u.) y modo lector en Remitos." />
           </div>
           <Switch checked={Boolean(posForm.enableBarcodeScanner)} onChange={(v) => onToggle({ enableBarcodeScanner: v })} label="Lector de código de barras USB" />
         </div>
 
-        {/* 3. Sales Channels */}
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-3">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="font-semibold text-[#1C1917]">Canales de venta</div>
-              <div className="text-[#78716C]">Mostrador, WhatsApp o PedidosYa con recargo/descuento opcional y desglose en Reportes.</div>
+        <div className="border border-[#EFEAE2] rounded-xl p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-1.5">
+              <span className="font-semibold text-[#1C1917]">Canales de venta</span>
+              <InfoTip text="Mostrador, WhatsApp o PedidosYa con recargo/descuento opcional y desglose en Reportes." />
             </div>
             <Switch checked={Boolean(posForm.enableSalesChannels)} onChange={(v) => onToggle({ enableSalesChannels: v })} label="Canales de venta" />
           </div>
           {posForm.enableSalesChannels && (
-            <div className="pt-3 border-t border-[#F0EBE3] space-y-2">
+            <div className="pt-2.5 border-t border-[#F0EBE3] space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-medium text-[#57534E]">Canales ({channels.length})</span>
                 <button type="button" onClick={() => setChModal({ mode: 'create', data: { name: '', adjustmentPercent: '0', active: true } })} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#292524] text-white font-medium cursor-pointer">
@@ -252,33 +338,35 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
           )}
         </div>
 
-        {/* 4. Decimal Qty / Kg */}
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
-          <div>
-            <div className="font-semibold text-[#1C1917]">Venta por peso / decimales (Kg)</div>
-            <div className="text-[#78716C]">Habilita unidad <code>Kg</code> en Catálogo para vender con decimales solo en productos marcados como <code>Kg</code>.</div>
+        <div className="border border-[#EFEAE2] rounded-xl p-3 flex items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1.5">
+            <span className="font-semibold text-[#1C1917]">Venta por peso / decimales (Kg)</span>
+            <InfoTip text="Habilita la unidad Kg en Catálogo para vender con decimales solo en productos marcados como Kg." />
           </div>
           <Switch checked={Boolean(posForm.enableDecimalQty)} onChange={(v) => onToggle({ enableDecimalQty: v })} label="Venta por peso / decimales" />
         </div>
-      </div>
+      </AccordionGroup>
 
       {/* GROUP 2: Operación del Local */}
-      <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-2.5">
-        <h2 className="font-semibold text-sm text-[#1C1917]">Operación del local</h2>
-
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
-          <div>
-            <div className="font-semibold text-[#1C1917]">Resumen de cierre para WhatsApp</div>
-            <div className="text-[#78716C]">Botón de 1 click en Caja para copiar ventas, medios, gastos, diferencia y top 5 variedades del turno.</div>
+      <AccordionGroup
+        title="Operación del local"
+        activeCount={g2Active}
+        open={openGroups.ops}
+        onToggle={() => toggleGroup('ops')}
+      >
+        <div className="border border-[#EFEAE2] rounded-xl p-3 flex items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1.5">
+            <span className="font-semibold text-[#1C1917]">Resumen de cierre para WhatsApp</span>
+            <InfoTip text="Botón en Caja para copiar ventas, medios, gastos, diferencia y top 5 variedades del turno." />
           </div>
           <Switch checked={Boolean(posForm.enableWhatsappSummary)} onChange={(v) => onToggle({ enableWhatsappSummary: v })} label="Resumen de cierre para WhatsApp" />
         </div>
 
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-2.5">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="font-semibold text-[#1C1917]">Chips de notas rápidas</div>
-              <div className="text-[#78716C]">Etiquetas de 1 click dentro de "+ Cliente / Nota" en el carrito (ej. Bien doradas, Poco picante).</div>
+        <div className="border border-[#EFEAE2] rounded-xl p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-1.5">
+              <span className="font-semibold text-[#1C1917]">Chips de notas rápidas</span>
+              <InfoTip text='Etiquetas de 1 click dentro de "Cliente / Nota" en el carrito (ej. Bien doradas, Poco picante).' />
             </div>
             <Switch checked={Boolean(posForm.enableQuickNotes)} onChange={(v) => onToggle({ enableQuickNotes: v })} label="Chips de notas rápidas" />
           </div>
@@ -300,19 +388,20 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
           )}
         </div>
 
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
-          <div>
-            <div className="font-semibold text-[#1C1917]">Encargos / Pedidos programados</div>
-            <div className="text-[#78716C]">Pestaña <strong>Encargos</strong> con hora de retiro, cuenta regresiva y alerta cuando faltan ≤ 20 min para pasar a Horno.</div>
+        <div className="border border-[#EFEAE2] rounded-xl p-3 flex items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1.5">
+            <span className="font-semibold text-[#1C1917]">Encargos / Pedidos programados</span>
+            <InfoTip text="Agrega la pestaña Encargos con hora de retiro, cuenta regresiva y alerta cuando faltan ≤ 20 min." />
           </div>
           <Switch checked={Boolean(posForm.enableScheduledOrders)} onChange={(v) => onToggle({ enableScheduledOrders: v })} label="Encargos / Pedidos programados" />
         </div>
 
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-3">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="font-semibold text-[#1C1917] flex items-center gap-1.5"><Tv className="w-3.5 h-3.5" /> Turnero de pantalla (/turnero)</div>
-              <div className="text-[#78716C]">Pantalla pública local sin PIN para TV/tablet mostrando EN HORNO y LISTO PARA RETIRAR.</div>
+        <div className="border border-[#EFEAE2] rounded-xl p-3 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-1.5">
+              <Tv className="w-3.5 h-3.5 text-[#57534E]" />
+              <span className="font-semibold text-[#1C1917]">Turnero de pantalla (/turnero)</span>
+              <InfoTip text="Pantalla pública local sin PIN para TV/tablet mostrando EN HORNO y LISTO PARA RETIRAR." />
             </div>
             <Switch checked={Boolean(posForm.enableCustomerDisplay)} onChange={(v) => onToggle({ enableCustomerDisplay: v })} label="Turnero de pantalla" />
           </div>
@@ -336,17 +425,21 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
             </div>
           )}
         </div>
-      </div>
+      </AccordionGroup>
 
       {/* GROUP 3: Clientes, Proveedores y Combos */}
-      <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-2.5">
-        <h2 className="font-semibold text-sm text-[#1C1917]">Clientes, proveedores y combos</h2>
-
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 space-y-2.5">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="font-semibold text-[#1C1917] flex items-center gap-1.5"><Users className="w-3.5 h-3.5" /> Libreta de clientes frecuentes</div>
-              <div className="text-[#78716C]">Autocompletado en Mostrador, botón "Lo de siempre" y contador local de sellos.</div>
+      <AccordionGroup
+        title="Clientes, proveedores y combos"
+        activeCount={g3Active}
+        open={openGroups.crm}
+        onToggle={() => toggleGroup('crm')}
+      >
+        <div className="border border-[#EFEAE2] rounded-xl p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-[#57534E]" />
+              <span className="font-semibold text-[#1C1917]">Libreta de clientes frecuentes</span>
+              <InfoTip text='Autocompletado en Mostrador, botón "Lo de siempre" y contador local de sellos.' />
             </div>
             <Switch checked={Boolean(posForm.enableCustomers)} onChange={(v) => onToggle({ enableCustomers: v })} label="Libreta de clientes frecuentes" />
           </div>
@@ -377,44 +470,22 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
           )}
         </div>
 
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
-          <div>
-            <div className="font-semibold text-[#1C1917]">Cuenta corriente de proveedores / remitos</div>
-            <div className="text-[#78716C]">Seguimiento de remitos <code>Pagado / Pendiente</code> y deuda acumulada por proveedor en <strong>Stock</strong>.</div>
+        <div className="border border-[#EFEAE2] rounded-xl p-3 flex items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1.5">
+            <span className="font-semibold text-[#1C1917]">Cuenta corriente de proveedores</span>
+            <InfoTip text="Seguimiento de remitos Pagado / Pendiente y deuda acumulada por proveedor en Stock." />
           </div>
           <Switch checked={Boolean(posForm.enableSupplierLedger)} onChange={(v) => onToggle({ enableSupplierLedger: v })} label="Cuenta corriente de proveedores" />
         </div>
 
-        <div className="border border-[#EFEAE2] rounded-xl p-3.5 flex items-start justify-between gap-3">
-          <div>
-            <div className="font-semibold text-[#1C1917]">Combos y promos armables</div>
-            <div className="text-[#78716C]">Habilita pestaña <strong>Combos</strong> en Catálogo y chips de carga rápida en Mostrador descontando stock real de cada ítem.</div>
+        <div className="border border-[#EFEAE2] rounded-xl p-3 flex items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1.5">
+            <span className="font-semibold text-[#1C1917]">Combos y promos armables</span>
+            <InfoTip text="Habilita la pestaña Combos en Catálogo y chips rápidos en Mostrador descontando el stock real de cada producto." />
           </div>
           <Switch checked={Boolean(posForm.enableCombos)} onChange={(v) => onToggle({ enableCombos: v })} label="Combos y promos armables" />
         </div>
-      </div>
-
-      {/* GROUP 4: Future Pro stubs (disabled, no API calls) */}
-      <div className="bg-[#FAF8F5] border border-dashed border-[#D6CFC5] rounded-2xl p-5 space-y-2.5 opacity-80">
-        <div>
-          <h2 className="font-semibold text-sm text-[#44403C]">Próximamente — Fase Pro</h2>
-          <p className="text-[#78716C]">Arquitectura local lista en base de datos, desactivada hasta conectar credenciales.</p>
-        </div>
-        <div className="flex items-start justify-between gap-3 py-1">
-          <div>
-            <div className="font-semibold text-[#44403C]">Facturación ARCA (Factura C)</div>
-            <div className="text-[#78716C]">Próximamente (requiere certificado ARCA).</div>
-          </div>
-          <span className="px-2 py-0.5 rounded-full bg-[#EFEAE2] text-[#78716C] font-medium shrink-0">Próximamente</span>
-        </div>
-        <div className="flex items-start justify-between gap-3 py-1 border-t border-[#E4DDD3]">
-          <div>
-            <div className="font-semibold text-[#44403C]">Mercado Pago QR Dinámico</div>
-            <div className="text-[#78716C]">Próximamente (requiere Access Token MP).</div>
-          </div>
-          <span className="px-2 py-0.5 rounded-full bg-[#EFEAE2] text-[#78716C] font-medium shrink-0">Próximamente</span>
-        </div>
-      </div>
+      </AccordionGroup>
 
       {/* Account modal */}
       <Modal open={Boolean(accModal)} onClose={() => setAccModal(null)} title={accModal?.mode === 'create' ? 'Nueva cuenta de cobro' : 'Editar cuenta'} maxWidth="max-w-md">

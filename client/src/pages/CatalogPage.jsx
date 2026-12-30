@@ -4,7 +4,7 @@ import { apiFetch } from '../lib/api.js';
 import { fmtMoney } from '../lib/format.js';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
-import { Modal, Switch } from '../components/ui.jsx';
+import { Modal, InfoTip, Switch } from '../components/ui.jsx';
 import CombosCatalogTab from '../components/CombosCatalogTab.jsx';
 
 const COLOR_PRESETS = [
@@ -23,6 +23,7 @@ export default function CatalogPage() {
   const showBarcodeField = Boolean(posCfg.enableBarcodeScanner);
   const showUnitTypeField = Boolean(posCfg.enableDecimalQty);
   const combosEnabled = Boolean(posCfg.enableCombos);
+  const consignmentEnabled = posCfg.consignmentMode !== false;
   const { showToast } = useToast();
   const [tab, setTab] = useState('products');
   const [products, setProducts] = useState([]);
@@ -35,7 +36,10 @@ export default function CatalogPage() {
   const [catFilter, setCatFilter] = useState('');
 
   const [prodModal, setProdModal] = useState(null);
+  const [showStockOpts, setShowStockOpts] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [ioMenuOpen, setIoMenuOpen] = useState(false);
+  const ioMenuRef = useRef(null);
 
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkForm, setBulkForm] = useState({ targetField: 'price', categoryId: '', onlyCurrentPrice: '', mode: 'fixed', value: '3000', roundTo: '100' });
@@ -76,6 +80,22 @@ export default function CatalogPage() {
     load();
   }, [load]);
 
+  useEffect(() => {
+    if (!ioMenuOpen) return;
+    const onOutside = (e) => {
+      if (ioMenuRef.current && !ioMenuRef.current.contains(e.target)) setIoMenuOpen(false);
+    };
+    const onEsc = (e) => {
+      if (e.key === 'Escape') setIoMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [ioMenuOpen]);
+
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
@@ -86,6 +106,7 @@ export default function CatalogPage() {
   }, [products, search, catFilter]);
 
   function openNewProduct() {
+    setShowStockOpts(false);
     setShowAdvanced(false);
     setProdModal({
       mode: 'create',
@@ -112,6 +133,7 @@ export default function CatalogPage() {
   }
 
   function openEditProduct(p) {
+    setShowStockOpts(false);
     setShowAdvanced(false);
     setProdModal({
       mode: 'edit',
@@ -462,44 +484,58 @@ export default function CatalogPage() {
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <input ref={importRef} type="file" accept=".json" onChange={handleImportCatalogFile} className="hidden" />
           <input ref={importCsvRef} type="file" accept=".csv" onChange={handleImportCatalogCsvFile} className="hidden" />
+          <div className="relative" ref={ioMenuRef}>
+            <button
+              type="button"
+              onClick={() => setIoMenuOpen((v) => !v)}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
+            >
+              Importar / Exportar <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            {ioMenuOpen && (
+              <div className="absolute right-0 mt-1.5 w-64 bg-white border border-[#E4DDD3] rounded-xl shadow-xl z-30 py-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => { setIoMenuOpen(false); handleExportCatalogCsv(); }}
+                  className="w-full px-3 py-2 text-left hover:bg-[#FAF8F5] flex items-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#57534E]" /> Descargar planilla Excel (CSV)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setIoMenuOpen(false); importCsvRef.current?.click(); }}
+                  className="w-full px-3 py-2 text-left hover:bg-[#FAF8F5] flex items-center gap-2 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#57534E]" /> Importar planilla Excel (CSV)
+                </button>
+                <div className="my-1 border-t border-[#F0EBE3]" />
+                <button
+                  type="button"
+                  onClick={() => { setIoMenuOpen(false); handleExportCatalog(); }}
+                  className="w-full px-3 py-2 text-left hover:bg-[#FAF8F5] flex items-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#57534E]" /> Descargar respaldo de catálogo (JSON)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setIoMenuOpen(false); importRef.current?.click(); }}
+                  className="w-full px-3 py-2 text-left hover:bg-[#FAF8F5] flex items-center gap-2 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#57534E]" /> Importar respaldo de catálogo (JSON)
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
-            onClick={handleExportCatalog}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
-            title="Exportar catálogo JSON"
-          >
-            <Download className="w-3.5 h-3.5" /> JSON
-          </button>
-          <button
-            type="button"
-            onClick={() => importRef.current?.click()}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
-            title="Importar catálogo JSON"
-          >
-            <Upload className="w-3.5 h-3.5" /> JSON
-          </button>
-          <button
-            type="button"
-            onClick={handleExportCatalogCsv}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
-            title="Exportar catálogo CSV"
-          >
-            <Download className="w-3.5 h-3.5" /> CSV
-          </button>
-          <button
-            type="button"
-            onClick={() => importCsvRef.current?.click()}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
-            title="Importar catálogo CSV"
-          >
-            <Upload className="w-3.5 h-3.5" /> CSV
-          </button>
-          <button
-            type="button"
-            onClick={() => { setBulkPreview(null); setBulkOpen(true); }}
+            onClick={() => {
+              setBulkForm((f) => ({ ...f, targetField: 'price' }));
+              setBulkPreview(null);
+              setBulkOpen(true);
+            }}
             className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
           >
-            <DollarSign className="w-3.5 h-3.5" /> Precios / Costos
+            <DollarSign className="w-3.5 h-3.5" /> {consignmentEnabled ? 'Precios / Costos' : 'Precios'}
           </button>
           <button
             type="button"
@@ -567,8 +603,8 @@ export default function CatalogPage() {
                 <th className="px-3 py-2.5">Código</th>
                 <th className="px-3 py-2.5">Nombre</th>
                 <th className="px-3 py-2.5">Categoría</th>
-                <th className="px-3 py-2.5 text-right">u./caja</th>
-                <th className="px-3 py-2.5 text-right">Costo</th>
+                <th className="px-3 py-2.5 text-right">Por caja</th>
+                {consignmentEnabled && <th className="px-3 py-2.5 text-right">Costo</th>}
                 <th className="px-3 py-2.5 text-right">Precio</th>
                 <th className="px-3 py-2.5 text-center">Estado</th>
                 <th className="px-3.5 py-2.5 text-right">Editar</th>
@@ -590,13 +626,15 @@ export default function CatalogPage() {
                     </td>
                     <td className="px-3 py-2 font-medium text-[#1C1917]">
                       {p.name} {p.isBestSeller && <Star className="w-3 h-3 inline text-[#D97706] fill-[#D97706]" />}
-                      {!p.isConsignment && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-[#E0F2FE] text-[#0369A1]">Propio</span>}
+                      {consignmentEnabled && !p.isConsignment && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-[#E0F2FE] text-[#0369A1]">Propio</span>}
                     </td>
                     <td className="px-3 py-2 text-[#57534E]">{p.categoryName}</td>
                     <td className="px-3 py-2 text-right tabular-nums text-[#78716C]">{p.effectiveUnitsPerBox}</td>
-                    <td className={`px-3 py-2 text-right tabular-nums ${p.franchiseCost > 0 ? 'text-[#57534E]' : 'text-[#C7BFB4]'}`}>
-                      {p.franchiseCost > 0 ? fmtMoney(p.franchiseCost) : '—'}
-                    </td>
+                    {consignmentEnabled && (
+                      <td className={`px-3 py-2 text-right tabular-nums ${p.franchiseCost > 0 ? 'text-[#57534E]' : 'text-[#C7BFB4]'}`}>
+                        {p.franchiseCost > 0 ? fmtMoney(p.franchiseCost) : '—'}
+                      </td>
+                    )}
                     <td className="px-3 py-2 text-right font-semibold tabular-nums">{fmtMoney(p.price)}</td>
                     <td className="px-3 py-2 text-center">
                       <button type="button" onClick={() => toggleProductActive(p)} className={`px-2 py-0.5 rounded-full font-medium cursor-pointer ${p.active ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-[#EFEAE2] text-[#57534E]'}`}>
@@ -627,7 +665,7 @@ export default function CatalogPage() {
             <h2 className="font-semibold text-sm text-[#1C1917]">Nueva categoría</h2>
             <div className="grid grid-cols-3 gap-2">
               <input type="text" required placeholder="Nombre" value={catName} onChange={(e) => setCatName(e.target.value)} className="col-span-2 px-3 py-2 rounded-lg border border-[#E4DDD3]" />
-              <input type="number" min="1" title="Unidades por caja por defecto" placeholder="u./caja" value={catUpb} onChange={(e) => setCatUpb(e.target.value)} className="px-2 py-2 rounded-lg border border-[#E4DDD3] text-center tabular-nums" />
+              <input type="number" min="1" title="Por caja (unidades por defecto)" placeholder="Por caja" value={catUpb} onChange={(e) => setCatUpb(e.target.value)} className="px-2 py-2 rounded-lg border border-[#E4DDD3] text-center tabular-nums" />
             </div>
             <div className="flex flex-wrap gap-1.5">
               {COLOR_PRESETS.map((c, i) => (
@@ -653,7 +691,7 @@ export default function CatalogPage() {
                   <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: c.color_hex }} />
                   <div className="min-w-0">
                     <div className="font-medium text-sm text-[#1C1917] truncate">{c.name}</div>
-                    <div className="text-xs text-[#78716C] tabular-nums">{c.defaultUnitsPerBox || 48} u./caja por defecto</div>
+                    <div className="text-xs text-[#78716C] tabular-nums">{c.defaultUnitsPerBox || 48} por caja por defecto</div>
                   </div>
                 </div>
                 <button
@@ -772,7 +810,7 @@ export default function CatalogPage() {
                 <input type="text" required maxLength={6} placeholder="MZ" value={prodModal.data.code} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, code: e.target.value.toUpperCase() } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-mono uppercase" />
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className={`grid gap-2 ${prodModal.mode === 'create' ? 'grid-cols-3' : 'grid-cols-2'}`}>
               <div>
                 <label className="font-medium text-[#57534E] block mb-1">Categoría</label>
                 <select value={prodModal.data.categoryId} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, categoryId: e.target.value } }))} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
@@ -783,50 +821,12 @@ export default function CatalogPage() {
                 <label className="font-medium text-[#57534E] block mb-1">Precio venta ($)</label>
                 <input type="number" min="0" required value={prodModal.data.price} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, price: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-semibold tabular-nums" />
               </div>
-              <div>
-                <label className="font-medium text-[#57534E] block mb-1">Costo franq. ($)</label>
-                <input type="number" min="0" value={prodModal.data.franchiseCost} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, franchiseCost: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
-              </div>
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label className="font-medium text-[#57534E] block mb-1">u./caja (opc.)</label>
-                <input type="number" min="1" placeholder="Por cat." value={prodModal.data.unitsPerBox} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, unitsPerBox: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
-              </div>
-              <div>
-                <label className="font-medium text-[#57534E] block mb-1">Stock objetivo</label>
-                <input type="number" min="0" value={prodModal.data.targetStock} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, targetStock: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
-              </div>
-              <div>
-                <label className="font-medium text-[#57534E] block mb-1">Alerta bajo (≤)</label>
-                <input type="number" min="0" value={prodModal.data.lowStockThreshold} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, lowStockThreshold: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
-              </div>
-            </div>
-
-            {prodModal.mode === 'create' && (
-              <div className="w-1/3">
-                <label className="font-medium text-[#57534E] block mb-1">Stock inicial</label>
-                <input type="number" min="0" value={prodModal.data.stock} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, stock: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-2.5 py-1.5 px-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
-              <div className="flex items-center justify-between gap-2">
-                <span>Consignación</span>
-                <Switch checked={Boolean(prodModal.data.isConsignment)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, isConsignment: v } }))} label="Consignación" />
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span>Ocupa freezer</span>
-                <Switch checked={Boolean(prodModal.data.usesFreezer)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, usesFreezer: v } }))} label="Ocupa freezer" />
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span>Controla stock</span>
-                <Switch checked={Boolean(prodModal.data.trackStock)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, trackStock: v } }))} label="Controla stock" />
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span>Top ★</span>
-                <Switch checked={Boolean(prodModal.data.isBestSeller)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, isBestSeller: v } }))} label="Más vendido" />
-              </div>
+              {prodModal.mode === 'create' && (
+                <div>
+                  <label className="font-medium text-[#57534E] block mb-1">Stock inicial</label>
+                  <input type="number" min="0" value={prodModal.data.stock} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, stock: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
+                </div>
+              )}
             </div>
 
             {showUnitTypeField && (
@@ -847,6 +847,71 @@ export default function CatalogPage() {
                   >
                     Kg (decimales)
                   </button>
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowStockOpts((v) => !v)}
+              className="flex items-center gap-1 text-[#78716C] hover:text-[#1C1917] font-medium cursor-pointer"
+            >
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showStockOpts ? 'rotate-180' : ''}`} />
+              {consignmentEnabled ? 'Stock y franquicia' : 'Stock y opciones'}
+            </button>
+
+            {showStockOpts && (
+              <div className="space-y-2.5 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+                <div className={`grid gap-2 ${consignmentEnabled ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'}`}>
+                  {consignmentEnabled && (
+                    <div>
+                      <label className="font-medium text-[#57534E] block mb-1">Costo ($)</label>
+                      <input type="number" min="0" value={prodModal.data.franchiseCost} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, franchiseCost: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white tabular-nums" />
+                    </div>
+                  )}
+                  <div>
+                    <label className="font-medium text-[#57534E] inline-flex items-center gap-1 mb-1">
+                      Por caja <InfoTip text="Cuántas unidades trae cada caja cerrada de este producto. Si lo dejás vacío, usa el valor de la categoría." />
+                    </label>
+                    <input type="number" min="1" placeholder="Por cat." value={prodModal.data.unitsPerBox} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, unitsPerBox: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white tabular-nums" />
+                  </div>
+                  <div>
+                    <label className="font-medium text-[#57534E] inline-flex items-center gap-1 mb-1">
+                      Stock objetivo <InfoTip text="Stock ideal que querés tener en freezer. Se usa para calcular el pedido sugerido por WhatsApp." />
+                    </label>
+                    <input type="number" min="0" value={prodModal.data.targetStock} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, targetStock: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white tabular-nums" />
+                  </div>
+                  <div>
+                    <label className="font-medium text-[#57534E] inline-flex items-center gap-1 mb-1">
+                      Alerta bajo <InfoTip text="Marca el producto en ámbar cuando el stock es igual o menor a este número." />
+                    </label>
+                    <input type="number" min="0" value={prodModal.data.lowStockThreshold} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, lowStockThreshold: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white tabular-nums" />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  {consignmentEnabled && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1">
+                        Consignación <InfoTip text="Activalo para mercadería de la franquicia. Apagalo en bebidas o productos propios." />
+                      </span>
+                      <Switch checked={Boolean(prodModal.data.isConsignment)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, isConsignment: v } }))} label="Consignación" />
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1">
+                      Ocupa freezer <InfoTip text="Incluye el producto en el reporte de rotación y espacio de freezer (apagalo para bebidas)." />
+                    </span>
+                    <Switch checked={Boolean(prodModal.data.usesFreezer)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, usesFreezer: v } }))} label="Ocupa freezer" />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Controla stock</span>
+                    <Switch checked={Boolean(prodModal.data.trackStock)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, trackStock: v } }))} label="Controla stock" />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Destacada ★</span>
+                    <Switch checked={Boolean(prodModal.data.isBestSeller)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, isBestSeller: v } }))} label="Destacada" />
+                  </div>
                 </div>
               </div>
             )}
@@ -979,41 +1044,43 @@ export default function CatalogPage() {
       </Modal>
 
       {/* Bulk Price / Cost Modal */}
-      <Modal open={bulkOpen} onClose={() => setBulkOpen(false)} title="Actualizar precios o costos">
+      <Modal open={bulkOpen} onClose={() => setBulkOpen(false)} title={consignmentEnabled ? 'Actualizar precios o costos' : 'Actualizar precios'}>
         <div className="space-y-3 text-xs">
-          <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] p-0.5 rounded-xl">
-            <button
-              type="button"
-              onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'price' })); setBulkPreview(null); }}
-              className={`py-1.5 rounded-lg font-medium cursor-pointer ${bulkForm.targetField === 'price' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'}`}
-            >
-              Precio de venta
-            </button>
-            <button
-              type="button"
-              onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'franchise_cost' })); setBulkPreview(null); }}
-              className={`py-1.5 rounded-lg font-medium cursor-pointer ${bulkForm.targetField === 'franchise_cost' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'}`}
-            >
-              Costo franquicia
-            </button>
-          </div>
+          {consignmentEnabled && (
+            <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] p-0.5 rounded-xl">
+              <button
+                type="button"
+                onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'price' })); setBulkPreview(null); }}
+                className={`py-1.5 rounded-lg font-medium cursor-pointer ${bulkForm.targetField === 'price' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'}`}
+              >
+                Precio de venta
+              </button>
+              <button
+                type="button"
+                onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'franchise_cost' })); setBulkPreview(null); }}
+                className={`py-1.5 rounded-lg font-medium cursor-pointer ${bulkForm.targetField === 'franchise_cost' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'}`}
+              >
+                Costo
+              </button>
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="font-medium text-[#57534E] block mb-1">Categoría</label>
-              <select value={bulkForm.categoryId} onChange={(e) => setBulkForm((f) => ({ ...f, categoryId: e.target.value }))} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
+              <select value={bulkForm.categoryId} onChange={(e) => { setBulkForm((f) => ({ ...f, categoryId: e.target.value })); setBulkPreview(null); }} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
                 <option value="">Todas</option>
                 {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </div>
             <div>
               <label className="font-medium text-[#57534E] block mb-1">Solo si vale ($)</label>
-              <input type="number" placeholder="Ej: 2800" value={bulkForm.onlyCurrentPrice} onChange={(e) => setBulkForm((f) => ({ ...f, onlyCurrentPrice: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+              <input type="number" placeholder="Ej: 2800" value={bulkForm.onlyCurrentPrice} onChange={(e) => { setBulkForm((f) => ({ ...f, onlyCurrentPrice: e.target.value })); setBulkPreview(null); }} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
             </div>
           </div>
           <div className="grid grid-cols-3 gap-2">
             <div>
               <label className="font-medium text-[#57534E] block mb-1">Modo</label>
-              <select value={bulkForm.mode} onChange={(e) => setBulkForm((f) => ({ ...f, mode: e.target.value }))} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
+              <select value={bulkForm.mode} onChange={(e) => { setBulkForm((f) => ({ ...f, mode: e.target.value })); setBulkPreview(null); }} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
                 <option value="fixed">Fijo ($)</option>
                 <option value="percent">%</option>
                 <option value="delta">Sumar ($)</option>
@@ -1021,11 +1088,11 @@ export default function CatalogPage() {
             </div>
             <div>
               <label className="font-medium text-[#57534E] block mb-1">Valor</label>
-              <input type="number" value={bulkForm.value} onChange={(e) => setBulkForm((f) => ({ ...f, value: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-semibold" />
+              <input type="number" value={bulkForm.value} onChange={(e) => { setBulkForm((f) => ({ ...f, value: e.target.value })); setBulkPreview(null); }} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-semibold" />
             </div>
             <div>
               <label className="font-medium text-[#57534E] block mb-1">Redondear</label>
-              <input type="number" value={bulkForm.roundTo} onChange={(e) => setBulkForm((f) => ({ ...f, roundTo: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+              <input type="number" value={bulkForm.roundTo} onChange={(e) => { setBulkForm((f) => ({ ...f, roundTo: e.target.value })); setBulkPreview(null); }} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
             </div>
           </div>
           <button type="button" onClick={runBulkPreview} className="w-full py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] font-medium cursor-pointer">
@@ -1043,7 +1110,14 @@ export default function CatalogPage() {
           )}
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setBulkOpen(false)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
-            <button type="button" onClick={applyBulkPrice} className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Aplicar</button>
+            <button
+              type="button"
+              disabled={!bulkPreview || bulkPreview.items.length === 0}
+              onClick={applyBulkPrice}
+              className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              Aplicar
+            </button>
           </div>
         </div>
       </Modal>

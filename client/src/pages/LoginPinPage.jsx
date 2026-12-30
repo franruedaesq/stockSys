@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Delete } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
+import { setCurrentScreen } from '../lib/logger.js';
 import { useAuth } from '../context/AuthContext.jsx';
 
 export default function LoginPinPage() {
@@ -13,6 +14,7 @@ export default function LoginPinPage() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
+    setCurrentScreen('Login');
     apiFetch('/api/auth/users')
       .then((list) => {
         setUsers(list);
@@ -80,7 +82,7 @@ export default function LoginPinPage() {
   const dotCount = Math.max(4, pin.length);
 
   return (
-    <div className="min-h-screen bg-[#F5F2EC] flex items-center justify-center p-4">
+    <div data-pin-screen="true" className="min-h-screen bg-[#F5F2EC] flex items-center justify-center p-4">
       <div className="bg-white border border-[#E4DDD3] rounded-2xl shadow-sm max-w-xs w-full p-6 space-y-5">
         <div className="text-center space-y-2">
           <div className="w-11 h-11 rounded-2xl bg-[#D95D39] text-white font-semibold text-lg flex items-center justify-center mx-auto">

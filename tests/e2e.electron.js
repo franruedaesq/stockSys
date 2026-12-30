@@ -72,7 +72,8 @@ async function clickByTitle(win, title) {
 
 async function toggleSwitchByLabel(win, labelText) {
   const ok = await evalJs(win, `(() => {
-    const el = document.querySelector(${JSON.stringify(`button[role="switch"][aria-label="${labelText}"]`)});
+    const target = ${JSON.stringify(labelText)};
+    const el = Array.from(document.querySelectorAll('button[role="switch"]')).find((b) => b.getAttribute('aria-label') === target);
     if (!el) return false;
     el.scrollIntoView({ block: 'center' });
     el.click();
@@ -205,23 +206,41 @@ async function run() {
     await clickBtn(win, 'Cancelar');
     step('2. Aislamiento total con los 4 módulos en OFF OK');
 
-    // 3. Mostrador: high qty alert + create orphan order (#101) before opening cash
+    // 3. Mostrador: high qty alert + create orphan order (#101) before opening cash + InfoTip click check
     await clickBtn(win, 'Mostrador');
     await waitForText(win, 'Pedido vacío');
-    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '33 cri');
-    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    // Test InfoTip click toggle opens tooltip without errors
+    const tipOk = await evalJs(win, `(() => {
+      const btn = document.querySelector('button[aria-label^="Atajos:"]');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    assert.equal(tipOk, true, 'InfoTip button on POS should exist and be clickable');
+    await waitForText(win, 'Ctrl+Z deshacer');
+    await pressKey(win, 'Escape');
+
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '33 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
     await waitForText(win, 'Cancelar');
     assert.equal(await evalJs(win, `document.body.innerText.includes('33')`), true, 'High qty modal should appear');
+    // With allowNegativeStock ON by default, confirm button must NOT be disabled when exceeding stock
+    const confirmEnabled = await evalJs(win, `(() => {
+      const btns = Array.from(document.querySelectorAll('button')).filter(b => b.innerText.includes('Sí, agregar'));
+      return Boolean(btns[0] && !btns[0].disabled);
+    })()`);
+    assert.equal(confirmEnabled, true, 'HighQtyConfirmModal must stay enabled when allowNegativeStock is ON');
     await clickBtn(win, 'Cancelar');
 
-    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '2 cri');
-    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '2 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
     await waitForText(win, '2 u.');
     await clickBtn(win, 'Cobrar');
     await waitForText(win, 'NO VÁLIDO COMO FACTURA');
     assert.equal(await hasText(win, '#101'), true, 'Order #101 should appear in preview');
+    assert.equal(await hasText(win, 'undefined%'), false, 'Ticket preview must never contain undefined%');
     await clickBtn(win, 'Listo');
-    step('3. Alerta cantidad alta y pedido huérfano #101 OK');
+    step('3. InfoTip, alerta cantidad alta (permite negativo) y pedido huérfano #101 sin undefined% OK');
 
     // 4. Cash: attach orphan order on open + change payment method Efectivo -> Tarjeta
     await clickBtn(win, 'Caja');
@@ -239,17 +258,23 @@ async function run() {
     assert.equal(await evalJs(win, `document.querySelector('table')?.innerText.includes('Tarjeta')`), true);
     step('4. Caja: adjuntar huérfano y cambiar medio de pago OK');
 
-    // 5. Config: hide cooking toggle + enable all 4 expansion modules + setup Accounts, Channel & Kg product
+    // 5. Config: show oven in empty cart + hide cooking toggle + enable modules in Funciones
     await clickBtn(win, 'Config');
     await waitForText(win, 'Bloques visibles');
     await toggleSwitchByLabel(win, 'Selector Horneadas / Crudas');
+    await toggleSwitchByLabel(win, 'Mostrar "En Horno" en ticket vacío');
 
-    await clickBtn(win, 'Módulos opcionales');
-    await waitForText(win, 'Cobros, canales y venta');
+    await clickBtn(win, 'Funciones');
+    await waitForText(win, 'Reglas del local');
+    await toggleSwitchByLabel(win, 'Inteligencia en Reportes');
+    assert.equal(await hasText(win, 'Próximamente — Fase Pro'), false, 'Phase Pro card must be hidden');
+    await clickBtn(win, 'Cobros, canales y venta');
     await toggleSwitchByLabel(win, 'Múltiples cuentas de cobro');
     await toggleSwitchByLabel(win, 'Lector de código de barras USB');
     await toggleSwitchByLabel(win, 'Canales de venta');
     await toggleSwitchByLabel(win, 'Venta por peso / decimales');
+    await clickBtn(win, 'Clientes, proveedores y combos');
+    await toggleSwitchByLabel(win, 'Combos y promos armables');
 
     // Create Account 1 (cap 5000, with static QR)
     await clickBtn(win, 'Nueva cuenta');
@@ -293,28 +318,43 @@ async function run() {
     await setInputValue(win, 'div.fixed input[type="text"]', 'Helado', { index: 0 });
     await setInputValue(win, 'div.fixed input[placeholder="MZ"]', 'HE');
     await setInputValue(win, 'div.fixed input[type="number"]', '10000', { index: 0 });
-    await setInputValue(win, 'div.fixed input[type="number"]', '10', { index: 4 });
+    await setInputValue(win, 'div.fixed input[type="number"]', '10', { index: 1 });
     await clickBtn(win, 'Kg (decimales)', { scope: 'div.fixed' });
     await clickBtn(win, 'Avanzado', { scope: 'div.fixed' });
     assert.equal(await hasText(win, 'Código de barras (USB)'), true, 'Barcode field must show when ON');
     await setInputValue(win, 'div.fixed input[placeholder*="779"]', '7799990001');
     await clickBtn(win, 'Guardar', { scope: 'div.fixed' });
     await waitForText(win, 'Helado');
-    step('5. Config ON + Cuentas + Canal + Producto Kg con código de barras OK');
 
-    // 6. Mostrador with ALL 4 optional modules ON + cooking toggle OFF
+    // Create a Combo (2x Criolla for $4000, regular $5600, discount $1600) to verify discount clearing
+    await clickBtn(win, 'Combos');
+    await clickBtn(win, 'Nuevo combo');
+    await waitForText(win, 'Precio del combo ($)');
+    await setInputValue(win, 'div.fixed input[placeholder="Nombre combo"]', 'Combo Test');
+    await setInputValue(win, 'div.fixed input[placeholder="Código"]', 'CT');
+    await setInputValue(win, 'div.fixed input[type="number"]', '4000', { index: 0 });
+    await setInputValue(win, 'div.fixed input[type="number"]', '2', { index: 1 });
+    await clickBtn(win, 'Guardar', { scope: 'div.fixed' });
+    await waitForText(win, 'Combo Test');
+    step('5. Config ON + Cuentas + Canal + Producto Kg + Combo OK');
+
+    // 6. Mostrador: empty-cart oven toggle + barcode + decimal + PedidosYa + accounts + QR SVG
     await clickBtn(win, 'Mostrador');
     await waitForText(win, 'Helado');
+    // Verify "Pedido" button works even when cart is empty and oven panel is showing
+    await waitForText(win, 'En horno');
+    await clickBtn(win, 'Pedido', { scope: 'aside' });
+    await waitForText(win, 'Pedido vacío');
     assert.equal(await evalJs(win, `Boolean(document.querySelector('aside')?.innerText.includes('Horneadas'))`), false, 'Cooking toggle should be hidden');
 
     // Scan barcode -> +1 kg Helado
-    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '7799990001');
-    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '7799990001');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
     await waitForText(win, '1 kg');
 
     // Decimal command -> +0.5 kg Helado = 1.5 kg ($15.000)
-    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '0.5 helado');
-    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '0.5 helado');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
     await waitForText(win, '1.5 kg');
 
     // Channel PedidosYa (+15%) -> $17.250
@@ -333,17 +373,44 @@ async function run() {
     await clickBtn(win, 'Listo');
 
     // Verify Account 1 now shows "Tope"
-    await setInputValue(win, 'input[placeholder="4 cri · Enter"]', '1 cri');
-    await pressKey(win, 'Enter', 'input[placeholder="4 cri · Enter"]');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '1 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
     await clickBtn(win, 'Transf. / QR');
     await waitForText(win, 'Tope');
     await clickBtn(win, 'Vaciar');
-    step('6. Mostrador ON: barcode + 0.5kg + PedidosYa + cuentas + tope + QR SVG OK');
+
+    // Verify Combo discount clears automatically when reducing qty below combo requirement
+    await clickBtn(win, 'Combo Test');
+    await waitForText(win, 'Promo');
+    assert.equal(await hasText(win, '$4.000'), true, 'Combo price should be $4.000');
+    await clickBtn(win, '−', { scope: 'aside' });
+    await delay(150);
+    assert.equal(await evalJs(win, `Boolean(document.querySelector('aside')?.innerText.includes('Promo −'))`), false, 'Combo discount must clear when item removed');
+    assert.equal(await hasText(win, '$2.800'), true, 'Single remaining Criolla must cost full $2.800');
+    await clickBtn(win, 'Vaciar');
+
+    // Verify StockIntakeModal quick input respects "Por defecto: Unidades" when typing "5 cri"
+    await clickBtn(win, 'Stock');
+    await clickBtn(win, '+ Remito / Ingreso');
+    await waitForText(win, 'Cargar con foto / IA');
+    await evalJs(win, `(() => {
+      const sel = document.querySelector('select[title="Unidad por defecto al importar o escanear"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(sel, 'unit');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await delay(120);
+    await setInputValue(win, 'input[placeholder*="2c cri"]', '5 cri');
+    await pressKey(win, 'Enter', 'input[placeholder*="2c cri"]');
+    await waitForText(win, '+5 u.');
+    await clickBtn(win, 'Cancelar');
+    step('6. Mostrador ON (oven toggle + barcode + 0.5kg + PedidosYa + cuentas + QR) y Remitos default unit OK');
 
     // 7. Blind cash close as Employee (0000) + Guide role filtering
     await clickBtn(win, 'Config');
-    await waitForText(win, 'Arqueo ciego de caja para empleados');
-    await toggleSwitchByLabel(win, 'Arqueo ciego de caja para empleados');
+    await clickBtn(win, 'Funciones');
+    await waitForText(win, 'Arqueo ciego para empleados');
+    await toggleSwitchByLabel(win, 'Arqueo ciego para empleados');
     await logout(win);
 
     await loginWithPin(win, 'Empleado', '0000');
@@ -388,7 +455,22 @@ async function run() {
     await win.loadURL(baseUrl);
     await waitForText(win, 'Mostrador');
     await clickBtn(win, 'Config');
-    await clickBtn(win, 'Módulos opcionales');
+    await waitForText(win, 'Asistente de puesta a punto');
+    await clickBtn(win, 'Asistente de puesta a punto');
+    await waitForText(win, '1. Local y PINs');
+    await clickBtn(win, '2. Stock y cajas');
+    await waitForText(win, 'Cambiar todas las categorías de empanadas a');
+    await clickBtn(win, '3. Mostrador');
+    await waitForText(win, 'Alerta de cantidades altas');
+    await clickBtn(win, '4. Extras');
+    await waitForText(win, 'Múltiples cuentas de cobro');
+    await clickBtn(win, '5. Impresora');
+    await waitForText(win, 'Sin impresora (Vista previa)');
+    await clickBtn(win, 'Finalizar');
+    await waitForText(win, 'Configuración');
+
+    await clickBtn(win, 'Funciones');
+    await clickBtn(win, 'Operación del local');
     await toggleSwitchByLabel(win, 'Turnero de pantalla');
     await win.loadURL(`${baseUrl}/turnero`);
     await waitForText(win, 'EN HORNO');

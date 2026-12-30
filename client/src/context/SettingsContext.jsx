@@ -16,18 +16,20 @@ const DEFAULT_SETTINGS = {
   pos: {
     showKeyboardBlock: true,
     showCardsBlock: true,
-    showCodeGuideBlock: true,
+    showCodeGuideBlock: false,
     showOvenPanel: true,
     showOvenStrip: true,
-    showOvenInEmptyCart: true,
+    showOvenInEmptyCart: false,
+    showCookingToggle: true,
     cardDensity: 'compact',
     cardInputMode: 'click',
     qtyRepeatMode: 'sum',
     confirmHighQtyEnabled: true,
     confirmHighQtyThreshold: 12,
     consignmentMode: true,
-    allowNegativeStock: false,
-    blindCashClose: false
+    allowNegativeStock: true,
+    blindCashClose: false,
+    enableIntelligence: false
   },
   printer: {
     mode: 'preview',
@@ -106,6 +108,7 @@ export function SettingsProvider({ children }) {
       settings,
       loaded,
       loadSettings,
+      refreshSettings: loadSettings,
       updatePosSettings,
       updateShopSettings,
       updatePrinterSettings

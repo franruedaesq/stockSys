@@ -5,6 +5,7 @@ import { daysAgoISO, fmtMoney, monthStartISO, todayISO } from '../lib/format.js'
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import IntelligenceTab from '../components/IntelligenceTab.jsx';
+import { InfoTip } from '../components/ui.jsx';
 
 const TIER_META = {
   high: { label: 'Alta rotación', cls: 'bg-[#DCFCE7] text-[#15803D]' },
@@ -18,8 +19,9 @@ export default function ReportsPage() {
   const { showToast } = useToast();
   const consignmentEnabled = settings?.pos?.consignmentMode !== false;
   const channelsEnabled = Boolean(settings?.pos?.enableSalesChannels);
+  const intelligenceEnabled = Boolean(settings?.pos?.enableIntelligence);
 
-  const [tab, setTab] = useState('overview'); // 'overview' | 'consignment' | 'freezer'
+  const [tab, setTab] = useState('overview'); // 'overview' | 'consignment' | 'freezer' | 'intelligence'
   const [from, setFrom] = useState(monthStartISO());
   const [to, setTo] = useState(todayISO());
   const [preset, setPreset] = useState('month');
@@ -28,7 +30,8 @@ export default function ReportsPage() {
 
   useEffect(() => {
     if (!consignmentEnabled && tab === 'consignment') setTab('overview');
-  }, [consignmentEnabled, tab]);
+    if (!intelligenceEnabled && tab === 'intelligence') setTab('overview');
+  }, [consignmentEnabled, intelligenceEnabled, tab]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -58,7 +61,7 @@ export default function ReportsPage() {
     { id: 'overview', label: 'Resumen' },
     ...(consignmentEnabled ? [{ id: 'consignment', label: 'Rendición a Franquicia' }] : []),
     { id: 'freezer', label: 'Rotación y Freezer' },
-    { id: 'intelligence', label: 'Inteligencia' }
+    ...(intelligenceEnabled ? [{ id: 'intelligence', label: 'Inteligencia' }] : [])
   ];
 
   return (
@@ -128,7 +131,7 @@ export default function ReportsPage() {
               { label: 'Ventas', val: fmtMoney(data.kpis.totalRevenue), sub: `${data.kpis.totalOrders} pedidos` },
               { label: 'Unidades', val: `${data.kpis.totalUnitsSold}`, sub: `Prom. ${fmtMoney(data.kpis.avgTicket)}` },
               { label: 'Gastos', val: fmtMoney(data.kpis.totalExpenses), sub: `${data.kpis.cancelledOrders} anulados` },
-              { label: 'Neto', val: fmtMoney(data.kpis.netCashResult), sub: `Efectivo ${fmtMoney(data.byPayment.Efectivo)}`, highlight: true }
+              { label: 'Neto', val: fmtMoney(data.kpis.netCashResult), sub: `Efectivo ${fmtMoney(data.byPayment.Efectivo)}`, highlight: true, tip: 'Ventas totales menos gastos registrados. No descuenta lo que rendís a la franquicia.' }
             ].map((k) => (
               <div
                 key={k.label}
@@ -138,7 +141,10 @@ export default function ReportsPage() {
                     : 'bg-white border-[#E4DDD3] text-[#1C1917]'
                 }`}
               >
-                <div className={`text-xs ${k.highlight ? 'text-white/70' : 'text-[#78716C]'}`}>{k.label}</div>
+                <div className={`text-xs inline-flex items-center gap-1 ${k.highlight ? 'text-white/70' : 'text-[#78716C]'}`}>
+                  {k.label}
+                  {k.tip && <InfoTip text={k.tip} />}
+                </div>
                 <div className="text-2xl font-semibold tabular-nums mt-0.5">{k.val}</div>
                 <div className={`text-xs mt-0.5 ${k.highlight ? 'text-white/70' : 'text-[#A8A29E]'}`}>{k.sub}</div>
               </div>
@@ -253,8 +259,8 @@ export default function ReportsPage() {
             {[
               { label: 'Ventas netas (u.)', val: `${data.consignment.totals.netSoldUnits}`, sub: `${data.consignment.totals.wasteUnits} mermas · ${data.consignment.totals.adjustmentUnits} dif.` },
               { label: 'Venta bruta', val: fmtMoney(data.consignment.totals.grossRevenue), sub: 'Solo consignación' },
-              { label: 'A rendir a franquicia', val: fmtMoney(data.consignment.totals.franchiseDue), sub: 'Según costo histórico', highlight: true },
-              { label: 'Ganancia limpia local', val: fmtMoney(data.consignment.totals.localProfit), sub: 'Venta − rendición' }
+              { label: 'A rendir a franquicia', val: fmtMoney(data.consignment.totals.franchiseDue), sub: 'Según costo histórico', highlight: true, tip: 'Calculado solo sobre ventas netas usando el costo histórico del día de cada venta. Mermas y conteo son informativos.' },
+              { label: 'Ganancia limpia local', val: fmtMoney(data.consignment.totals.localProfit), sub: 'Venta − rendición', tip: 'Margen bruto (venta bruta menos rendición), antes de promos y gastos del local.' }
             ].map((k) => (
               <div
                 key={k.label}
@@ -262,7 +268,10 @@ export default function ReportsPage() {
                   k.highlight ? 'bg-[#292524] border-[#292524] text-white' : 'bg-white border-[#E4DDD3] text-[#1C1917]'
                 }`}
               >
-                <div className={`text-xs ${k.highlight ? 'text-white/70' : 'text-[#78716C]'}`}>{k.label}</div>
+                <div className={`text-xs inline-flex items-center gap-1 ${k.highlight ? 'text-white/70' : 'text-[#78716C]'}`}>
+                  {k.label}
+                  {k.tip && <InfoTip text={k.tip} />}
+                </div>
                 <div className="text-2xl font-semibold tabular-nums mt-0.5">{k.val}</div>
                 <div className={`text-xs mt-0.5 ${k.highlight ? 'text-white/70' : 'text-[#A8A29E]'}`}>{k.sub}</div>
               </div>
@@ -352,7 +361,11 @@ export default function ReportsPage() {
                   <th className="px-2 py-2 text-right">Prom./sem</th>
                   <th className="px-2 py-2 text-right">Cobertura</th>
                   <th className="px-2 py-2 text-right">% Venta</th>
-                  <th className="px-3.5 py-2 text-center">Rotación</th>
+                  <th className="px-3.5 py-2 text-center">
+                    <span className="inline-flex items-center gap-1 justify-center">
+                      Rotación <InfoTip text="Alta: ≥8% de las unidades vendidas · Media: 3–8% · Baja: <3%." />
+                    </span>
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F0EBE3]">

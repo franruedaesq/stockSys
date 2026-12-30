@@ -20,6 +20,7 @@ import {
 } from '../server/services/escpos.js';
 import { buildAfipQrUrl, defaultFiscalProvider } from '../server/services/fiscalProvider.js';
 import { createMercadoPagoProvider } from '../server/services/mercadopagoProvider.js';
+import { createLogger, redactSensitive } from '../server/services/logger.js';
 import { printDocument } from '../server/services/printer.js';
 
 async function startTestServer(runtime = {}) {
@@ -1435,6 +1436,239 @@ test('v1.1.0 Evolución: mirror backup, whatsapp summary, encargos, turnero, int
     // Criolla stock check (initial - 3 sold + 48 box in)
     const crFinal = (await req('/api/products', { token: ownerToken })).data.find((p) => p.id === criolla.id).stock;
     assert.equal(crFinal, crStockInit - 3 + 48);
+  } finally {
+    await close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Pulido & Bug fixes: seguridad PUT /settings/pos, reorder-suggestion sin anulados/viejos, sin undefined% en ticket y reset completo', async () => {
+  const { db, req, close } = await startTestServer();
+  try {
+    const ownerToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } })).data.token;
+
+    // Clean defaults check for uncluttered POS (checked before mutating settings)
+    const def = (await req('/api/settings', { token: ownerToken })).data;
+    assert.equal(def.pos.showCodeGuideBlock, false);
+    assert.equal(def.pos.showOvenInEmptyCart, false);
+    assert.equal(def.pos.enableIntelligence, false);
+
+    const users = (await req('/api/users', { token: ownerToken })).data;
+    const emp = users.find((u) => u.role === 'employee');
+
+    // Grant canConfigurePos to Employee
+    await req(`/api/users/${emp.id}`, { method: 'PATCH', token: ownerToken, body: { canConfigurePos: true } });
+    const empToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } })).data.token;
+
+    // Owner enables blindCashClose & disables enableIntelligence
+    await req('/api/settings/pos', {
+      method: 'PUT',
+      token: ownerToken,
+      body: { blindCashClose: true, allowNegativeStock: false, consignmentMode: true, enableIntelligence: false, showOnboardingWizard: false }
+    });
+
+    // Employee with canConfigurePos tries to disable blindCashClose / enable negative / flip intelligence / wizard
+    const empPatch = await req('/api/settings/pos', {
+      method: 'PUT',
+      token: empToken,
+      body: {
+        cardDensity: 'comfortable',
+        blindCashClose: false,
+        allowNegativeStock: true,
+        consignmentMode: false,
+        enableIntelligence: true,
+        showOnboardingWizard: true
+      }
+    });
+    assert.equal(empPatch.status, 200);
+    assert.equal(empPatch.data.cardDensity, 'comfortable'); // visual allowed
+    assert.equal(empPatch.data.blindCashClose, true); // protected
+    assert.equal(empPatch.data.allowNegativeStock, false); // protected
+    assert.equal(empPatch.data.consignmentMode, true); // protected
+    assert.equal(empPatch.data.enableIntelligence, false); // protected
+    assert.equal(empPatch.data.showOnboardingWizard, false); // protected
+
+    // Reorder suggestion must ignore cancelled orders and orders older than requested days
+    const prods = (await req('/api/products', { token: ownerToken })).data;
+    const criolla = prods.find((p) => p.code === 'CR');
+    await req('/api/settings/pos', { method: 'PUT', token: ownerToken, body: { allowNegativeStock: true } });
+    const oCancelled = (await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: criolla.id, qty: 10 }], paymentMethod: 'Efectivo', skipPrint: true }
+    })).data.order;
+    await req(`/api/orders/${oCancelled.id}/cancel`, { method: 'POST', token: ownerToken, body: { reason: 'Test' } });
+
+    const oOld = (await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: criolla.id, qty: 8 }], paymentMethod: 'Efectivo', skipPrint: true }
+    })).data.order;
+    db.prepare("UPDATE orders SET created_at = '2020-01-01 12:00:00' WHERE id = ?").run(oOld.id);
+
+    const oRecent = (await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: criolla.id, qty: 5 }], paymentMethod: 'Efectivo', skipPrint: true }
+    })).data.order;
+
+    const reo = (await req('/api/stock/reorder-suggestion?days=7&coverDays=7', { token: ownerToken })).data;
+    const crReo = reo.items.find((i) => i.code === 'CR');
+    assert.equal(crReo.soldRecent, 5);
+
+    // Ticket rendering with undefined channel_adjustment_amount / percent must NEVER output undefined%
+    const orderNoChannel = { ...oRecent, channel_adjustment_amount: undefined, channel_adjustment_percent: undefined };
+    const esc = buildCustomerTicket(orderNoChannel, { name: 'Test' }, {});
+    assert.equal(esc.includes(Buffer.from('undefined')), false);
+    const html = buildPrintableHtml(orderNoChannel, { name: 'Test' }, {}, 'customer');
+    assert.equal(html.includes('undefined'), false);
+
+    // Full reset clears fiscal_invoices, stock_receipts, scheduled_orders, day_events, combos, combo_items
+    db.prepare("INSERT INTO fiscal_invoices (order_id, cae, status) VALUES (?, '123', 'ok')").run(oRecent.id);
+    db.prepare("INSERT INTO scheduled_orders (pickup_date, pickup_time, items_json) VALUES ('2026-12-30', '21:00', '[]')").run();
+    db.prepare("INSERT INTO stock_receipts (supplier, total_amount) VALUES ('Prov', 1000)").run();
+    db.prepare("INSERT INTO day_events (event_date, tag) VALUES ('2026-12-30', 'Lluvia')").run();
+    const comboRes = await req('/api/combos', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Combo Reset', code: 'RST', price: 5000, items: [{ productId: criolla.id, qty: 2 }] }
+    });
+    assert.equal(comboRes.status, 201);
+
+    const day0 = await req('/api/system/reset', { method: 'POST', token: ownerToken, body: { mode: 'day0', pin: '1234' } });
+    assert.equal(day0.status, 200);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM fiscal_invoices').get().c, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM scheduled_orders').get().c, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM stock_receipts').get().c, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM day_events').get().c, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM combos').get().c, 1);
+
+    const empty = await req('/api/system/reset', { method: 'POST', token: ownerToken, body: { mode: 'empty_catalog', pin: '1234' } });
+    assert.equal(empty.status, 200);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM combos').get().c, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM combo_items').get().c, 0);
+  } finally {
+    await close();
+  }
+});
+
+test('Black-box logger: daily file, REF, 5MB rotation, 14-day pruning, strict redaction, client-log limits, and diagnostic report', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-logs-'));
+  const logsDir = path.join(tmpDir, 'logs');
+  const backupsDir = path.join(tmpDir, 'backups');
+  fs.mkdirSync(logsDir, { recursive: true });
+
+  // Place a 20-day-old log file that must be pruned on init
+  const oldFile = path.join(logsDir, 'stocksys-2020-01-01.log');
+  fs.writeFileSync(oldFile, 'old entry\n', 'utf8');
+
+  const logger = createLogger({ logsDir, maxDays: 14, maxBytes: 450 });
+  assert.equal(fs.existsSync(oldFile), false, 'Old log file (>14 days) must be pruned');
+
+  // Verify rotation when exceeding maxBytes
+  const first = logger.error('server', 'Error inicial de prueba', { meta: { detail: 'A'.repeat(250) } });
+  assert.match(first.ref, /^REF:\d{4}-[0-9A-F]{4}$/);
+  logger.error('server', 'Segundo error que dispara rotación', { meta: { detail: 'B'.repeat(250) } });
+  const today = localDateString();
+  assert.equal(fs.existsSync(path.join(logsDir, `stocksys-${today}.log`)), true);
+  assert.equal(fs.existsSync(path.join(logsDir, `stocksys-${today}.1.log`)), true);
+
+  // Verify deep redaction helper
+  const redacted = redactSensitive({
+    pin: '9988',
+    pin_hash: 'salt:secretHash',
+    authorization: 'Bearer abcdef123456',
+    token: 'tok_live_xyz',
+    password: 'pw!',
+    nested: { note: 'url=/api/backup?token=SUPERSECRET999 PIN: 4321' }
+  });
+  assert.equal(redacted.pin, '[REDACTED]');
+  assert.equal(redacted.pin_hash, '[REDACTED]');
+  assert.equal(redacted.authorization, '[REDACTED]');
+  assert.equal(redacted.token, '[REDACTED]');
+  assert.equal(redacted.password, '[REDACTED]');
+  assert.equal(redacted.nested.note.includes('SUPERSECRET999'), false);
+  assert.equal(redacted.nested.note.includes('4321'), false);
+
+  // Spin up server with clean high-limit logger
+  const srvLogsDir = path.join(tmpDir, 'srv-logs');
+  const srvLogger = createLogger({ logsDir: srvLogsDir });
+  const { baseUrl, req, close } = await startTestServer({ logsDir: srvLogsDir, backupsDir, logger: srvLogger, userDataDir: tmpDir });
+  try {
+    const ownerToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } })).data.token;
+    const empToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } })).data.token;
+
+    // 1. Pre-login client-log works and redacts sensitive fields
+    const clPre = await req('/api/system/client-log', {
+      method: 'POST',
+      body: {
+        level: 'ERROR',
+        source: 'client',
+        message: 'Fallo test con Bearer MY_SECRET_TOKEN_XYZ y pin=7766',
+        screen: 'Mostrador',
+        meta: { pin: '7766', pin_hash: 'abc:def', authorization: 'Bearer XYZ999' },
+        breadcrumbs: [
+          { ts: '20:41:01', type: 'nav', detail: 'Mostrador → Caja' },
+          { ts: '20:41:05', type: 'click', detail: 'Cobrar $16.800' },
+          { ts: '20:41:06', type: 'api', detail: 'POST /api/orders?token=LEAKED_Q → 500 (12ms)' }
+        ]
+      }
+    });
+    assert.equal(clPre.status, 201);
+    assert.match(clPre.data.ref, /^REF:\d{4}-[0-9A-F]{4}$/);
+
+    // Check log file contents for readability + strict redaction
+    const logContent = fs.readFileSync(path.join(srvLogsDir, `stocksys-${today}.log`), 'utf8');
+    assert.ok(logContent.includes('Mostrador → Caja'));
+    assert.ok(logContent.includes('Cobrar $16.800'));
+    assert.equal(logContent.includes('MY_SECRET_TOKEN_XYZ'), false);
+    assert.equal(logContent.includes('7766'), false);
+    assert.equal(logContent.includes('LEAKED_Q'), false);
+    assert.equal(logContent.includes('abc:def'), false);
+
+    // 2. Oversized client-log rejected with 413
+    const huge = await req('/api/system/client-log', {
+      method: 'POST',
+      body: { message: 'x'.repeat(20000) }
+    });
+    assert.equal(huge.status, 413);
+
+    // 3. Employee blocked from diagnostic-report and logs/recent (403)
+    const empDiag = await req('/api/system/diagnostic-report', { token: empToken });
+    assert.equal(empDiag.status, 403);
+    const empLogs = await req('/api/system/logs/recent', { token: empToken });
+    assert.equal(empLogs.status, 403);
+
+    // 4. Owner can fetch recent events & download sanitized diagnostic .txt
+    const recent = await req('/api/system/logs/recent', { token: ownerToken });
+    assert.equal(recent.status, 200);
+    assert.ok(recent.data.events.some((e) => e.ref === clPre.data.ref));
+
+    const diagRes = await fetch(`${baseUrl}/api/system/diagnostic-report`, {
+      headers: { Authorization: `Bearer ${ownerToken}` }
+    });
+    assert.equal(diagRes.status, 200);
+    assert.ok((diagRes.headers.get('content-type') || '').includes('text/plain'));
+    const diagText = await diagRes.text();
+    assert.ok(diagText.includes('REPORTE DE DIAGNÓSTICO'));
+    assert.ok(diagText.includes('Esquema (user_version): v4'));
+    assert.ok(diagText.includes('Integridad FK (foreign_key_check): OK'));
+    assert.ok(diagText.includes('Cobrar $16.800'));
+    assert.equal(diagText.includes(ownerToken), false);
+    assert.equal(diagText.includes('MY_SECRET_TOKEN_XYZ'), false);
+    assert.equal(diagText.includes('abc:def'), false);
+    assert.equal(diagText.includes('7766'), false);
+
+    // 5. Rate limit client-log flood (max 20 per minute)
+    let got429 = false;
+    for (let i = 0; i < 25; i++) {
+      const r = await req('/api/system/client-log', { method: 'POST', body: { message: `flood-${i}` } });
+      if (r.status === 429) {
+        got429 = true;
+        break;
+      }
+    }
+    assert.equal(got429, true, 'client-log must rate-limit floods with 429');
   } finally {
     await close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

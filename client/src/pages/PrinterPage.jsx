@@ -5,7 +5,7 @@ import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { ThermalTicketPreview } from '../components/ReceiptPreviewModal.jsx';
 import PrinterWizardModal from '../components/PrinterWizardModal.jsx';
-import { Switch } from '../components/ui.jsx';
+import { InfoTip, Switch } from '../components/ui.jsx';
 
 export const SAMPLE_ORDER = {
   order_number: 106,
@@ -28,8 +28,8 @@ export const SAMPLE_ORDER = {
 
 const MODE_LABELS = {
   preview: 'Vista Previa',
-  lan: 'LAN IP:9100',
-  usb: 'USB RAW',
+  lan: 'Red (cable)',
+  usb: 'USB directo',
   electron_silent: 'Driver Windows'
 };
 
@@ -91,17 +91,20 @@ export default function PrinterPage() {
     }));
   };
 
+  const isDirty = JSON.stringify(form) !== JSON.stringify(settings.printer);
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-4 items-start">
       <div className="bg-white border border-[#E4DDD3] rounded-2xl p-4 shadow-xs space-y-4 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <h2 className="font-semibold text-sm text-[#1C1917]">POS80-CX · 80mm</h2>
+            <h2 className="font-semibold text-sm text-[#1C1917]">Impresora térmica (80mm)</h2>
             <span className={`px-2 py-0.5 rounded-full font-medium ${
               form.mode === 'preview' ? 'bg-[#EFEAE2] text-[#44403C]' : 'bg-[#DCFCE7] text-[#15803D]'
             }`}>
               {MODE_LABELS[form.mode] || form.mode}
             </span>
+            <InfoTip text="Vista Previa muestra el ticket en pantalla. Red (cable) es la opción más estable. USB directo envía comandos rápidos y Driver Windows imprime usando el driver normal." />
           </div>
           <button
             type="button"
@@ -117,9 +120,9 @@ export default function PrinterPage() {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-[#F5F2EC] rounded-xl p-0.5">
             {[
               { id: 'preview', label: 'Vista Previa' },
-              { id: 'lan', label: 'LAN :9100' },
-              { id: 'usb', label: 'USB RAW' },
-              { id: 'electron_silent', label: 'Driver Win' }
+              { id: 'lan', label: 'Red (cable)' },
+              { id: 'usb', label: 'USB directo' },
+              { id: 'electron_silent', label: 'Driver Windows' }
             ].map((m) => (
               <button
                 key={m.id}
@@ -174,7 +177,7 @@ export default function PrinterPage() {
                 <p className="text-[#57534E]">Imprime HTML 80mm en silencio usando el driver de Windows (UTF-8 nativo, solo en app `.exe`).</p>
               )}
               {form.mode === 'usb' && platform && platform !== 'win32' && (
-                <p className="text-[#78716C]">USB RAW aplica al ejecutar en Windows.</p>
+                <p className="text-[#78716C]">USB directo aplica al ejecutar en Windows.</p>
               )}
             </div>
           )}
@@ -282,7 +285,7 @@ export default function PrinterPage() {
                 </select>
               </div>
               <label className="sm:col-span-3 flex items-center justify-between pt-1">
-                <span className="text-[#57534E]">Fallback automático a Driver Windows si falla USB RAW</span>
+                <span className="text-[#57534E]">Usar Driver Windows automático si falla USB directo</span>
                 <Switch
                   checked={form.allowSilentFallback !== false}
                   onChange={(v) => setForm((f) => ({ ...f, allowSilentFallback: v }))}
@@ -293,13 +296,18 @@ export default function PrinterPage() {
           )}
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={() => handleSave()} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer">
             <Save className="w-3.5 h-3.5" /> Guardar
           </button>
           <button type="button" onClick={handleTestPrint} disabled={testing} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer">
             <Printer className="w-3.5 h-3.5" /> {testing ? 'Enviando...' : 'Prueba'}
           </button>
+          {isDirty && (
+            <span className="px-2 py-0.5 rounded-full bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] font-medium">
+              Cambios sin guardar
+            </span>
+          )}
         </div>
       </div>
 

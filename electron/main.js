@@ -4,9 +4,10 @@ import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, dialog, Menu, shell } from 'electron';
 import updaterPkg from 'electron-updater';
-import { createBackupSnapshot, getSetting, localDateString, openDatabase, setSetting } from '../server/db/database.js';
+import { createBackupSnapshot, getSchemaVersion, getSetting, localDateString, openDatabase, setDbLogger, setSetting } from '../server/db/database.js';
 import { applyOwnerPinRescue } from '../server/middleware/auth.js';
 import { seedDatabase } from '../server/db/seed.js';
+import { createLogger } from '../server/services/logger.js';
 import { createApp } from '../server/app.js';
 
 const { autoUpdater } = updaterPkg;
@@ -21,12 +22,25 @@ let server = null;
 let db = null;
 let dbPath = '';
 let backupsDir = '';
+let logsDir = '';
+let logger = null;
 let resourcesClosed = false;
 let updateCheckInterval = null;
+
+function appendCrashLog(detail) {
+  try {
+    const logPath = path.join(app.getPath('userData'), 'crash.log');
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, `\n[${new Date().toISOString()}]\n${detail}\n`, 'utf8');
+  } catch {
+    // Ignore log write failures
+  }
+}
 
 function closeResources() {
   if (resourcesClosed) return;
   resourcesClosed = true;
+  logger?.info('electron', `StockSys v${app.getVersion()} cerrándose`);
   if (updateCheckInterval) {
     clearInterval(updateCheckInterval);
     updateCheckInterval = null;
@@ -61,6 +75,7 @@ function safePreUpdateBackup(reason = 'pre-update') {
   try {
     return createBackupSnapshot(db, backupsDir, reason, 10);
   } catch (err) {
+    logger?.error('electron', `Backup automático fallido (${reason}): ${err.message}`, { stack: err.stack });
     console.error('[StockSys Backup Error]', err);
     return null;
   }
@@ -116,6 +131,7 @@ function configureAutoUpdater() {
   });
 
   autoUpdater.on('error', (err) => {
+    logger?.warn('electron', `Error en autoUpdater: ${err?.message || 'Sin conexión.'}`, { stack: err?.stack });
     updateState({
       status: 'error',
       message: `No se pudo verificar actualizaciones: ${err?.message || 'Sin conexión.'}`
@@ -254,6 +270,15 @@ function createWindow(port) {
     Menu.setApplicationMenu(null);
   }
 
+  mainWindow.webContents.on('render-process-gone', (_, details) => {
+    logger?.fatal('electron', `Renderer finalizado inesperadamente: ${details?.reason || 'unknown'}`, {
+      meta: { reason: details?.reason, exitCode: details?.exitCode }
+    });
+    if (!isSmoke && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.reload();
+    }
+  });
+
   mainWindow.loadURL(`http://127.0.0.1:${port}`);
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -267,17 +292,33 @@ async function boot() {
 
   dbPath = path.join(userDataDir, 'stocksys.db');
   backupsDir = path.join(userDataDir, 'backups');
+  logsDir = path.join(userDataDir, 'logs');
+  logger = createLogger({ logsDir });
+  setDbLogger(logger);
 
   db = openDatabase(dbPath);
   seedDatabase(db);
+
+  logger.info('electron', `StockSys v${app.getVersion()} iniciado`, {
+    meta: {
+      platform: process.platform,
+      arch: process.arch,
+      node: process.version,
+      electron: process.versions.electron,
+      schemaVersion: getSchemaVersion(db),
+      isPackaged: app.isPackaged
+    }
+  });
 
   // Remote-support owner PIN rescue: if %APPDATA%\StockSys\reset-owner-pin.txt exists, reset active owners to 1234 and remove file
   try {
     const rescue = applyOwnerPinRescue(db, userDataDir);
     if (rescue.rescued) {
+      logger.warn('electron', `Rescate de PIN de Dueño ejecutado (${rescue.changes} usuario(s) restablecidos)`);
       console.log(`[StockSys PIN Rescue] Restablecidos ${rescue.changes} usuario(s) Dueño al PIN 1234 y eliminado ${rescue.filePath}.`);
     }
   } catch (err) {
+    logger.error('electron', `Error en rescate de PIN de Dueño: ${err.message}`, { stack: err.stack });
     console.error('[StockSys PIN Rescue Error]', err);
   }
 
@@ -293,6 +334,7 @@ async function boot() {
         createBackupSnapshot(db, backupsDir, 'daily', 7, mirrorDir);
       }
     } catch (err) {
+      logger.error('electron', `Error en backup diario: ${err.message}`, { stack: err.stack });
       console.error('[StockSys Daily Backup Error]', err);
     }
   }
@@ -310,6 +352,9 @@ async function boot() {
     appVersion: currentVersion,
     dbPath,
     backupsDir,
+    logsDir,
+    userDataDir,
+    logger,
     getUpdateStatus: () => updaterState,
     checkForUpdates,
     installUpdateNow,
@@ -352,17 +397,24 @@ if (!gotLock) {
     }
   });
 
+  process.on('uncaughtException', (err) => {
+    const detail = err?.stack || err?.message || String(err);
+    logger?.fatal('electron', `uncaughtException: ${err?.message || String(err)}`, { stack: detail });
+    appendCrashLog(detail);
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    const detail = reason?.stack || reason?.message || String(reason);
+    logger?.fatal('electron', `unhandledRejection: ${reason?.message || String(reason)}`, { stack: detail });
+    appendCrashLog(detail);
+  });
+
   app.whenReady().then(() => {
     boot().catch((err) => {
       console.error('[StockSys Electron Boot Error]', err);
       const detail = err?.stack || err?.message || String(err);
-      try {
-        const logPath = path.join(app.getPath('userData'), 'crash.log');
-        fs.mkdirSync(path.dirname(logPath), { recursive: true });
-        fs.appendFileSync(logPath, `\n[${new Date().toISOString()}]\n${detail}\n`, 'utf8');
-      } catch {
-        // Ignore log write failures
-      }
+      logger?.fatal('electron', `Error en boot(): ${err?.message || String(err)}`, { stack: detail });
+      appendCrashLog(detail);
       if (!isSmoke) {
         try {
           dialog.showErrorBox(

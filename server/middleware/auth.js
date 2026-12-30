@@ -70,6 +70,16 @@ export function extractToken(req) {
   return '';
 }
 
+export function resolveUserFromRequest(db, req) {
+  const token = extractToken(req);
+  if (!token) return null;
+  const session = activeSessions.get(token);
+  if (!session) return null;
+  const user = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(session.userId);
+  if (!user) return null;
+  return sanitizeUser(user);
+}
+
 export function requireAuth(db) {
   return (req, res, next) => {
     const token = extractToken(req);

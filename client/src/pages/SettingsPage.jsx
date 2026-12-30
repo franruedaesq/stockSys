@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ChevronDown, Database, Plus, RefreshCw, RotateCcw, Save, Trash2 } from 'lucide-react';
+import { ChevronDown, Copy, Database, FileText, Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2 } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../lib/api.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { ThermalTicketPreview } from '../components/ReceiptPreviewModal.jsx';
-import { Modal, Switch } from '../components/ui.jsx';
+import { InfoTip, Modal, Switch } from '../components/ui.jsx';
 import PrinterPage, { SAMPLE_ORDER } from './PrinterPage.jsx';
 import OptionalModulesTab from '../components/OptionalModulesTab.jsx';
 
@@ -23,6 +23,9 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
   const [users, setUsers] = useState([]);
   const [sysInfo, setSysInfo] = useState(null);
   const [showTechDetails, setShowTechDetails] = useState(false);
+  const [recentLogs, setRecentLogs] = useState([]);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [showPinRescue, setShowPinRescue] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [resetModal, setResetModal] = useState(null); // 'day0' | 'empty_catalog' | null
   const [resetPin, setResetPin] = useState('');
@@ -74,6 +77,34 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
       showToast(err.message, { type: 'error' });
     } finally {
       setTestingMirror(false);
+    }
+  }
+
+  const loadRecentLogs = useCallback(async () => {
+    if (!isOwner) return;
+    setLoadingLogs(true);
+    try {
+      const res = await apiFetch('/api/system/logs/recent');
+      setRecentLogs(res.events || []);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingLogs(false);
+    }
+  }, [isOwner]);
+
+  useEffect(() => {
+    if (showTechDetails && isOwner) loadRecentLogs();
+  }, [showTechDetails, isOwner, loadRecentLogs]);
+
+  async function handleCopyLogs() {
+    if (recentLogs.length === 0) return;
+    try {
+      const text = recentLogs.map((ev) => `[${ev.timestamp}] ${ev.level} ${ev.ref} (${ev.source}) ${ev.message}`).join('\n');
+      await navigator.clipboard.writeText(text);
+      showToast('Errores recientes copiados', { type: 'success' });
+    } catch {
+      showToast('No se pudo copiar al portapapeles', { type: 'error' });
     }
   }
 
@@ -191,7 +222,7 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
   const tabs = isOwner
     ? [
         { id: 'pos', label: 'Mostrador' },
-        { id: 'modules', label: 'Módulos opcionales' },
+        { id: 'modules', label: 'Funciones' },
         { id: 'shop', label: 'Local y Ticket' },
         { id: 'printer', label: 'Impresora' },
         { id: 'users', label: 'Usuarios' },
@@ -199,11 +230,25 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
       ]
     : [{ id: 'pos', label: 'Mostrador' }];
 
+  const shopDirty = JSON.stringify(shopForm) !== JSON.stringify(settings.shop);
+  const mirrorDirty = mirrorDir.trim() !== (settings.system?.mirrorBackupDir || '').trim();
+
   return (
     <div className="space-y-3.5">
       {/* Bare header */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <h1 className="font-semibold text-xl text-[#1C1917]">Configuración</h1>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="font-semibold text-xl text-[#1C1917]">Configuración</h1>
+          {isOwner && onOpenOnboarding && (
+            <button
+              type="button"
+              onClick={onOpenOnboarding}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#FFF3EC] border border-[#F3D7CA] hover:border-[#D95D39] text-[#B84323] text-xs font-semibold cursor-pointer transition"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> Asistente de puesta a punto
+            </button>
+          )}
+        </div>
         {tabs.length > 1 && (
           <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
             {tabs.map((t) => (
@@ -231,12 +276,9 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
             <h2 className="font-semibold text-sm text-[#1C1917] mb-2">Bloques visibles</h2>
             <div className="divide-y divide-[#F0EBE3] border border-[#EFEAE2] rounded-xl px-3">
               {[
-                { key: 'showKeyboardBlock', title: 'Teclado rápido', desc: 'Barra "4 cri · Enter" con autocompletado y Ctrl+Z' },
+                { key: 'showKeyboardBlock', title: 'Teclado rápido', desc: 'Barra "4 cri + Enter" con autocompletado y Ctrl+Z' },
                 { key: 'showCardsBlock', title: 'Tarjetas por color', desc: 'Grilla agrupada por categoría' },
-                { key: 'showCodeGuideBlock', title: 'Guía de códigos debajo', desc: 'Tira compacta al pie (siempre disponible en ?)' },
-                { key: 'showOvenPanel', title: 'Panel En Horno', desc: 'Control de pedidos en espera' },
-                { key: 'showOvenStrip', title: 'Tira "En Horno" sobre tarjetas', desc: 'Barra fina de 1 renglón con 1 click para marcar Listo (solo si hay pedidos)' },
-                { key: 'showOvenInEmptyCart', title: 'Mostrar "En Horno" en ticket vacío', desc: 'Aprovecha el panel derecho cuando no estás cargando un pedido' },
+                { key: 'showCodeGuideBlock', title: 'Guía de códigos debajo', desc: 'Tira fija al pie (siempre disponible en Códigos)' },
                 { key: 'showCookingToggle', title: 'Selector Horneadas / Crudas', desc: 'Ocultalo si el local vende solo horneadas' }
               ].map((item) => (
                 <div key={item.key} className="py-2.5 flex items-center justify-between gap-3">
@@ -251,6 +293,45 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
                   />
                 </div>
               ))}
+              <div className="py-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-medium text-[#1C1917]">Panel En Horno</div>
+                    <div className="text-[#78716C]">Control de pedidos en espera</div>
+                  </div>
+                  <Switch
+                    checked={Boolean(posForm.showOvenPanel)}
+                    onChange={(v) => savePosPatch({ showOvenPanel: v })}
+                    label="Panel En Horno"
+                  />
+                </div>
+                {posForm.showOvenPanel && (
+                  <div className="pl-3.5 ml-1 border-l-2 border-[#EFEAE2] space-y-2 pt-1">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="font-medium text-[#44403C]">Tira "En Horno" sobre tarjetas</div>
+                        <div className="text-[#78716C]">1 renglón con click rápido para marcar Listo</div>
+                      </div>
+                      <Switch
+                        checked={Boolean(posForm.showOvenStrip)}
+                        onChange={(v) => savePosPatch({ showOvenStrip: v })}
+                        label='Tira "En Horno" sobre tarjetas'
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="font-medium text-[#44403C]">Mostrar "En Horno" en ticket vacío</div>
+                        <div className="text-[#78716C]">Usa el panel derecho cuando no estás cargando un pedido</div>
+                      </div>
+                      <Switch
+                        checked={Boolean(posForm.showOvenInEmptyCart)}
+                        onChange={(v) => savePosPatch({ showOvenInEmptyCart: v })}
+                        label='Mostrar "En Horno" en ticket vacío'
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -372,30 +453,6 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
               </div>
             </div>
           </div>
-
-          {/* Multi-local modules */}
-          <div className="space-y-1 pt-2 border-t border-[#EFEAE2]">
-            <h2 className="font-semibold text-sm text-[#1C1917] mb-2">Módulos operativos</h2>
-            <div className="divide-y divide-[#F0EBE3] border border-[#EFEAE2] rounded-xl px-3">
-              {[
-                { key: 'consignmentMode', title: 'Modo Consignación / Franquicia', desc: 'Muestra la pestaña Rendición a Franquicia en Reportes' },
-                { key: 'allowNegativeStock', title: 'Permitir vender con stock en 0', desc: 'Avisa en rojo pero no traba el cobro; deja stock negativo' },
-                { key: 'blindCashClose', title: 'Arqueo ciego de caja para empleados', desc: 'Oculta monto esperado y diferencia al rol Empleado' }
-              ].map((item) => (
-                <div key={item.key} className="py-2.5 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="font-medium text-[#1C1917]">{item.title}</div>
-                    <div className="text-[#78716C]">{item.desc}</div>
-                  </div>
-                  <Switch
-                    checked={Boolean(posForm[item.key])}
-                    onChange={(v) => savePosPatch({ [item.key]: v })}
-                    label={item.title}
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
         </div>
       )}
 
@@ -434,9 +491,16 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
               <label className="font-medium text-[#57534E] block mb-1">Pie del ticket (Footer)</label>
               <textarea rows={2} placeholder="Ej: ¡Gracias por su compra!" value={shopForm.footerMessage || ''} onChange={(e) => setShopForm((s) => ({ ...s, footerMessage: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD3]" />
             </div>
-            <button type="submit" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer">
-              <Save className="w-3.5 h-3.5" /> Guardar
-            </button>
+            <div className="flex items-center gap-2.5">
+              <button type="submit" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer">
+                <Save className="w-3.5 h-3.5" /> Guardar
+              </button>
+              {shopDirty && (
+                <span className="px-2 py-0.5 rounded-full bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] font-medium">
+                  Cambios sin guardar
+                </span>
+              )}
+            </div>
           </form>
 
           <div className="bg-white border border-[#E4DDD3] rounded-2xl p-4 shadow-xs flex justify-center py-6 px-2">
@@ -508,8 +572,20 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
             </button>
           </form>
 
-          <div className="p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] text-[11px] text-[#78716C]">
-            <strong>Rescate de PIN de Dueño (soporte):</strong> si se olvida el PIN, creá el archivo vacío <code>reset-owner-pin.txt</code> en la carpeta de datos (<code>%APPDATA%\StockSys</code>) y reiniciá StockSys. Restablece el PIN de Dueño a <code>1234</code> y borra el archivo automáticamente.
+          <div className="pt-2 border-t border-[#EFEAE2]">
+            <button
+              type="button"
+              onClick={() => setShowPinRescue((v) => !v)}
+              className="flex items-center gap-1 text-[#78716C] hover:text-[#1C1917] font-medium cursor-pointer"
+            >
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showPinRescue ? 'rotate-180' : ''}`} />
+              ¿Olvidaste tu PIN de Dueño?
+            </button>
+            {showPinRescue && (
+              <div className="mt-2 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] text-[11px] text-[#78716C]">
+                Creá el archivo vacío <code>reset-owner-pin.txt</code> en la carpeta de datos (<code>%APPDATA%\StockSys</code>) y reiniciá StockSys. Restablece el PIN de Dueño a <code>1234</code> y borra el archivo automáticamente.
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -584,7 +660,15 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
                 onClick={() => downloadWithAuth('/api/backup/download')}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer"
               >
-                <Database className="w-3.5 h-3.5" /> Descargar .db
+                <Database className="w-3.5 h-3.5" /> Descargar copia de seguridad
+              </button>
+
+              <button
+                type="button"
+                onClick={() => downloadWithAuth('/api/system/diagnostic-report')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" /> Descargar reporte de diagnóstico
               </button>
 
               {onOpenOnboarding && (
@@ -599,8 +683,17 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
             </div>
 
             <form onSubmit={saveMirrorDir} className="pt-3 border-t border-[#EFEAE2] space-y-2">
-              <div className="font-semibold text-[#1C1917]">Carpeta espejo de backup (opcional)</div>
-              <div className="text-[#78716C]">Ej. carpeta local de Google Drive, OneDrive o Pendrive para copiar cada cierre de caja y backup manual.</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[#1C1917] inline-flex items-center gap-1">
+                  Carpeta espejo de backup (opcional)
+                  <InfoTip text="Ej. carpeta local de Google Drive, OneDrive o Pendrive para copiar cada cierre de caja y backup manual." />
+                </span>
+                {mirrorDirty && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] font-medium">
+                    Cambios sin guardar
+                  </span>
+                )}
+              </div>
               <div className="flex flex-wrap gap-1.5">
                 <input
                   type="text"
@@ -628,9 +721,54 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
                 Detalles técnicos
               </button>
               {showTechDetails && sysInfo && (
-                <div className="mt-2 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-1 text-[#57534E]">
-                  <div className="break-all"><strong>DB:</strong> <code>{sysInfo.dbPath}</code></div>
-                  <div className="break-all"><strong>Backups:</strong> <code>{sysInfo.backupsDir}</code></div>
+                <div className="mt-2 p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2.5 text-[#57534E]">
+                  <div className="space-y-1">
+                    <div className="break-all"><strong>DB:</strong> <code>{sysInfo.dbPath}</code></div>
+                    <div className="break-all"><strong>Backups:</strong> <code>{sysInfo.backupsDir}</code></div>
+                    {sysInfo.logsDir && <div className="break-all"><strong>Logs:</strong> <code>{sysInfo.logsDir}</code></div>}
+                  </div>
+
+                  <div className="pt-2 border-t border-[#E4DDD3] space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#1C1917]">Últimos errores registrados</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={loadRecentLogs}
+                          disabled={loadingLogs}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer disabled:opacity-45"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${loadingLogs ? 'animate-spin' : ''}`} /> Actualizar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCopyLogs}
+                          disabled={recentLogs.length === 0}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer disabled:opacity-45"
+                        >
+                          <Copy className="w-3 h-3" /> Copiar
+                        </button>
+                      </div>
+                    </div>
+                    {recentLogs.length === 0 ? (
+                      <div className="text-[#78716C] py-1">Sin advertencias ni errores registrados.</div>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                        {recentLogs.map((ev, idx) => (
+                          <div key={`${ev.ref}-${idx}`} className="p-2 rounded-lg bg-white border border-[#E4DDD3] text-[11px] space-y-0.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className={`font-semibold ${ev.level === 'WARN' ? 'text-[#B45309]' : 'text-[#B91C1C]'}`}>
+                                {ev.level} · {ev.source}
+                              </span>
+                              <span className="font-mono text-[#78716C]">{ev.ref}</span>
+                            </div>
+                            <div className="text-[#1C1917] break-words">{ev.message}</div>
+                            <div className="text-[#A8A29E]">{ev.timestamp}{ev.screen && ev.screen !== '-' ? ` · ${ev.screen}` : ''}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

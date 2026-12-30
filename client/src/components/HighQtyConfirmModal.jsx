@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { fmtMoney } from '../lib/format.js';
 import { getRepeatedDigitSuggestion } from '../lib/smartMatch.js';
 
-export default function HighQtyConfirmModal({ pending, product, threshold, onCancel, onConfirm, onApplyFix }) {
+export default function HighQtyConfirmModal({ pending, product, threshold, allowNegativeStock = false, onCancel, onConfirm, onApplyFix }) {
   const cancelRef = useRef(null);
 
   useEffect(() => {
@@ -28,6 +28,7 @@ export default function HighQtyConfirmModal({ pending, product, threshold, onCan
 
   const repeated = getRepeatedDigitSuggestion(pending.qty);
   const exceedsStock = product.trackStock && pending.qty > product.stock;
+  const blocksConfirm = exceedsStock && !allowNegativeStock;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/60 p-4">
@@ -57,7 +58,9 @@ export default function HighQtyConfirmModal({ pending, product, threshold, onCan
           )}
           {exceedsStock && (
             <div className="text-[#B91C1C] font-bold">
-              Supera el stock disponible ({product.stock} u.).
+              {allowNegativeStock
+                ? `Supera el stock disponible (${product.stock} u.) — quedará negativo.`
+                : `Supera el stock disponible (${product.stock} u.).`}
             </div>
           )}
         </div>
@@ -84,7 +87,7 @@ export default function HighQtyConfirmModal({ pending, product, threshold, onCan
           <button
             type="button"
             onClick={onConfirm}
-            disabled={exceedsStock}
+            disabled={blocksConfirm}
             className="py-2 px-3 rounded-xl bg-[#D97706] hover:bg-[#B45309] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-xs cursor-pointer shadow-sm"
           >
             Sí, agregar {pending.qty}×

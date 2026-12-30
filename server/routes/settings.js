@@ -2,16 +2,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Router } from 'express';
-import { createBackupSnapshot, DEFAULT_DB_PATH, getSetting, localDateString, runInTransaction, setSetting } from '../db/database.js';
+import { createBackupSnapshot, DEFAULT_DB_PATH, getSchemaVersion, getSetting, localDateString, localTimestamp, runInTransaction, setSetting } from '../db/database.js';
 import { DEFAULT_POS_SETTINGS, DEFAULT_PRINTER_SETTINGS, DEFAULT_SHOP_SETTINGS, DEFAULT_SYSTEM_SETTINGS } from '../db/seed.js';
-import { requireAuth, requireOwner, requirePosConfigAccess, verifyPin } from '../middleware/auth.js';
+import { requireAuth, requireOwner, requirePosConfigAccess, resolveUserFromRequest, verifyPin } from '../middleware/auth.js';
 import { defaultFiscalProvider } from '../services/fiscalProvider.js';
 import { createMercadoPagoProvider } from '../services/mercadopagoProvider.js';
+import { sanitizeString } from '../services/logger.js';
+
+const CLIENT_LOG_WINDOW_MS = 60 * 1000;
+const CLIENT_LOG_MAX_PER_WINDOW = 20;
+const CLIENT_LOG_MAX_BYTES = 16 * 1024;
 
 export function createSettingsRouter(db, runtime = {}) {
   const router = Router();
   const auth = requireAuth(db);
   const backupsDir = runtime.backupsDir || path.join(path.dirname(DEFAULT_DB_PATH), 'backups');
+  const logger = runtime.logger || null;
+  const clientLogHits = new Map();
 
   // Public shop name for PIN login screen
   router.get('/shop/public', (req, res) => {
@@ -111,9 +118,18 @@ export function createSettingsRouter(db, runtime = {}) {
       confirmHighQtyThreshold: body.confirmHighQtyThreshold !== undefined
         ? Math.max(1, Math.min(999, Math.floor(Number(body.confirmHighQtyThreshold) || 12)))
         : current.confirmHighQtyThreshold,
-      consignmentMode: body.consignmentMode !== undefined ? Boolean(body.consignmentMode) : (current.consignmentMode !== false),
-      allowNegativeStock: body.allowNegativeStock !== undefined ? Boolean(body.allowNegativeStock) : (current.allowNegativeStock !== false),
-      blindCashClose: body.blindCashClose !== undefined ? Boolean(body.blindCashClose) : Boolean(current.blindCashClose),
+      consignmentMode: req.user.role === 'owner' && body.consignmentMode !== undefined
+        ? Boolean(body.consignmentMode)
+        : (current.consignmentMode !== false),
+      allowNegativeStock: req.user.role === 'owner' && body.allowNegativeStock !== undefined
+        ? Boolean(body.allowNegativeStock)
+        : (current.allowNegativeStock !== false),
+      blindCashClose: req.user.role === 'owner' && body.blindCashClose !== undefined
+        ? Boolean(body.blindCashClose)
+        : Boolean(current.blindCashClose),
+      enableIntelligence: req.user.role === 'owner' && body.enableIntelligence !== undefined
+        ? Boolean(body.enableIntelligence)
+        : Boolean(current.enableIntelligence),
       enableMultiAccounts: req.user.role === 'owner' && body.enableMultiAccounts !== undefined
         ? Boolean(body.enableMultiAccounts)
         : Boolean(current.enableMultiAccounts),
@@ -150,7 +166,7 @@ export function createSettingsRouter(db, runtime = {}) {
       enableCombos: req.user.role === 'owner' && body.enableCombos !== undefined
         ? Boolean(body.enableCombos)
         : Boolean(current.enableCombos),
-      showOnboardingWizard: body.showOnboardingWizard !== undefined
+      showOnboardingWizard: req.user.role === 'owner' && body.showOnboardingWizard !== undefined
         ? Boolean(body.showOnboardingWizard)
         : Boolean(current.showOnboardingWizard),
       // Phase Pro providers stay disabled until certificates/tokens are configured in future release
@@ -201,8 +217,137 @@ export function createSettingsRouter(db, runtime = {}) {
       platform: process.platform,
       dbPath: runtime.dbPath || DEFAULT_DB_PATH,
       backupsDir,
+      logsDir: logger?.logsDir || '',
       updater
     });
+  });
+
+  // Frontend black-box error log endpoint (allowed pre-login too, size-capped & rate-limited)
+  router.post('/system/client-log', (req, res) => {
+    const rawSize = Buffer.byteLength(JSON.stringify(req.body || {}), 'utf8');
+    if (rawSize > CLIENT_LOG_MAX_BYTES) {
+      return res.status(413).json({ error: 'El reporte de error excede el tamaño máximo permitido (16 KB).' });
+    }
+
+    const ip = req.ip || req.socket?.remoteAddress || 'local';
+    const now = Date.now();
+    const bucket = (clientLogHits.get(ip) || []).filter((ts) => now - ts < CLIENT_LOG_WINDOW_MS);
+    if (bucket.length >= CLIENT_LOG_MAX_PER_WINDOW) {
+      clientLogHits.set(ip, bucket);
+      return res.status(429).json({ error: 'Demasiados reportes de error en poco tiempo. Esperá unos segundos.' });
+    }
+    bucket.push(now);
+    clientLogHits.set(ip, bucket);
+
+    const body = req.body || {};
+    const user = resolveUserFromRequest(db, req);
+    const level = ['INFO', 'WARN', 'ERROR', 'FATAL'].includes(String(body.level || '').toUpperCase())
+      ? String(body.level).toUpperCase()
+      : 'ERROR';
+    const breadcrumbs = Array.isArray(body.breadcrumbs) ? body.breadcrumbs.slice(-35) : [];
+
+    const result = logger
+      ? logger.log({
+          level,
+          source: String(body.source || 'client').slice(0, 24),
+          message: String(body.message || 'Error en el cliente').slice(0, 1200),
+          user: user || (body.userRole ? { name: body.userName || 'Usuario', role: body.userRole } : null),
+          screen: String(body.screen || '-').slice(0, 80),
+          stack: body.stack ? String(body.stack).slice(0, 4000) : '',
+          componentStack: body.componentStack ? String(body.componentStack).slice(0, 3000) : '',
+          meta: body.meta && typeof body.meta === 'object' ? body.meta : null,
+          breadcrumbs
+        })
+      : { ref: 'REF:0000-0000' };
+
+    return res.status(201).json({ ok: true, ref: result.ref });
+  });
+
+  // Recent WARN/ERROR/FATAL log entries for quick support view (Owner only)
+  router.get('/system/logs/recent', auth, requireOwner, (req, res) => {
+    const events = logger ? logger.readRecentEvents(30, ['WARN', 'ERROR', 'FATAL']) : [];
+    res.json({
+      logsDir: logger?.logsDir || '',
+      events
+    });
+  });
+
+  // Downloadable plain-text diagnostic report ready for WhatsApp support (Owner only)
+  router.get('/system/diagnostic-report', auth, requireOwner, (req, res) => {
+    const shop = { ...DEFAULT_SHOP_SETTINGS, ...(getSetting(db, 'shop', {}) || {}) };
+    const pos = { ...DEFAULT_POS_SETTINGS, ...(getSetting(db, 'pos', {}) || {}) };
+    const printer = { ...DEFAULT_PRINTER_SETTINGS, ...(getSetting(db, 'printer', {}) || {}) };
+
+    const schemaVersion = getSchemaVersion(db);
+    let fkIssues = [];
+    try { fkIssues = db.prepare('PRAGMA foreign_key_check').all(); } catch { fkIssues = []; }
+
+    const safeCount = (sql) => {
+      try { return Number(db.prepare(sql).get()?.c) || 0; } catch { return -1; }
+    };
+    const backupCount = (() => {
+      try {
+        return fs.existsSync(backupsDir) ? fs.readdirSync(backupsDir).filter((f) => f.endsWith('.db')).length : 0;
+      } catch {
+        return -1;
+      }
+    })();
+
+    const activeModules = Object.entries(pos)
+      .filter(([k, v]) => k.startsWith('enable') && Boolean(v))
+      .map(([k]) => k);
+
+    const recentLogLines = logger ? logger.readRecentLines(250) : [];
+
+    // Include crash.log tail if present
+    const dataDir = runtime.userDataDir || (runtime.dbPath && runtime.dbPath !== ':memory:' ? path.dirname(runtime.dbPath) : path.dirname(DEFAULT_DB_PATH));
+    const crashPath = path.join(dataDir, 'crash.log');
+    let crashTail = [];
+    try {
+      if (fs.existsSync(crashPath)) {
+        crashTail = fs.readFileSync(crashPath, 'utf8').split(/\r?\n/).slice(-80);
+      }
+    } catch {
+      crashTail = ['(No se pudo leer crash.log)'];
+    }
+
+    const sections = [
+      '====================================================================',
+      'REPORTE DE DIAGNÓSTICO — STOCKSYS (100% local, sanitizado)',
+      '====================================================================',
+      `Fecha/hora local: ${localTimestamp()}`,
+      `Versión StockSys: v${runtime.appVersion || '1.0.0'} (${runtime.isDesktop ? 'Escritorio / Electron' : 'Web local'})`,
+      `Node / Plataforma: ${process.version} | ${process.platform} ${os.release()} (${process.arch})`,
+      `Local: ${shop.name}`,
+      '',
+      '--- BASE DE DATOS ---',
+      `Esquema (user_version): v${schemaVersion}`,
+      `Integridad FK (foreign_key_check): ${fkIssues.length === 0 ? 'OK (0 errores)' : `${fkIssues.length} problema(s)`}`,
+      `Productos: ${safeCount('SELECT COUNT(*) AS c FROM products')}`,
+      `Pedidos: ${safeCount('SELECT COUNT(*) AS c FROM orders')}`,
+      `Cajas: ${safeCount('SELECT COUNT(*) AS c FROM cash_sessions')}`,
+      `Movimientos stock: ${safeCount('SELECT COUNT(*) AS c FROM stock_movements')}`,
+      `Backups (.db): ${backupCount}`,
+      '',
+      '--- CONFIGURACIÓN (sin PINs ni credenciales) ---',
+      `Impresora: mode=${printer.mode} | cols=${printer.columns} | codePage=${printer.codePage} | cut=${printer.cutMode} | autoCliente=${Boolean(printer.autoPrintCustomer)} | autoHorno=${Boolean(printer.autoPrintKitchen)}`,
+      `Mostrador: teclado=${Boolean(pos.showKeyboardBlock)} | tarjetas=${Boolean(pos.showCardsBlock)} (${pos.cardInputMode}/${pos.cardDensity}) | cocción=${pos.showCookingToggle !== false} | horno=${pos.showOvenPanel !== false}`,
+      `Reglas: consignación=${pos.consignmentMode !== false} | stockNegativo=${pos.allowNegativeStock !== false} | arqueoCiego=${Boolean(pos.blindCashClose)} | inteligencia=${Boolean(pos.enableIntelligence)}`,
+      `Módulos activos: ${activeModules.length > 0 ? activeModules.join(', ') : '(ninguno)'}`,
+      '',
+      `--- ÚLTIMAS LÍNEAS DE LOG (${recentLogLines.length}) ---`,
+      ...(recentLogLines.length > 0 ? recentLogLines : ['(Sin eventos registrados todavía)'])
+    ];
+
+    if (crashTail.length > 0) {
+      sections.push('', '--- CRASH.LOG (últimas líneas) ---', ...crashTail);
+    }
+
+    const reportText = sanitizeString(sections.join('\n')) + '\n';
+    const fileName = `stocksys-diagnostico-${localDateString()}.txt`;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(reportText);
   });
 
   router.post('/system/backup-now', auth, requireOwner, (req, res) => {
@@ -211,6 +356,7 @@ export function createSettingsRouter(db, runtime = {}) {
       const snap = createBackupSnapshot(db, backupsDir, 'manual', 10, mirrorDir);
       res.status(201).json({ ok: true, ...snap });
     } catch (err) {
+      logger?.error('backup', `Falló backup manual: ${err.message}`, { user: req.user, stack: err.stack });
       res.status(500).json({ error: `No se pudo crear el backup: ${err.message}` });
     }
   });
@@ -276,23 +422,39 @@ export function createSettingsRouter(db, runtime = {}) {
       }
 
       runInTransaction(db, () => {
+        db.exec('DELETE FROM fiscal_invoices;');
         db.exec('DELETE FROM order_items;');
         db.exec('DELETE FROM orders;');
+        db.exec('DELETE FROM scheduled_orders;');
         db.exec('DELETE FROM cash_expenses;');
         db.exec('DELETE FROM cash_sessions;');
         db.exec('DELETE FROM stock_movements;');
+        db.exec('DELETE FROM stock_receipts;');
+        db.exec('DELETE FROM day_events;');
 
-        const resetTables = ['order_items', 'orders', 'cash_expenses', 'cash_sessions', 'stock_movements'];
+        const resetTables = [
+          'fiscal_invoices',
+          'order_items',
+          'orders',
+          'scheduled_orders',
+          'cash_expenses',
+          'cash_sessions',
+          'stock_movements',
+          'stock_receipts',
+          'day_events'
+        ];
 
         if (mode === 'day0') {
           db.exec("UPDATE products SET stock = 0, updated_at = datetime('now', 'localtime');");
         } else {
+          db.exec('DELETE FROM combo_items;');
+          db.exec('DELETE FROM combos;');
           db.exec('DELETE FROM box_template_items;');
           db.exec('DELETE FROM box_templates;');
           db.exec('DELETE FROM promo_rules;');
           db.exec('DELETE FROM products;');
           db.exec('DELETE FROM categories;');
-          resetTables.push('box_template_items', 'box_templates', 'promo_rules', 'products', 'categories');
+          resetTables.push('combo_items', 'combos', 'box_template_items', 'box_templates', 'promo_rules', 'products', 'categories');
         }
 
         const seqExists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'").get();
@@ -304,6 +466,12 @@ export function createSettingsRouter(db, runtime = {}) {
         }
 
         setSetting(db, 'seeded', true);
+      });
+
+      logger?.warn('system', `Reinicio de datos ejecutado (${mode})`, {
+        user: req.user,
+        screen: 'Config → Sistema',
+        meta: { mode, backupFileName }
       });
 
       return res.json({ ok: true, mode, backupFileName });

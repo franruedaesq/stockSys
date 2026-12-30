@@ -3,6 +3,8 @@ import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { SettingsProvider, useSettings } from './context/SettingsContext.jsx';
 import { ToastProvider, useToast } from './context/ToastContext.jsx';
 import { apiFetch } from './lib/api.js';
+import { setCurrentScreen, setCurrentUserContext } from './lib/logger.js';
+import ErrorBoundary from './components/ErrorBoundary.jsx';
 import Layout from './components/Layout.jsx';
 import OnboardingWizardModal from './components/OnboardingWizardModal.jsx';
 import LoginPinPage from './pages/LoginPinPage.jsx';
@@ -69,6 +71,34 @@ function AppContent() {
     setActivePage(page);
   }, []);
 
+  const isOwner = user?.role === 'owner';
+  const canConfig = isOwner || Boolean(user?.canConfigurePos);
+  const scheduledEnabled = Boolean(settings?.pos?.enableScheduledOrders);
+  let safePage = activePage;
+  if (['catalog', 'reports'].includes(safePage) && !isOwner) safePage = 'pos';
+  if (safePage === 'settings' && !canConfig) safePage = 'pos';
+  if (safePage === 'scheduled' && !scheduledEnabled) safePage = 'pos';
+  const showOnboarding = isOwner && (onboardingOpen || Boolean(settings?.pos?.showOnboardingWizard));
+
+  useEffect(() => {
+    setCurrentUserContext(user);
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    const screenLabels = {
+      pos: 'Mostrador',
+      scheduled: 'Encargos',
+      stock: 'Stock',
+      cash: 'Caja',
+      catalog: 'Catálogo',
+      reports: 'Reportes',
+      guide: 'Guía',
+      settings: `Config → ${settingsTab === 'modules' ? 'Funciones' : settingsTab}`
+    };
+    setCurrentScreen(screenLabels[safePage] || safePage);
+  }, [user, safePage, settingsTab]);
+
   if (loading) {
     return (
       <div className="min-h-screen bg-[#F5F2EC] flex items-center justify-center text-sm text-[#57534E]">
@@ -81,15 +111,6 @@ function AppContent() {
     return <LoginPinPage />;
   }
 
-  const isOwner = user.role === 'owner';
-  const canConfig = isOwner || Boolean(user.canConfigurePos);
-  const scheduledEnabled = Boolean(settings?.pos?.enableScheduledOrders);
-  let safePage = activePage;
-  if (['catalog', 'reports'].includes(safePage) && !isOwner) safePage = 'pos';
-  if (safePage === 'settings' && !canConfig) safePage = 'pos';
-  if (safePage === 'scheduled' && !scheduledEnabled) safePage = 'pos';
-  const showOnboarding = isOwner && (onboardingOpen || Boolean(settings?.pos?.showOnboardingWizard));
-
   return (
     <Layout
       activePage={safePage}
@@ -97,32 +118,31 @@ function AppContent() {
       ovenOrders={ovenOrders}
       onDeliverOven={handleDeliverOven}
     >
-      {safePage === 'pos' && (
-        <PosPage
-          onRefreshOven={refreshOven}
-          onNavigate={navigate}
-          ovenOrders={ovenOrders}
-          onDeliverOven={handleDeliverOven}
-        />
-      )}
-      {safePage === 'scheduled' && scheduledEnabled && (
-        <ScheduledOrdersPage onRefreshOven={refreshOven} />
-      )}
-      {safePage === 'stock' && <StockPage />}
-      {safePage === 'cash' && <CashPage onRefreshOven={refreshOven} />}
-      {safePage === 'catalog' && isOwner && <CatalogPage />}
-      {safePage === 'reports' && isOwner && <ReportsPage />}
-      {safePage === 'settings' && canConfig && (
-        <SettingsPage initialTab={settingsTab} onOpenOnboarding={() => setOnboardingOpen(true)} />
-      )}
-      {safePage === 'guide' && <GuidePage onNavigate={navigate} />}
+      <ErrorBoundary key={safePage}>
+        {safePage === 'pos' && (
+          <PosPage
+            onRefreshOven={refreshOven}
+            onNavigate={navigate}
+            ovenOrders={ovenOrders}
+            onDeliverOven={handleDeliverOven}
+          />
+        )}
+        {safePage === 'scheduled' && scheduledEnabled && (
+          <ScheduledOrdersPage onRefreshOven={refreshOven} />
+        )}
+        {safePage === 'stock' && <StockPage />}
+        {safePage === 'cash' && <CashPage onRefreshOven={refreshOven} />}
+        {safePage === 'catalog' && isOwner && <CatalogPage />}
+        {safePage === 'reports' && isOwner && <ReportsPage />}
+        {safePage === 'settings' && canConfig && (
+          <SettingsPage initialTab={settingsTab} onOpenOnboarding={() => setOnboardingOpen(true)} />
+        )}
+        {safePage === 'guide' && <GuidePage onNavigate={navigate} />}
+      </ErrorBoundary>
       <OnboardingWizardModal
         open={showOnboarding}
         onClose={() => setOnboardingOpen(false)}
-        onOpenPrinter={() => {
-          setSettingsTab('printer');
-          setActivePage('settings');
-        }}
+        onNavigate={navigate}
       />
     </Layout>
   );
@@ -130,12 +150,14 @@ function AppContent() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <SettingsProvider>
-        <ToastProvider>
-          <AppContent />
-        </ToastProvider>
-      </SettingsProvider>
-    </AuthProvider>
+    <ErrorBoundary fullScreen>
+      <AuthProvider>
+        <SettingsProvider>
+          <ToastProvider>
+            <AppContent />
+          </ToastProvider>
+        </SettingsProvider>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }

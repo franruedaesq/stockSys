@@ -1,5 +1,5 @@
-import React, { useEffect } from 'react';
-import { X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertCircle, Info, X } from 'lucide-react';
 
 export function Switch({ checked, onChange, disabled = false, label }) {
   return (
@@ -69,5 +69,91 @@ export function Modal({ open, onClose, title, subtitle, maxWidth = 'max-w-md', b
         </div>
       </div>
     </div>
+  );
+}
+
+export function InfoTip({ text, warn = false, className = '' }) {
+  const triggerRef = useRef(null);
+  const [hovered, setHovered] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [pos, setPos] = useState({ top: 0, left: 0 });
+  const open = hovered || pinned;
+
+  const updatePos = () => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = 240;
+    const left = Math.max(8, Math.min(window.innerWidth - width - 12, rect.left + rect.width / 2 - width / 2));
+    const placeBelow = rect.top < 78;
+    const top = placeBelow ? rect.bottom + 6 : rect.top - 6;
+    setPos({ top, left, placeBelow });
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    updatePos();
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        setPinned(false);
+        setHovered(false);
+      }
+    };
+    const onClickOutside = (e) => {
+      if (triggerRef.current && !triggerRef.current.contains(e.target)) {
+        setPinned(false);
+      }
+    };
+    const onScroll = () => updatePos();
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, true);
+    document.addEventListener('mousedown', onClickOutside);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll, true);
+      document.removeEventListener('mousedown', onClickOutside);
+    };
+  }, [open]);
+
+  if (!text) return null;
+  const Icon = warn ? AlertCircle : Info;
+
+  return (
+    <span className={`inline-flex items-center align-middle ${className}`}>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label={text}
+        onMouseEnter={() => { updatePos(); setHovered(true); }}
+        onMouseLeave={() => setHovered(false)}
+        onFocus={() => { updatePos(); setHovered(true); }}
+        onBlur={() => setHovered(false)}
+        onClick={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          updatePos();
+          setPinned((v) => !v);
+        }}
+        className={`inline-flex items-center justify-center rounded-full p-0.5 cursor-help transition focus:outline-none focus:ring-2 focus:ring-[#D95D39]/30 ${
+          warn ? 'text-[#D97706] hover:text-[#B45309]' : 'text-[#A8A29E] hover:text-[#57534E]'
+        }`}
+      >
+        <Icon className="w-[15px] h-[15px]" />
+      </button>
+      {open && (
+        <span
+          role="tooltip"
+          style={{
+            position: 'fixed',
+            left: `${pos.left}px`,
+            top: `${pos.top}px`,
+            transform: pos.placeBelow ? 'none' : 'translateY(-100%)'
+          }}
+          className="max-w-[240px] w-max px-2.5 py-2 rounded-lg bg-[#1C1917] text-white text-[11px] font-normal leading-snug shadow-lg z-[80] pointer-events-none whitespace-normal text-left"
+        >
+          {text}
+        </span>
+      )}
+    </span>
   );
 }

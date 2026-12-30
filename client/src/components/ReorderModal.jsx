@@ -99,7 +99,7 @@ export default function ReorderModal({ open, onClose }) {
                   <th className="px-3 py-2">Variedad</th>
                   <th className="px-2 py-2 text-right">Actual</th>
                   <th className="px-2 py-2 text-right">Objetivo</th>
-                  <th className="px-2 py-2 text-right">u./caja</th>
+                  <th className="px-2 py-2 text-right">Por caja</th>
                   <th className="px-3 py-2 text-center">Pedir cajas</th>
                 </tr>
               </thead>

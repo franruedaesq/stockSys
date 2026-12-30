@@ -178,17 +178,17 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
             <span>{order.channel_name}</span>
           </div>
         )}
-        {Number(order.channel_adjustment_amount) !== 0 && (
+        {(Number(order.channel_adjustment_amount) || 0) !== 0 && (
           <div className="flex justify-between">
             <span>
-              {Number(order.channel_adjustment_amount) > 0
-                ? `Recargo (${order.channel_adjustment_percent}%)`
-                : `Desc. canal (${order.channel_adjustment_percent}%)`}
+              {(Number(order.channel_adjustment_amount) || 0) > 0
+                ? `Recargo (${Number(order.channel_adjustment_percent) || 0}%)`
+                : `Desc. canal (${Number(order.channel_adjustment_percent) || 0}%)`}
             </span>
             <span className="tabular-nums">
-              {Number(order.channel_adjustment_amount) > 0
+              {(Number(order.channel_adjustment_amount) || 0) > 0
                 ? `+${fmtMoney(order.channel_adjustment_amount)}`
-                : `-${fmtMoney(Math.abs(order.channel_adjustment_amount))}`}
+                : `-${fmtMoney(Math.abs(Number(order.channel_adjustment_amount) || 0))}`}
             </span>
           </div>
         )}
@@ -300,7 +300,7 @@ export default function ReceiptPreviewModal({ order, printWarnings = [], shopCon
         body: { orderId: order.id, type: targetType }
       });
       const label = targetType === 'customer' ? 'Ticket Cliente' : 'Comanda Horno';
-      setMsg(res.result?.sent ? `${label} enviado a la POS80-CX.` : res.result?.message || 'Listo.');
+      setMsg(res.result?.sent ? `${label} enviado a la impresora térmica.` : res.result?.message || 'Listo.');
     } catch (err) {
       setMsg(`Error: ${err.message}`);
     } finally {

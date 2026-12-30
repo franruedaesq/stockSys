@@ -110,7 +110,7 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
           items: editedRows.map((r) => ({
             productId: r.id,
             boxes: Math.max(0, Math.floor(Number(r.boxes) || 0)),
-            loose: Math.max(0, Math.floor(Number(r.loose) || 0)),
+            loose: Math.max(0, r.unitType === 'kg' ? roundQty(r.loose) : Math.floor(Number(r.loose) || 0)),
             unitsPerBox: r.upb
           }))
         }
@@ -172,14 +172,14 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
             onClick={handleCopyAiPrompt}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
           >
-            <Copy className="w-3.5 h-3.5" /> Prompt IA
+            <Copy className="w-3.5 h-3.5" /> 1. Copiar instrucciones
           </button>
           <button
             type="button"
             onClick={() => setPasteOpen((v) => !v)}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
           >
-            <Sparkles className="w-3.5 h-3.5" /> Pegar borrador IA
+            <Sparkles className="w-3.5 h-3.5" /> 2. Pegar respuesta IA
           </button>
         </div>
 
@@ -189,8 +189,8 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
               rows={3}
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
-              placeholder='Ej: {"items":[{"code":"CR","boxes":2,"loose":10}]}'
-              className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white font-mono text-xs"
+              placeholder="Pegá acá la respuesta que te devolvió la IA..."
+              className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white text-xs"
             />
             <div className="flex justify-end">
               <button
@@ -210,7 +210,7 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
             <thead className="bg-[#FAF8F5] border-b border-[#EFEAE2] text-[#78716C] font-medium text-left sticky top-0">
               <tr>
                 <th className="px-3 py-2">Variedad</th>
-                <th className="px-2 py-2 text-right">u./caja</th>
+                <th className="px-2 py-2 text-right">Por caja</th>
                 <th className="px-2 py-2 text-right">Sistema</th>
                 <th className="px-2 py-2 text-center">Cajas</th>
                 <th className="px-2 py-2 text-center">Sueltas</th>
@@ -231,7 +231,7 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
                     <input
                       type="number"
                       min="0"
-                      placeholder="0"
+                      placeholder="—"
                       value={r.boxes}
                       onChange={(e) => setCounts((p) => ({
                         ...p,
@@ -245,7 +245,7 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
                       type="number"
                       min="0"
                       step={r.unitType === 'kg' ? '0.05' : '1'}
-                      placeholder="0"
+                      placeholder="—"
                       value={r.loose}
                       onChange={(e) => setCounts((p) => ({
                         ...p,

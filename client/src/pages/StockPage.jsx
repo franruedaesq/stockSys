@@ -277,7 +277,7 @@ export default function StockPage() {
                       <span className="font-mono text-[#A8A29E] w-6">{item.code}</span>
                       <span className="font-medium text-[#1C1917]">{item.name}</span>
                       {item.trackStock && (
-                        <span className="text-[11px] text-[#A8A29E] tabular-nums hidden sm:inline">
+                        <span className="text-[11px] text-[#A8A29E] tabular-nums hidden sm:inline" title="Por caja">
                           {item.effectiveUnitsPerBox}/cj
                         </span>
                       )}

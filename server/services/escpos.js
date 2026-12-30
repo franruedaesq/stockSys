@@ -458,11 +458,12 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
   if (order.channel_name && order.channel_name !== 'Mostrador') {
     b.line(padTwoCols('Canal:', String(order.channel_name), columns));
   }
-  if (Number(order.channel_adjustment_amount) !== 0) {
-    const chAdj = Number(order.channel_adjustment_amount);
+  const chAdj = Number(order.channel_adjustment_amount) || 0;
+  if (chAdj !== 0) {
+    const chPct = Number(order.channel_adjustment_percent) || 0;
     const chLabel = chAdj > 0
-      ? `Recargo (${order.channel_adjustment_percent}%):`
-      : `Desc. canal (${order.channel_adjustment_percent}%):`;
+      ? `Recargo (${chPct}%):`
+      : `Desc. canal (${chPct}%):`;
     b.line(padTwoCols(chLabel, chAdj > 0 ? `+${money(chAdj)}` : `-${money(Math.abs(chAdj))}`, columns));
   }
 
@@ -676,10 +677,10 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
           <div class="row"><span>Descuento</span><span>-${escapeHtml(money(order.discount))}</span></div>
         ` : ''}
         ${order.channel_name && order.channel_name !== 'Mostrador' ? `<div class="row"><span>Canal</span><span>${escapeHtml(order.channel_name)}</span></div>` : ''}
-        ${Number(order.channel_adjustment_amount) !== 0 ? `
+        ${(Number(order.channel_adjustment_amount) || 0) !== 0 ? `
           <div class="row">
-            <span>${Number(order.channel_adjustment_amount) > 0 ? `Recargo (${escapeHtml(order.channel_adjustment_percent)}%)` : `Desc. canal (${escapeHtml(order.channel_adjustment_percent)}%)`}</span>
-            <span>${Number(order.channel_adjustment_amount) > 0 ? `+${escapeHtml(money(order.channel_adjustment_amount))}` : `-${escapeHtml(money(Math.abs(order.channel_adjustment_amount)))}`}</span>
+            <span>${(Number(order.channel_adjustment_amount) || 0) > 0 ? `Recargo (${escapeHtml(Number(order.channel_adjustment_percent) || 0)}%)` : `Desc. canal (${escapeHtml(Number(order.channel_adjustment_percent) || 0)}%)`}</span>
+            <span>${(Number(order.channel_adjustment_amount) || 0) > 0 ? `+${escapeHtml(money(order.channel_adjustment_amount))}` : `-${escapeHtml(money(Math.abs(Number(order.channel_adjustment_amount) || 0)))}`}</span>
           </div>
         ` : ''}
         <div class="row lg bold"><span>TOTAL</span><span>${escapeHtml(money(order.total))}</span></div>

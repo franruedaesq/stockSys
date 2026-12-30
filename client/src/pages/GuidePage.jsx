@@ -39,6 +39,7 @@ function screenButtonLabel(screenId, settingsTab) {
   if (screenId === 'catalog') return 'Catálogo';
   if (screenId === 'reports') return 'Reportes';
   if (screenId === 'settings') {
+    if (settingsTab === 'modules') return 'Config → Funciones';
     if (settingsTab === 'printer') return 'Config → Impresora';
     if (settingsTab === 'shop') return 'Config → Local y Ticket';
     if (settingsTab === 'system') return 'Config → Sistema';

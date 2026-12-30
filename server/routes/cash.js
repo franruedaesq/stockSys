@@ -261,8 +261,18 @@ export function createCashRouter(db, runtime = {}) {
         createBackupSnapshot(db, targetBackupsDir, 'cash-close', 14, mirrorDir);
       }
     } catch (err) {
+      runtime.logger?.warn('cash', `No se pudo crear backup automático al cerrar caja #${closedSummary.id}: ${err.message}`, {
+        user: req.user,
+        stack: err.stack
+      });
       console.error('[CashClose Backup Error]', err);
     }
+
+    runtime.logger?.info('cash', `Caja #${closedSummary.id} cerrada (dif: ${closedSummary.difference})`, {
+      user: req.user,
+      screen: 'Caja',
+      meta: { sessionId: closedSummary.id, expectedCash: closedSummary.expectedCash, countedCash: closedSummary.countedCash, difference: closedSummary.difference }
+    });
 
     res.json({ session: maskForBlindClose(db, req.user, closedSummary) });
   });

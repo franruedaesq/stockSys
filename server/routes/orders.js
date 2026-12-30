@@ -583,6 +583,12 @@ export function createOrdersRouter(db, runtime = {}) {
       return hydrateOrder(db, db.prepare('SELECT * FROM orders WHERE id = ?').get(id));
     });
 
+    runtime.logger?.info('orders', `Pago modificado en Pedido #${updatedOrder.order_number} → ${updatedOrder.payment_method}`, {
+      user: req.user,
+      screen: 'Caja',
+      meta: { orderId: updatedOrder.id, orderNumber: updatedOrder.order_number, paymentMethod: updatedOrder.payment_method }
+    });
+
     res.json({ ok: true, order: maskOrderForBlindClose(db, req.user, updatedOrder) });
   });
 
@@ -647,6 +653,12 @@ export function createOrdersRouter(db, runtime = {}) {
       `).run(reason, req.user.id, id);
 
       return hydrateOrder(db, db.prepare('SELECT * FROM orders WHERE id = ?').get(id));
+    });
+
+    runtime.logger?.info('orders', `Pedido #${cancelled.order_number} anulado (${reason})`, {
+      user: req.user,
+      screen: 'Caja',
+      meta: { orderId: cancelled.id, orderNumber: cancelled.order_number, reason }
     });
 
     res.json({ ok: true, order: cancelled });

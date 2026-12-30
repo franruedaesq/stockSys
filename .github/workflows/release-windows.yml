@@ -83,6 +83,7 @@ jobs:
             'server/routes/combos.js',
             'server/services/fiscalProvider.js',
             'server/services/mercadopagoProvider.js',
+            'server/services/logger.js',
             'client/dist/index.html',
             'client/dist/guide/pos-keyboard.jpg',
             'client/dist/guide/reports-intelligence.jpg',

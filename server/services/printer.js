@@ -275,38 +275,50 @@ export async function printBuffer(buffer, printerConfig = {}) {
 
 export async function printDocument({ printerConfig = {}, rawBuffer, html, runtime = {} }) {
   const mode = printerConfig.mode || 'preview';
+  const logger = runtime?.logger || null;
 
   if (mode === 'preview') {
     return { sent: false, mode: 'preview', message: 'Modo Vista Previa activo (no se envió a impresora física).' };
   }
 
-  if (mode === 'lan') {
-    return sendLanRaw(printerConfig.lanIp, printerConfig.lanPort || 9100, rawBuffer);
-  }
-
-  if (mode === 'electron_silent') {
-    if (typeof runtime.printHtmlSilent !== 'function') {
-      throw new Error('El modo Driver Windows (silencioso) solo está disponible dentro de la app de escritorio instalada (.exe / Electron).');
+  try {
+    if (mode === 'lan') {
+      return await sendLanRaw(printerConfig.lanIp, printerConfig.lanPort || 9100, rawBuffer);
     }
-    return runtime.printHtmlSilent(html, printerConfig.usbPrinterName);
-  }
 
-  if (mode === 'usb') {
-    try {
-      return await sendWindowsUsbRaw(printerConfig.usbPrinterName, rawBuffer);
-    } catch (usbErr) {
-      if (printerConfig.allowSilentFallback !== false && typeof runtime.printHtmlSilent === 'function' && html) {
-        const fallbackRes = await runtime.printHtmlSilent(html, printerConfig.usbPrinterName);
-        return {
-          ...fallbackRes,
-          fallbackFrom: 'usb',
-          fallbackReason: usbErr.message,
-          message: 'Windows/antivirus bloqueó el modo USB directo; se imprimió con Driver silencioso de Windows.'
-        };
+    if (mode === 'electron_silent') {
+      if (typeof runtime.printHtmlSilent !== 'function') {
+        throw new Error('El modo Driver Windows (silencioso) solo está disponible dentro de la app de escritorio instalada (.exe / Electron).');
       }
-      throw usbErr;
+      return await runtime.printHtmlSilent(html, printerConfig.usbPrinterName);
     }
-  }
 
-  throw new Error(`Modo de impresora desconocido: ${mode}`);
+    if (mode === 'usb') {
+      try {
+        return await sendWindowsUsbRaw(printerConfig.usbPrinterName, rawBuffer);
+      } catch (usbErr) {
+        if (printerConfig.allowSilentFallback !== false && typeof runtime.printHtmlSilent === 'function' && html) {
+          logger?.warn('printer', 'USB RAW bloqueado; fallback automático a Driver Windows', {
+            meta: { printer: printerConfig.usbPrinterName || '', reason: usbErr.message }
+          });
+          const fallbackRes = await runtime.printHtmlSilent(html, printerConfig.usbPrinterName);
+          return {
+            ...fallbackRes,
+            fallbackFrom: 'usb',
+            fallbackReason: usbErr.message,
+            message: 'Windows/antivirus bloqueó el modo USB directo; se imprimió con Driver silencioso de Windows.'
+          };
+        }
+        throw usbErr;
+      }
+    }
+
+    throw new Error(`Modo de impresora desconocido: ${mode}`);
+  } catch (err) {
+    logger?.error('printer', `Error de impresión (${mode}): ${err.message}`, {
+      stack: err.stack,
+      meta: { mode, target: printerConfig.lanIp || printerConfig.usbPrinterName || '' }
+    });
+    throw err;
+  }
 }

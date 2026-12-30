@@ -9,6 +9,11 @@ export const DEFAULT_DB_PATH = path.join(ROOT_DIR, 'data', 'stocksys.db');
 
 export const CURRENT_SCHEMA_VERSION = 4;
 
+let dbLogger = null;
+export function setDbLogger(logger) {
+  dbLogger = logger || null;
+}
+
 export function roundQty(n) {
   return Math.round(Number(n || 0) * 1000) / 1000;
 }
@@ -207,6 +212,7 @@ export function migrate(db, dbPath = ':memory:') {
   }
 
   let version = getSchemaVersion(db);
+  const startVersion = version;
   if (version < 1) {
     db.exec('PRAGMA user_version = 1;');
     version = 1;
@@ -215,7 +221,12 @@ export function migrate(db, dbPath = ':memory:') {
   // Version 2: Multi-local, boxes, consignment cost snapshot, freezer tracking, box templates
   if (version < 2) {
     if (!isMemory && hadData) {
-      createBackupSnapshot(db, path.join(path.dirname(dbPath), 'backups'), 'pre-migrate-v2', 10);
+      try {
+        createBackupSnapshot(db, path.join(path.dirname(dbPath), 'backups'), 'pre-migrate-v2', 10);
+      } catch (err) {
+        dbLogger?.error('db', `Falló backup pre-migrate-v2: ${err.message}`, { stack: err.stack });
+        throw err;
+      }
     }
 
     const prevFk = db.prepare('PRAGMA foreign_keys;').get();
@@ -582,7 +593,12 @@ export function migrate(db, dbPath = ':memory:') {
   // Version 4: scheduled_orders, day_events, customers, stock_receipts, combos, fiscal_invoices
   if (version < 4) {
     if (!isMemory && hadData) {
-      createBackupSnapshot(db, path.join(path.dirname(dbPath), 'backups'), 'pre-migrate-v4', 10);
+      try {
+        createBackupSnapshot(db, path.join(path.dirname(dbPath), 'backups'), 'pre-migrate-v4', 10);
+      } catch (err) {
+        dbLogger?.error('db', `Falló backup pre-migrate-v4: ${err.message}`, { stack: err.stack });
+        throw err;
+      }
     }
 
     runInTransaction(db, () => {
@@ -698,6 +714,13 @@ export function migrate(db, dbPath = ':memory:') {
       `);
 
       db.exec('PRAGMA user_version = 4;');
+      version = 4;
+    });
+  }
+
+  if (startVersion !== version) {
+    dbLogger?.info('db', `Migración de esquema SQLite completada: v${startVersion} → v${version}`, {
+      meta: { dbPath: isMemory ? ':memory:' : dbPath }
     });
   }
 }

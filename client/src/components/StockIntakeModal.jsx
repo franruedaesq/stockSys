@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Barcode, Copy, FileText, Package, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
+import { Barcode, ChevronDown, Copy, FileText, Package, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { roundQty, todayISO } from '../lib/format.js';
 import { getCmdMatches, normalizeStr } from '../lib/smartMatch.js';
@@ -9,18 +9,18 @@ import { Modal } from './ui.jsx';
 
 const UNIT_MAP = { c: 'box', caja: 'box', cajas: 'box', d: 'dozen', doc: 'dozen', u: 'unit', un: 'unit' };
 
-function parseQuickIntake(raw) {
-  const txt = normalizeStr(raw);
+function parseQuickIntake(raw, defaultUnitMode = 'box') {
+  const txt = normalizeStr(raw).replace(',', '.');
   if (!txt) return null;
-  // "2c cri", "1c po", "3d hu", "10u ar", "2 cajas criolla"
-  let m = txt.match(/^(\d+)\s*(cajas?|doc|c|d|u)\s+(.+)$/);
+  // "2c cri", "1c po", "3d hu", "10u ar", "2.5u he", "2 cajas criolla"
+  let m = txt.match(/^(\d+(?:\.\d+)?)\s*(cajas?|doc|c|d|u)\s+(.+)$/);
   if (m) {
-    return { qty: parseInt(m[1], 10), unitMode: UNIT_MAP[m[2]] || 'box', query: m[3].trim() };
+    return { qty: roundQty(m[1]), unitMode: UNIT_MAP[m[2]] || defaultUnitMode, query: m[3].trim() };
   }
-  // "2c" / "2 cri" -> defaults to box
-  m = txt.match(/^(\d+)\s+([a-z].*)$/);
+  // "10 cri" / "2.5 he" -> uses selected defaultUnitMode
+  m = txt.match(/^(\d+(?:\.\d+)?)\s+([a-z].*)$/);
   if (m) {
-    return { qty: parseInt(m[1], 10), unitMode: 'box', query: m[2].trim() };
+    return { qty: roundQty(m[1]), unitMode: defaultUnitMode, query: m[2].trim() };
   }
   return null;
 }
@@ -53,6 +53,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
   const [paymentStatus, setPaymentStatus] = useState('paid');
   const [reason, setReason] = useState('Remito / Ingreso');
   const [note, setNote] = useState('');
+  const [showRemitoMeta, setShowRemitoMeta] = useState(false);
   const quickRef = useRef(null);
   const fileRef = useRef(null);
   const uidRef = useRef(1);
@@ -85,6 +86,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
     setPaymentStatus('paid');
     setReason('Remito / Ingreso');
     setNote('');
+    setShowRemitoMeta(false);
     setSourceTab('quick');
     setTimeout(() => quickRef.current?.focus(), 60);
   }, [open, preselectProduct]);
@@ -136,8 +138,8 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
       return;
     }
 
-    // Quick keyboard syntax: "2c cri", "1c po", "3d hu"
-    const parsed = parseQuickIntake(raw);
+    // Quick keyboard syntax: "2c cri", "1c po", "3d hu", or "10 cri" (uses defaultUnitMode)
+    const parsed = parseQuickIntake(raw, defaultUnitMode);
     if (!parsed) {
       if (barcodeEnabled) {
         const byBc = products.find((p) => p.barcode && p.barcode.trim() === raw);
@@ -307,7 +309,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
               { id: 'quick', label: barcodeEnabled ? 'Teclado / Escáner' : 'Teclado rápido', icon: Barcode },
               { id: 'templates', label: `Cajas surtidas (${boxTemplates.length})`, icon: Package },
               { id: 'import', label: 'PDF / CSV', icon: Upload },
-              { id: 'ai', label: 'Borrador IA', icon: Sparkles }
+              { id: 'ai', label: 'Cargar con foto / IA', icon: Sparkles }
             ].map((t) => {
               const Icon = t.icon;
               return (
@@ -437,23 +439,23 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
         )}
 
         {sourceTab === 'ai' && (
-          <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2">
+          <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[#57534E]">Usá tu propio ChatGPT, Gemini o Claude ($0 API).</span>
+              <span className="text-[#57534E]">Sacale foto al remito o dictalo en ChatGPT, Gemini o Claude:</span>
               <button
                 type="button"
                 onClick={handleCopyAiPrompt}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer"
               >
-                <Copy className="w-3.5 h-3.5" /> Copiar Skill / Prompt
+                <Copy className="w-3.5 h-3.5" /> 1. Copiar instrucciones
               </button>
             </div>
             <textarea
               rows={3}
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
-              placeholder='Pegá acá el JSON o CSV que devolvió la IA (ej: [{"code":"CR","qty":2,"unitMode":"box"}])'
-              className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white font-mono text-xs focus:outline-none focus:border-[#D95D39]"
+              placeholder="2. Pegá acá la respuesta que te devolvió la IA..."
+              className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white text-xs focus:outline-none focus:border-[#D95D39]"
             />
             <div className="flex justify-end">
               <button
@@ -462,7 +464,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
                 onClick={() => runParse({ text: pasteText, format: 'auto' })}
                 className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer disabled:opacity-45"
               >
-                {parsing ? 'Procesando...' : 'Cargar al borrador'}
+                {parsing ? 'Leyendo...' : 'Cargar al borrador'}
               </button>
             </div>
           </div>
@@ -486,6 +488,8 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
             <div className="max-h-[260px] overflow-y-auto divide-y divide-[#F0EBE3]">
               {draft.map((row) => {
                 const isOk = row.confidence === 'high' && row.productId;
+                const prod = prodById[Number(row.productId)];
+                const isKgUnit = prod?.unitType === 'kg' && row.unitMode === 'unit';
                 return (
                   <div
                     key={row.uid}
@@ -508,7 +512,8 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
 
                     <input
                       type="number"
-                      min="1"
+                      min={isKgUnit ? '0.05' : '1'}
+                      step={isKgUnit ? '0.05' : '1'}
                       value={row.qty}
                       onChange={(e) => updateRow(row.uid, { qty: e.target.value })}
                       className="w-16 text-center px-1.5 py-1 rounded-lg border border-[#D6CFC5] font-semibold tabular-nums"
@@ -556,64 +561,78 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
           )}
         </div>
 
-        {/* Remito metadata + Reason & Note */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input
-            type="text"
-            placeholder="N° remito (opc. ej: R-0042)"
-            value={remitoNumber}
-            onChange={(e) => setRemitoNumber(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
-          />
-          <input
-            type="text"
-            placeholder="Proveedor / origen (opc.)"
-            value={supplier}
-            onChange={(e) => setSupplier(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
-          />
-          <input
-            type="date"
-            value={remitoDate}
-            onChange={(e) => setRemitoDate(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
-          />
-        </div>
-        {supplierLedgerEnabled && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <input
-              type="number"
-              min="0"
-              placeholder="Total del remito $ (opc.)"
-              value={receiptTotal}
-              onChange={(e) => setReceiptTotal(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums"
-            />
-            <select
-              value={paymentStatus}
-              onChange={(e) => setPaymentStatus(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]"
-            >
-              <option value="paid">Pagado</option>
-              <option value="pending">Pendiente de pago</option>
-            </select>
-          </div>
-        )}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <input
-            type="text"
-            placeholder="Motivo (ej: Remito / Ingreso)"
-            value={reason}
-            onChange={(e) => setReason(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
-          />
-          <input
-            type="text"
-            placeholder="Nota (opcional)"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
-          />
+        {/* Collapsible Remito metadata + Reason & Note */}
+        <div>
+          <button
+            type="button"
+            onClick={() => setShowRemitoMeta((v) => !v)}
+            className="flex items-center gap-1 text-[#78716C] hover:text-[#1C1917] font-medium cursor-pointer"
+          >
+            <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showRemitoMeta ? 'rotate-180' : ''}`} />
+            {showRemitoMeta ? 'Datos del remito (opcional)' : '+ Datos del remito (opcional)'}
+          </button>
+          {showRemitoMeta && (
+            <div className="mt-2 space-y-2 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  placeholder="N° remito (ej: R-0042)"
+                  value={remitoNumber}
+                  onChange={(e) => setRemitoNumber(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white"
+                />
+                <input
+                  type="text"
+                  placeholder="Proveedor / origen"
+                  value={supplier}
+                  onChange={(e) => setSupplier(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white"
+                />
+                <input
+                  type="date"
+                  value={remitoDate}
+                  onChange={(e) => setRemitoDate(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white"
+                />
+              </div>
+              {supplierLedgerEnabled && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="Total del remito $"
+                    value={receiptTotal}
+                    onChange={(e) => setReceiptTotal(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white tabular-nums"
+                  />
+                  <select
+                    value={paymentStatus}
+                    onChange={(e) => setPaymentStatus(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white"
+                  >
+                    <option value="paid">Pagado</option>
+                    <option value="pending">Pendiente de pago</option>
+                  </select>
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  placeholder="Motivo (ej: Remito / Ingreso)"
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white"
+                />
+                <input
+                  type="text"
+                  placeholder="Nota"
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white"
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Footer */}

@@ -204,7 +204,7 @@ export default function PrinterWizardModal({ open, initialConfig, onClose, onSav
                 {scanResult.lan?.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="font-semibold text-[#57534E] flex items-center gap-1">
-                      <Wifi className="w-3.5 h-3.5" /> Red local (LAN :9100)
+                      <Wifi className="w-3.5 h-3.5" /> Red (cable)
                     </div>
                     {scanResult.lan.map((d) => (
                       <button
@@ -316,8 +316,8 @@ export default function PrinterWizardModal({ open, initialConfig, onClose, onSav
             <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] flex items-center justify-between gap-2">
               <div>
                 <div className="font-semibold text-[#1C1917]">
-                  {draft.mode === 'lan' ? `LAN ${draft.lanIp}:${draft.lanPort}` :
-                   draft.mode === 'usb' ? `USB RAW · ${draft.usbPrinterName}` :
+                  {draft.mode === 'lan' ? `Red (cable) ${draft.lanIp}:${draft.lanPort}` :
+                   draft.mode === 'usb' ? `USB directo · ${draft.usbPrinterName}` :
                    draft.mode === 'electron_silent' ? `Driver Windows · ${draft.usbPrinterName || 'Predeterminada'}` :
                    'Vista Previa'}
                 </div>

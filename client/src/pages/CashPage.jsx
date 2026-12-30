@@ -6,7 +6,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import ReceiptPreviewModal from '../components/ReceiptPreviewModal.jsx';
-import { Modal } from '../components/ui.jsx';
+import { InfoTip, Modal } from '../components/ui.jsx';
 
 const EXPENSE_CATS = ['proveedor', 'insumos', 'retiro', 'delivery', 'otro'];
 const CANCEL_REASONS = ['Error de carga', 'Cliente canceló', 'Sin stock'];
@@ -295,7 +295,7 @@ export default function CashPage({ onRefreshOven }) {
                   onClick={() => handlePrintCashClose(session.id)}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E4DDD3] hover:border-[#292524] text-[#44403C] font-medium text-xs cursor-pointer"
                 >
-                  <Printer className="w-3.5 h-3.5" /> Ticket cierre
+                  <Printer className="w-3.5 h-3.5" /> Imprimir parcial
                 </button>
               )}
               <button
@@ -334,7 +334,7 @@ export default function CashPage({ onRefreshOven }) {
                 { label: 'Efectivo', val: fmtMoney(session.salesByMethod.Efectivo) },
                 { label: 'Transf. / QR', val: fmtMoney(session.salesByMethod['Transferencia / QR']) },
                 { label: 'Tarjeta', val: fmtMoney(session.salesByMethod.Tarjeta) },
-                { label: 'Esperado en cajón', val: fmtMoney(session.expectedCash), highlight: true }
+                { label: 'Esperado en cajón', val: fmtMoney(session.expectedCash), highlight: true, tip: 'Efectivo inicial + ventas en efectivo − gastos y retiros del turno.' }
               ].map((k) => (
                 <div
                   key={k.label}
@@ -344,7 +344,10 @@ export default function CashPage({ onRefreshOven }) {
                       : 'bg-white border-[#E4DDD3] text-[#1C1917]'
                   }`}
                 >
-                  <div className={`text-xs ${k.highlight ? 'text-white/70' : 'text-[#78716C]'}`}>{k.label}</div>
+                  <div className={`text-xs inline-flex items-center gap-1 ${k.highlight ? 'text-white/70' : 'text-[#78716C]'}`}>
+                    {k.label}
+                    {k.tip && <InfoTip text={k.tip} />}
+                  </div>
                   <div className="text-xl font-semibold tabular-nums mt-0.5">{k.val}</div>
                 </div>
               ))}
@@ -370,13 +373,16 @@ export default function CashPage({ onRefreshOven }) {
                     onChange={(e) => setExpAmount(e.target.value)}
                     className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-medium tabular-nums"
                   />
-                  <select
-                    value={expCat}
-                    onChange={(e) => setExpCat(e.target.value)}
-                    className="px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] capitalize"
-                  >
-                    {EXPENSE_CATS.map((c) => <option key={c} value={c}>{c}</option>)}
-                  </select>
+                  <div className="flex items-center gap-1">
+                    <select
+                      value={expCat}
+                      onChange={(e) => setExpCat(e.target.value)}
+                      className="flex-1 px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] capitalize"
+                    >
+                      {EXPENSE_CATS.map((c) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                    <InfoTip text="Usá Retiro para plata que sacás del cajón (ej. dueño o banco); se descuenta del efectivo esperado." />
+                  </div>
                 </div>
                 <div className="flex gap-1.5">
                   <input
@@ -613,26 +619,28 @@ export default function CashPage({ onRefreshOven }) {
               className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD3]"
             />
 
-            <div className="space-y-1">
-              <div className="text-[11px] text-[#78716C]">Evento del día (opcional, para Inteligencia)</div>
-              <div className="flex flex-wrap gap-1">
-                {DAY_EVENT_CHIPS.map((tag) => {
-                  const active = closeEventTags.includes(tag);
-                  return (
-                    <button
-                      key={tag}
-                      type="button"
-                      onClick={() => setCloseEventTags((prev) => active ? prev.filter((t) => t !== tag) : [...prev, tag])}
-                      className={`px-2 py-0.5 rounded-full border text-[11px] cursor-pointer ${
-                        active ? 'bg-[#292524] text-white border-[#292524]' : 'bg-[#FAF8F5] border-[#E4DDD3] text-[#57534E]'
-                      }`}
-                    >
-                      {tag}
-                    </button>
-                  );
-                })}
+            {user?.role === 'owner' && Boolean(settings?.pos?.enableIntelligence) && (
+              <div className="space-y-1">
+                <div className="text-[11px] text-[#78716C]">Evento del día (opcional, para Inteligencia)</div>
+                <div className="flex flex-wrap gap-1">
+                  {DAY_EVENT_CHIPS.map((tag) => {
+                    const active = closeEventTags.includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => setCloseEventTags((prev) => active ? prev.filter((t) => t !== tag) : [...prev, tag])}
+                        className={`px-2 py-0.5 rounded-full border text-[11px] cursor-pointer ${
+                          active ? 'bg-[#292524] text-white border-[#292524]' : 'bg-[#FAF8F5] border-[#E4DDD3] text-[#57534E]'
+                        }`}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="flex justify-end gap-2 pt-1">
               <button type="button" onClick={() => setShowCloseModal(false)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">

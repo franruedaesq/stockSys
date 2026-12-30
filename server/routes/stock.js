@@ -328,7 +328,7 @@ export function createStockRouter(db) {
       SELECT
         p.id, p.code, p.name, p.stock, p.target_stock, p.low_stock_threshold, p.units_per_box,
         p.is_consignment, p.uses_freezer, c.name AS category_name, c.default_units_per_box,
-        COALESCE(SUM(CASE WHEN oi.id IS NOT NULL THEN oi.qty ELSE 0 END), 0) AS sold_recent
+        COALESCE(SUM(CASE WHEN o.id IS NOT NULL THEN oi.qty ELSE 0 END), 0) AS sold_recent
       FROM products p
       JOIN categories c ON c.id = p.category_id
       LEFT JOIN order_items oi ON oi.product_id = p.id
