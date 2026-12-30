@@ -382,13 +382,29 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
         const vueltoTxt = savedOrder.payment_method === 'Efectivo' && savedOrder.change_amount > 0
           ? ` · Vuelto ${fmtMoney(savedOrder.change_amount)}`
           : '';
+        const needsComandaBtn = !settings.printer?.autoPrintKitchen;
         showToast(`Pedido #${savedOrder.order_number} impreso${vueltoTxt}`, {
           type: 'success',
-          duration: 5000,
-          action: {
-            label: 'Ver ticket',
-            onClick: () => setReceiptData({ order: savedOrder, warnings: [] })
-          }
+          duration: 6000,
+          action: needsComandaBtn
+            ? {
+                label: 'Imprimir Comanda',
+                onClick: async () => {
+                  try {
+                    await apiFetch('/api/printer/print', {
+                      method: 'POST',
+                      body: { orderId: savedOrder.id, type: 'kitchen' }
+                    });
+                    showToast(`Comanda #${savedOrder.order_number} enviada`, { type: 'success', duration: 2500 });
+                  } catch (err) {
+                    showToast(`Error comanda: ${err.message}`, { type: 'error' });
+                  }
+                }
+              }
+            : {
+                label: 'Ver ticket',
+                onClick: () => setReceiptData({ order: savedOrder, warnings: [] })
+              }
         });
         if (posCfg.showKeyboardBlock !== false) {
           setTimeout(() => cmdInputRef.current?.focus(), 40);

@@ -37,7 +37,7 @@ export default function PrinterPage() {
   const { settings, updatePrinterSettings } = useSettings();
   const { showToast } = useToast();
   const [form, setForm] = useState(settings.printer);
-  const [previewTab, setPreviewTab] = useState('kitchen');
+  const [previewTab, setPreviewTab] = useState('customer');
   const [winPrinters, setWinPrinters] = useState([]);
   const [platform, setPlatform] = useState('');
   const [testing, setTesting] = useState(false);
@@ -183,8 +183,8 @@ export default function PrinterPage() {
         {/* General switches */}
         <div className="divide-y divide-[#F0EBE3] border border-[#EFEAE2] rounded-xl px-3">
           {[
-            ['autoPrintKitchen', 'Imprimir comanda al cobrar'],
-            ['autoPrintCustomer', 'Imprimir ticket al cobrar'],
+            ['autoPrintCustomer', 'Imprimir ticket cliente al cobrar'],
+            ['autoPrintKitchen', 'Imprimir comanda de horno al cobrar'],
             ['autoCut', 'Corte automático']
           ].map(([key, label]) => (
             <div key={key} className="py-2.5 flex items-center justify-between gap-2">
@@ -204,7 +204,7 @@ export default function PrinterPage() {
               ['showPrices', 'Precios'],
               ['showNotes', 'Notas destacadas'],
               ['showCustomer', 'Nombre cliente'],
-              ['showTime', 'Hora']
+              ['showTime', 'Fecha y hora']
             ].map(([k, lbl]) => (
               <div key={k} className="flex items-center justify-between gap-2">
                 <span className="text-[#44403C]">{lbl}</span>
@@ -218,7 +218,7 @@ export default function PrinterPage() {
             {[
               ['showShopInfo', 'Datos del local'],
               ['showHeader', 'Encabezado (header)'],
-              ['showOrderNumber', 'Número y hora'],
+              ['showOrderNumber', 'Número, fecha y hora'],
               ['showPayment', 'Medio de pago'],
               ['showChange', 'Vuelto'],
               ['showFooter', 'Pie (footer)']

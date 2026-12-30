@@ -326,14 +326,19 @@ test('ESC/POS generator builds valid 80mm buffers with init, double-size, accent
   assert.ok(kitchen.includes(Buffer.from('DON PEDRO EMPANADAS')));
   // Kitchen contains note text
   assert.ok(kitchen.includes(Buffer.from('SEPARAR PICANTES')));
-  // Customer contains shop name, header lines, footer lines, TOTAL and non-fiscal label
+  // Customer contains shop name, header lines, footer lines, TOTAL, date/time, unit price, and non-fiscal/invoice notices
   assert.ok(customer.includes(Buffer.from('DON PEDRO EMPANADAS')));
   assert.ok(customer.includes(Buffer.from('Artesanales al horno')));
   assert.ok(customer.includes(Buffer.from('Abierto todos los dias')));
   assert.ok(customer.includes(Buffer.from('Gracias por venir')));
   assert.ok(customer.includes(Buffer.from('Vuelva pronto')));
   assert.ok(customer.includes(Buffer.from('COMPROBANTE NO FISCAL')));
+  // In CP858, 'Á' encodes to 0xB5
+  assert.ok(customer.includes(Buffer.from([0x4e, 0x4f, 0x20, 0x56, 0xb5, 0x4c, 0x49, 0x44, 0x4f, 0x20, 0x43, 0x4f, 0x4d, 0x4f, 0x20, 0x46, 0x41, 0x43, 0x54, 0x55, 0x52, 0x41])));
+  assert.ok(customer.includes(Buffer.from('30/12/2026 20:42')));
+  assert.ok(customer.includes(Buffer.from('$2.800')));
   assert.ok(customer.includes(Buffer.from('TOTAL')));
+  assert.ok(kitchen.includes(Buffer.from('30/12/2026 20:42')));
 });
 
 test('system info endpoint and rotating backup snapshot work cleanly', async () => {
@@ -381,19 +386,24 @@ test('printer calibration ticket, cut modes, 42/48 cols, codePages, and electron
   assert.ok(!ascii42.includes(Buffer.from('='.repeat(48))));
   assert.ok(!ascii42.includes(Buffer.from([0x1b, 0x74]))); // ascii omits ESC t
 
-  // HTML 80mm escapes special chars & keeps Spanish accents
+  // HTML 80mm escapes special chars, keeps Spanish accents, date/time, non-invoice notice, unit price & Mixto breakdown
   const html = buildPrintableHtml({
     order_number: 55,
     created_at: '2026-12-30 21:00:00',
     cooking: 'Horneadas',
     customer_name: 'José <VIP>',
     note: 'Sin picante',
-    payment_method: 'Efectivo',
-    total: 3500,
-    items: [{ qty: 1, product_name: 'Árabe', subtotal: 3500 }]
+    payment_method: 'Mixto',
+    payment_breakdown: { Efectivo: 3500, 'Transferencia / QR': 3500 },
+    total: 7000,
+    items: [{ qty: 2, product_name: 'Árabe', unit_price: 3500, subtotal: 7000 }]
   }, { name: 'La Paisanita', headerText: 'Header', footerMessage: 'Footer' }, {}, 'customer');
   assert.ok(html.includes('Árabe'));
   assert.ok(html.includes('José &lt;VIP&gt;'));
+  assert.ok(html.includes('NO VÁLIDO COMO FACTURA'));
+  assert.ok(html.includes('30/12/2026 21:00'));
+  assert.ok(html.includes('($3.500)'));
+  assert.ok(html.includes('Transferencia / QR'));
   assert.ok(html.includes('80mm auto'));
 
   // API persistence + mocked electron_silent print

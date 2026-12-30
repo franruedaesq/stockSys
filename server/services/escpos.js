@@ -99,14 +99,27 @@ function money(n) {
   return '$' + Number(n || 0).toLocaleString('es-AR');
 }
 
-function formatTime(createdAt) {
+function formatDateTime(createdAt) {
   if (!createdAt) {
     const d = new Date();
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const yyyy = d.getFullYear();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const min = String(d.getMinutes()).padStart(2, '0');
+    return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
   }
   const str = String(createdAt);
-  const m = str.match(/(\d{2}:\d{2})/);
-  return m ? m[1] : str;
+  const full = str.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2})/);
+  if (full) return `${full[3]}/${full[2]}/${full[1]} ${full[4]}`;
+  const timeOnly = str.match(/(\d{2}:\d{2})/);
+  return timeOnly ? timeOnly[1] : str;
+}
+
+function getItemUnitPrice(item) {
+  if (Number(item.unit_price) > 0) return Number(item.unit_price);
+  if (Number(item.qty) > 0 && Number(item.subtotal) > 0) return Math.round(Number(item.subtotal) / Number(item.qty));
+  return 0;
 }
 
 function escapeHtml(s) {
@@ -265,7 +278,7 @@ export function buildKitchenTicket(order, printerConfig = {}, shopConfig = {}) {
   b.bold(false);
 
   if (opts.showTime) {
-    b.line(`Hora: ${formatTime(order.created_at)}`);
+    b.line(`Fecha: ${formatDateTime(order.created_at)}`);
   }
   if (opts.showCustomer && order.customer_name) {
     b.bold(true).line(`CLIENTE: ${order.customer_name.toUpperCase()}`).bold(false);
@@ -343,8 +356,9 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
     }
   }
   b.line('COMPROBANTE NO FISCAL');
+  b.bold(true).line('NO VÁLIDO COMO FACTURA').bold(false);
   if (opts.showOrderNumber) {
-    b.bold(true).line(`Pedido #${order.order_number} · ${formatTime(order.created_at)}`).bold(false);
+    b.bold(true).line(`Pedido #${order.order_number} · ${formatDateTime(order.created_at)}`).bold(false);
   }
   if (order.customer_name) {
     b.line(`Cliente: ${order.customer_name}`);
@@ -359,8 +373,18 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
   let totalUnits = 0;
   for (const item of items) {
     totalUnits += item.qty;
-    const left = `${String(item.qty).padStart(2, ' ')}x   ${item.product_name || item.name}`;
-    b.line(padTwoCols(left, money(item.subtotal), columns));
+    const unitPrice = getItemUnitPrice(item);
+    const name = item.product_name || item.name;
+    const label = item.qty > 1 && unitPrice > 0 ? `${name} (${money(unitPrice)})` : name;
+    const left = `${String(item.qty).padStart(2, ' ')}x   ${label}`;
+    const right = money(item.subtotal);
+    if (left.length + right.length + 1 <= columns) {
+      b.line(padTwoCols(left, right, columns));
+    } else {
+      b.line(`${String(item.qty).padStart(2, ' ')}x   ${name}`);
+      const subLeft = item.qty > 1 && unitPrice > 0 ? `      ${item.qty} x ${money(unitPrice)}` : '';
+      b.line(padTwoCols(subLeft, right, columns));
+    }
   }
 
   b.divider('-');
@@ -501,7 +525,7 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
         ${kOpts.showShopName && shopConfig.name ? `<div>${escapeHtml(String(shopConfig.name).toUpperCase())}</div>` : ''}
         <div class="xl">PEDIDO #${escapeHtml(order.order_number)}</div>
         <div>HORNO · ${escapeHtml(String(order.cooking || 'Horneadas').toUpperCase())}</div>
-        ${kOpts.showTime !== false ? `<div class="normal">Hora: ${escapeHtml(formatTime(order.created_at))}</div>` : ''}
+        ${kOpts.showTime !== false ? `<div class="normal">Fecha: ${escapeHtml(formatDateTime(order.created_at))}</div>` : ''}
         ${kOpts.showCustomer !== false && order.customer_name ? `<div>CLIENTE: ${escapeHtml(String(order.customer_name).toUpperCase())}</div>` : ''}
       </div>
       <div class="border-b py">
@@ -524,16 +548,20 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
         ` : ''}
         ${cOpts.showHeader !== false && shopConfig.headerText ? `<div class="pre">${escapeHtml(shopConfig.headerText)}</div>` : ''}
         <div>COMPROBANTE NO FISCAL</div>
-        ${cOpts.showOrderNumber !== false ? `<div class="bold">Pedido #${escapeHtml(order.order_number)} · ${escapeHtml(formatTime(order.created_at))}</div>` : ''}
+        <div class="bold">NO VÁLIDO COMO FACTURA</div>
+        ${cOpts.showOrderNumber !== false ? `<div class="bold">Pedido #${escapeHtml(order.order_number)} · ${escapeHtml(formatDateTime(order.created_at))}</div>` : ''}
         ${order.customer_name ? `<div>Cliente: ${escapeHtml(order.customer_name)}</div>` : ''}
       </div>
       <div class="border-b py">
-        ${items.map((i) => `
+        ${items.map((i) => {
+          const unitPrice = getItemUnitPrice(i);
+          const unitSuffix = i.qty > 1 && unitPrice > 0 ? ` (${money(unitPrice)})` : '';
+          return `
           <div class="row">
-            <span>${escapeHtml(i.qty)}x ${escapeHtml(i.product_name || i.name)}</span>
+            <span>${escapeHtml(i.qty)}x ${escapeHtml(i.product_name || i.name)}${escapeHtml(unitSuffix)}</span>
             <span>${escapeHtml(money(i.subtotal))}</span>
-          </div>
-        `).join('')}
+          </div>`;
+        }).join('')}
       </div>
       <div class="py">
         ${order.discount > 0 ? `
@@ -543,6 +571,10 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
         <div class="row lg bold"><span>TOTAL</span><span>${escapeHtml(money(order.total))}</span></div>
         ${cOpts.showPayment !== false ? `
           <div class="row"><span>Pago:</span><span>${escapeHtml(order.payment_method)}</span></div>
+          ${order.payment_method === 'Mixto' && order.payment_breakdown ? Object.entries(order.payment_breakdown)
+            .filter(([, amt]) => Number(amt) > 0)
+            .map(([method, amt]) => `<div class="row"><span>&nbsp;&nbsp;- ${escapeHtml(method)}:</span><span>${escapeHtml(money(amt))}</span></div>`)
+            .join('') : ''}
           ${cOpts.showChange !== false && order.payment_method === 'Efectivo' && order.cash_paid > 0 ? `
             <div class="row"><span>Paga con:</span><span>${escapeHtml(money(order.cash_paid))}</span></div>
             <div class="row"><span>Vuelto:</span><span>${escapeHtml(money(order.change_amount))}</span></div>

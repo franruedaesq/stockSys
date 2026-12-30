@@ -35,8 +35,8 @@ export const DEFAULT_PRINTER_SETTINGS = {
   cutMode: 'gs_v_66',
   allowSilentFallback: true,
   autoCut: true,
-  autoPrintKitchen: true,
-  autoPrintCustomer: false,
+  autoPrintKitchen: false,
+  autoPrintCustomer: true,
   kitchenCopies: 1,
   customerCopies: 1,
   kitchenOptions: {
