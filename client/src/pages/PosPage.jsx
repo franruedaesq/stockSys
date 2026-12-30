@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HelpCircle, Plus, RotateCcw, Settings, Trash2, Wallet } from 'lucide-react';
+import { Check, Flame, HelpCircle, Plus, RotateCcw, Settings, Trash2, Wallet } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
-import { fmtMoney } from '../lib/format.js';
+import { fmtMoney, minutesSince } from '../lib/format.js';
 import {
   getCmdMatches,
   needsHighQtyConfirm,
@@ -30,7 +30,7 @@ function getDynamicBills(total) {
   return bills;
 }
 
-export default function PosPage({ onRefreshOven, onNavigate }) {
+export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], onDeliverOven }) {
   const { user } = useAuth();
   const { settings } = useSettings();
   const { showToast } = useToast();
@@ -44,6 +44,7 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
   const [loading, setLoading] = useState(true);
 
   const [cart, setCart] = useState({});
+  const [rightTab, setRightTab] = useState('cart'); // 'cart' | 'oven'
   const [lastChangedId, setLastChangedId] = useState(null);
   const [cooking, setCooking] = useState('Horneadas');
   const [showMeta, setShowMeta] = useState(false);
@@ -203,6 +204,7 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
 
     if (delta !== 0) {
       triggerFlash(id);
+      setRightTab('cart');
       if (source === 'keyboard') {
         setCmdHistory((prev) => [{ uid: cmdUidRef.current++, id: p.id, name: p.name, delta }, ...prev].slice(0, 5));
       }
@@ -474,6 +476,12 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
       .filter((g) => g.items.length > 0);
   }, [categories, filteredCards]);
 
+  useEffect(() => {
+    if (ovenOrders.length === 0 && rightTab === 'oven') {
+      setRightTab('cart');
+    }
+  }, [ovenOrders.length, rightTab]);
+
   if (loading) {
     return <div className="py-16 text-center text-sm text-[#78716C]">Cargando...</div>;
   }
@@ -481,6 +489,11 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
   const showKeyboard = posCfg.showKeyboardBlock !== false;
   const showCards = posCfg.showCardsBlock !== false;
   const cardMode = posCfg.cardInputMode === 'input' ? 'input' : 'click';
+  const isCompact = (posCfg.cardDensity || 'compact') === 'compact';
+  const ovenEnabled = posCfg.showOvenPanel !== false;
+  const showOvenStrip = ovenEnabled && posCfg.showOvenStrip !== false && ovenOrders.length > 0;
+  const showOvenEmpty = ovenEnabled && posCfg.showOvenInEmptyCart !== false && ovenOrders.length > 0;
+  const showingOvenInAside = ovenEnabled && ovenOrders.length > 0 && (rightTab === 'oven' || (cartItems.length === 0 && showOvenEmpty));
   const showInlineGuide = posCfg.showCodeGuideBlock !== false || (!showCards && !showKeyboard);
   const dynamicBills = getDynamicBills(total);
   const hasMeta = Boolean(customerName.trim() || note.trim());
@@ -693,9 +706,49 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
           </div>
         )}
 
-        {/* BLOCK 2: CALM UI CARDS */}
+        {/* 1-Line Oven Strip (only visible when there are orders in oven) */}
+        {showOvenStrip && (
+          <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] overflow-x-auto text-xs">
+            <span className="inline-flex items-center gap-1 font-semibold text-[#92400E] shrink-0 pr-1">
+              <Flame className="w-3.5 h-3.5" /> Horno ({ovenOrders.length})
+            </span>
+            {ovenOrders.map((o) => {
+              const mins = minutesSince(o.created_at);
+              const totalU = (o.items || []).reduce((a, i) => a + i.qty, 0);
+              const tooltip = `${(o.items || []).map((i) => `${i.qty}× ${i.product_name}`).join(', ')}${o.note ? ` · NOTA: ${o.note}` : ''}`;
+              return (
+                <div
+                  key={o.id}
+                  title={tooltip}
+                  className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-white border border-[#FCD34D] shrink-0"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('oven')}
+                    className="inline-flex items-center gap-1 text-[#1C1917] cursor-pointer"
+                  >
+                    <span className="font-semibold tabular-nums">#{o.order_number}</span>
+                    {o.customer_name && <span className="text-[#57534E] max-w-[70px] truncate">{o.customer_name}</span>}
+                    <span className="text-[#78716C] tabular-nums">{totalU}u</span>
+                    <span className={`tabular-nums font-medium ${mins >= 15 ? 'text-[#B91C1C]' : 'text-[#92400E]'}`}>{mins}m</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeliverOven?.(o.id)}
+                    title="Marcar como Listo"
+                    className="w-5 h-5 rounded-md bg-[#292524] hover:bg-[#15803D] text-white inline-flex items-center justify-center cursor-pointer transition"
+                  >
+                    <Check className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* BLOCK 2: CALM UI CARDS (Compact 5-col fixed-height or Comfortable 4-col) */}
         {showCards && (
-          <div className="space-y-3">
+          <div className={isCompact ? 'space-y-2' : 'space-y-3'}>
             {/* Minimal filter pills */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
               {cardFilterOptions.map((f) => {
@@ -722,16 +775,20 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
               <div className="py-8 text-center text-xs text-[#78716C]">Sin productos</div>
             ) : (
               groupedCategories.map(({ cat, items }) => (
-                <div key={cat.id} className="space-y-1.5">
+                <div key={cat.id} className={isCompact ? 'space-y-1' : 'space-y-1.5'}>
                   {/* Borderless category label */}
-                  <div className="flex items-center gap-1.5 px-0.5 pt-0.5">
+                  <div className={`flex items-center gap-1.5 px-0.5 ${isCompact ? 'pt-0' : 'pt-0.5'}`}>
                     <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: cat.color_hex }} />
-                    <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[#57534E]">
                       {cat.name}
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2">
+                  <div className={
+                    isCompact
+                      ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-1.5'
+                      : 'grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2'
+                  }>
                     {items.map((p) => {
                       const qty = cart[p.id] || 0;
                       const isZero = p.trackStock && p.stock <= 0;
@@ -751,7 +808,9 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
                             e.preventDefault();
                             applyQtyChange(p.id, -1, { forceDelta: true, source: 'cards' });
                           }}
-                          className={`relative rounded-xl bg-white overflow-hidden pl-3 pr-2.5 py-2.5 flex flex-col justify-between gap-2 transition select-none ${
+                          className={`relative rounded-xl bg-white overflow-hidden flex flex-col justify-between transition select-none ${
+                            isCompact ? 'pl-2.5 pr-2 py-1.5 gap-1' : 'pl-3 pr-2.5 py-2.5 gap-2'
+                          } ${
                             isOut
                               ? 'opacity-50 border border-[#EAE5DD] cursor-not-allowed'
                               : qty > 0
@@ -763,90 +822,182 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
                             borderLeftColor: isOut ? '#D6CFC5' : p.categoryColor
                           }}
                         >
-                          <div className="flex items-start justify-between gap-1.5">
-                            <div className="min-w-0">
-                              <div className="font-medium text-sm text-[#1C1917] leading-snug truncate">
-                                {p.name}
-                                {p.isBestSeller && <span className="text-[#D97706] text-xs ml-1">★</span>}
-                              </div>
-                              <div className="flex items-center gap-2 mt-0.5 text-xs tabular-nums">
-                                <span className="text-[#57534E]">{fmtMoney(p.price)}</span>
-                                {p.trackStock && (
-                                  <span className={
-                                    isZero
-                                      ? 'text-[#B91C1C] font-medium'
-                                      : isLow
-                                        ? 'text-[#B45309] font-medium'
-                                        : 'text-[#A8A29E]'
-                                  }>
-                                    {isZero ? (allowNeg ? `${p.stock}` : 'Sin stock') : p.stock}
+                          {isCompact ? (
+                            /* COMPACT FIXED-HEIGHT LAYOUT (no jump when qty > 0!) */
+                            <>
+                              <div className="flex items-center justify-between gap-1 min-w-0">
+                                <div className="font-medium text-[13px] text-[#1C1917] leading-tight truncate">
+                                  {p.name}
+                                  {p.isBestSeller && <span className="text-[#D97706] text-[10px] ml-1">★</span>}
+                                </div>
+                                {qty > 0 && cardMode === 'input' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#D95D39] text-white text-[11px] font-semibold tabular-nums shrink-0 leading-none">
+                                    {qty}
                                   </span>
                                 )}
+                                {qty === 0 && cardMode === 'click' && (
+                                  <span className="text-[11px] font-mono text-[#C7BFB4] shrink-0">{p.code}</span>
+                                )}
                               </div>
-                            </div>
 
-                            {qty > 0 && cardMode === 'input' && (
-                              <span className="px-1.5 py-0.5 rounded-md bg-[#D95D39] text-white text-xs font-semibold tabular-nums shrink-0">
-                                {qty}
-                              </span>
-                            )}
-                            {qty === 0 && cardMode === 'click' && (
-                              <span className="text-xs font-mono text-[#C7BFB4] shrink-0">{p.code}</span>
-                            )}
-                          </div>
+                              <div className="flex items-center justify-between gap-1 min-h-[22px]">
+                                <div className="flex items-center gap-1.5 text-[11px] tabular-nums min-w-0">
+                                  <span className="text-[#57534E]">{fmtMoney(p.price)}</span>
+                                  {p.trackStock && (
+                                    <span className={
+                                      isZero
+                                        ? 'text-[#B91C1C] font-medium'
+                                        : isLow
+                                          ? 'text-[#B45309] font-medium'
+                                          : 'text-[#A8A29E]'
+                                    }>
+                                      {isZero ? (allowNeg ? `${p.stock}` : '0') : p.stock}
+                                    </span>
+                                  )}
+                                </div>
 
-                          {/* Card Mode A: Click quick (+1) + compact stepper when qty > 0 */}
-                          {cardMode === 'click' && qty > 0 && (
-                            <div
-                              className="flex items-center justify-between gap-1 rounded-lg bg-white border border-[#F3D7CA] p-0.5"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => applyQtyChange(p.id, -1, { forceDelta: true, source: 'cards' })}
-                                className="w-7 h-6 rounded-md hover:bg-[#FAF8F5] text-[#44403C] font-medium text-sm leading-none cursor-pointer"
-                              >
-                                −
-                              </button>
-                              {isEditing ? (
-                                <input
-                                  type="number"
-                                  min="0"
-                                  autoFocus
-                                  value={editingQtyVal}
-                                  onChange={(e) => setEditingQtyVal(e.target.value)}
-                                  onBlur={() => commitInlineQty(p.id)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      commitInlineQty(p.id);
-                                    } else if (e.key === 'Escape') {
-                                      setEditingQtyId(null);
-                                    }
-                                  }}
-                                  className="w-12 h-6 text-center text-xs font-semibold tabular-nums rounded border border-[#D95D39] focus:outline-none"
-                                />
-                              ) : (
-                                <button
-                                  type="button"
-                                  title="Click para escribir cantidad"
-                                  onClick={() => {
-                                    setEditingQtyId(p.id);
-                                    setEditingQtyVal(String(qty));
-                                  }}
-                                  className="flex-1 h-6 text-xs font-semibold text-[#B84323] tabular-nums cursor-text"
+                                {cardMode === 'click' && qty > 0 && (
+                                  <div
+                                    className="inline-flex items-center rounded-md bg-white border border-[#F3D7CA] shrink-0"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => applyQtyChange(p.id, -1, { forceDelta: true, source: 'cards' })}
+                                      className="w-5 h-[20px] rounded-l-md hover:bg-[#FAF8F5] text-[#44403C] font-medium text-xs leading-none cursor-pointer"
+                                    >
+                                      −
+                                    </button>
+                                    {isEditing ? (
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        autoFocus
+                                        value={editingQtyVal}
+                                        onChange={(e) => setEditingQtyVal(e.target.value)}
+                                        onBlur={() => commitInlineQty(p.id)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            commitInlineQty(p.id);
+                                          } else if (e.key === 'Escape') {
+                                            setEditingQtyId(null);
+                                          }
+                                        }}
+                                        className="w-8 h-[20px] text-center text-[11px] font-semibold tabular-nums border-x border-[#D95D39] focus:outline-none"
+                                      />
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        title="Click para editar cantidad"
+                                        onClick={() => {
+                                          setEditingQtyId(p.id);
+                                          setEditingQtyVal(String(qty));
+                                        }}
+                                        className="min-w-[20px] px-1 h-[20px] text-[11px] font-semibold text-[#B84323] tabular-nums cursor-text"
+                                      >
+                                        {qty}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' })}
+                                      className="w-5 h-[20px] rounded-r-md hover:bg-[#FAF8F5] text-[#44403C] font-medium text-xs leading-none cursor-pointer"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </>
+                          ) : (
+                            /* COMFORTABLE LAYOUT (previous 4-col design) */
+                            <>
+                              <div className="flex items-start justify-between gap-1.5">
+                                <div className="min-w-0">
+                                  <div className="font-medium text-sm text-[#1C1917] leading-snug truncate">
+                                    {p.name}
+                                    {p.isBestSeller && <span className="text-[#D97706] text-xs ml-1">★</span>}
+                                  </div>
+                                  <div className="flex items-center gap-2 mt-0.5 text-xs tabular-nums">
+                                    <span className="text-[#57534E]">{fmtMoney(p.price)}</span>
+                                    {p.trackStock && (
+                                      <span className={
+                                        isZero
+                                          ? 'text-[#B91C1C] font-medium'
+                                          : isLow
+                                            ? 'text-[#B45309] font-medium'
+                                            : 'text-[#A8A29E]'
+                                      }>
+                                        {isZero ? (allowNeg ? `${p.stock}` : 'Sin stock') : p.stock}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {qty > 0 && cardMode === 'input' && (
+                                  <span className="px-1.5 py-0.5 rounded-md bg-[#D95D39] text-white text-xs font-semibold tabular-nums shrink-0">
+                                    {qty}
+                                  </span>
+                                )}
+                                {qty === 0 && cardMode === 'click' && (
+                                  <span className="text-xs font-mono text-[#C7BFB4] shrink-0">{p.code}</span>
+                                )}
+                              </div>
+
+                              {cardMode === 'click' && qty > 0 && (
+                                <div
+                                  className="flex items-center justify-between gap-1 rounded-lg bg-white border border-[#F3D7CA] p-0.5"
+                                  onClick={(e) => e.stopPropagation()}
                                 >
-                                  {qty}
-                                </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => applyQtyChange(p.id, -1, { forceDelta: true, source: 'cards' })}
+                                    className="w-7 h-6 rounded-md hover:bg-[#FAF8F5] text-[#44403C] font-medium text-sm leading-none cursor-pointer"
+                                  >
+                                    −
+                                  </button>
+                                  {isEditing ? (
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      autoFocus
+                                      value={editingQtyVal}
+                                      onChange={(e) => setEditingQtyVal(e.target.value)}
+                                      onBlur={() => commitInlineQty(p.id)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          commitInlineQty(p.id);
+                                        } else if (e.key === 'Escape') {
+                                          setEditingQtyId(null);
+                                        }
+                                      }}
+                                      className="w-12 h-6 text-center text-xs font-semibold tabular-nums rounded border border-[#D95D39] focus:outline-none"
+                                    />
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      title="Click para escribir cantidad"
+                                      onClick={() => {
+                                        setEditingQtyId(p.id);
+                                        setEditingQtyVal(String(qty));
+                                      }}
+                                      className="flex-1 h-6 text-xs font-semibold text-[#B84323] tabular-nums cursor-text"
+                                    >
+                                      {qty}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' })}
+                                    className="w-7 h-6 rounded-md hover:bg-[#FAF8F5] text-[#44403C] font-medium text-sm leading-none cursor-pointer"
+                                  >
+                                    +
+                                  </button>
+                                </div>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' })}
-                                className="w-7 h-6 rounded-md hover:bg-[#FAF8F5] text-[#44403C] font-medium text-sm leading-none cursor-pointer"
-                              >
-                                +
-                              </button>
-                            </div>
+                            </>
                           )}
 
                           {/* Card Mode B: Direct Input (optional from Config) */}
@@ -864,13 +1015,17 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
                                     submitCardInput(p.id);
                                   }
                                 }}
-                                className="w-full h-7 px-2 text-xs font-medium tabular-nums rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
+                                className={`w-full px-2 text-xs font-medium tabular-nums rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39] ${
+                                  isCompact ? 'h-6' : 'h-7'
+                                }`}
                               />
                               <button
                                 type="button"
                                 disabled={isOut}
                                 onClick={() => submitCardInput(p.id)}
-                                className="h-7 px-2 rounded-lg bg-[#292524] hover:bg-[#1C1917] text-white text-xs font-medium shrink-0 cursor-pointer disabled:opacity-35"
+                                className={`px-2 rounded-lg bg-[#292524] hover:bg-[#1C1917] text-white text-xs font-medium shrink-0 cursor-pointer disabled:opacity-35 ${
+                                  isCompact ? 'h-6' : 'h-7'
+                                }`}
                               >
                                 ↵
                               </button>
@@ -921,27 +1076,94 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
         {/* Header */}
         <div className="bg-[#292524] text-white px-3.5 py-2.5 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
-            <h2 className="font-semibold text-sm truncate">Pedido</h2>
-            {units > 0 && (
+            <h2 className="font-semibold text-sm truncate">
+              {showingOvenInAside ? 'En horno' : 'Pedido'}
+            </h2>
+            {!showingOvenInAside && units > 0 && (
               <span className="px-2 py-0.5 rounded-full bg-[#D95D39] text-white text-xs font-semibold tabular-nums">
                 {units} u.
               </span>
             )}
+            {showingOvenInAside && (
+              <span className="px-2 py-0.5 rounded-full bg-[#F59E0B] text-[#1C1917] text-xs font-semibold tabular-nums">
+                {ovenOrders.length}
+              </span>
+            )}
           </div>
-          {units > 0 && (
-            <button
-              type="button"
-              onClick={clearCart}
-              className="flex items-center gap-1 text-xs px-2 py-1 rounded-md text-white/80 hover:text-white hover:bg-white/10 cursor-pointer"
-            >
-              <Trash2 className="w-3 h-3" /> Vaciar
-            </button>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {ovenEnabled && ovenOrders.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setRightTab(showingOvenInAside ? 'cart' : 'oven')}
+                title={showingOvenInAside ? 'Ver pedido actual' : 'Ver pedidos en horno'}
+                className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded-md cursor-pointer transition tabular-nums ${
+                  showingOvenInAside
+                    ? 'bg-white/15 text-white font-medium'
+                    : 'bg-[#F59E0B]/20 text-[#FCD34D] hover:bg-[#F59E0B]/30 font-medium'
+                }`}
+              >
+                {showingOvenInAside ? 'Pedido' : <><Flame className="w-3 h-3" /> {ovenOrders.length}</>}
+              </button>
+            )}
+            {!showingOvenInAside && units > 0 && (
+              <button
+                type="button"
+                onClick={clearCart}
+                className="flex items-center gap-1 text-xs px-2 py-1 rounded-md text-white/80 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" /> Vaciar
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Scrollable items */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-1.5 min-h-[120px]">
-          {cartItems.length === 0 ? (
+        {/* Scrollable items OR En Horno queue */}
+        <div className="flex-1 overflow-y-auto p-3 space-y-2 min-h-[120px]">
+          {showingOvenInAside ? (
+            ovenOrders.map((o) => {
+              const mins = minutesSince(o.created_at);
+              const totalU = (o.items || []).reduce((a, i) => a + i.qty, 0);
+              return (
+                <div
+                  key={o.id}
+                  className="p-2.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] space-y-1.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-[#1C1917] flex items-center gap-1.5 min-w-0">
+                      <span className="tabular-nums">#{o.order_number}</span>
+                      <span className="font-normal text-[#78716C]">{o.cooking}</span>
+                      {o.customer_name && <span className="text-[#44403C] truncate">· {o.customer_name}</span>}
+                    </div>
+                    <span className={`tabular-nums font-medium shrink-0 ${mins >= 15 ? 'text-[#B91C1C]' : 'text-[#92400E]'}`}>
+                      {mins}m
+                    </span>
+                  </div>
+                  <div className="text-[#44403C] space-y-0.5">
+                    {(o.items || []).map((i, idx) => (
+                      <div key={idx} className="tabular-nums">
+                        <strong>{i.qty}×</strong> {i.product_name}
+                      </div>
+                    ))}
+                  </div>
+                  {o.note && (
+                    <div className="px-2 py-1 rounded-md bg-[#292524] text-white font-medium text-[11px]">
+                      {o.note}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[#78716C] tabular-nums">{totalU} u.</span>
+                    <button
+                      type="button"
+                      onClick={() => onDeliverOven?.(o.id)}
+                      className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-[#292524] hover:bg-[#15803D] text-white font-semibold cursor-pointer transition"
+                    >
+                      <Check className="w-3.5 h-3.5" /> Listo
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          ) : cartItems.length === 0 ? (
             <div className="h-full min-h-[110px] flex items-center justify-center text-xs text-[#A8A29E]">
               Pedido vacío
             </div>
@@ -982,7 +1204,21 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
           )}
         </div>
 
-        {/* Pinned checkout footer */}
+        {/* Pinned checkout footer (or compact return bar when viewing oven with items in cart) */}
+        {showingOvenInAside ? (
+          units > 0 ? (
+            <div className="p-3 border-t border-[#EFEAE2] bg-white shrink-0">
+              <button
+                type="button"
+                onClick={() => setRightTab('cart')}
+                className="w-full py-2.5 px-3 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold text-xs flex items-center justify-between gap-2 cursor-pointer"
+              >
+                <span>Volver al pedido ({units} u.)</span>
+                <span className="tabular-nums">{fmtMoney(total)}</span>
+              </button>
+            </div>
+          ) : null
+        ) : (
         <div className="p-3 border-t border-[#EFEAE2] bg-white space-y-2 shrink-0">
           {/* Cooking */}
           <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] rounded-lg p-0.5 text-xs">
@@ -1130,6 +1366,7 @@ export default function PosPage({ onRefreshOven, onNavigate }) {
             <kbd className="px-1.5 py-0.5 rounded bg-white/20 text-xs font-mono font-normal">F12</kbd>
           </button>
         </div>
+        )}
       </aside>
 
       {/* High quantity confirmation modal */}

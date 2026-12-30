@@ -249,11 +249,22 @@ test('full POS, stock (dozen/waste/adjust), cash session, cancellation, and mont
     const okPos = await req('/api/settings/pos', {
       method: 'PUT',
       token,
-      body: { showKeyboardBlock: true, showCardsBlock: false, showCodeGuideBlock: false, confirmHighQtyThreshold: 18 }
+      body: {
+        showKeyboardBlock: true,
+        showCardsBlock: false,
+        showCodeGuideBlock: false,
+        confirmHighQtyThreshold: 18,
+        cardDensity: 'comfortable',
+        showOvenStrip: false,
+        showOvenInEmptyCart: false
+      }
     });
     assert.equal(okPos.status, 200);
     assert.equal(okPos.data.showCardsBlock, false);
     assert.equal(okPos.data.confirmHighQtyThreshold, 18);
+    assert.equal(okPos.data.cardDensity, 'comfortable');
+    assert.equal(okPos.data.showOvenStrip, false);
+    assert.equal(okPos.data.showOvenInEmptyCart, false);
 
     // Shop name, multiline headerText, and multiline footerMessage persist & expose public name
     const savedShop = await req('/api/settings/shop', {

@@ -206,7 +206,9 @@ export default function SettingsPage({ initialTab = 'pos' }) {
                 { key: 'showKeyboardBlock', title: 'Teclado rápido', desc: 'Barra "4 cri · Enter" con autocompletado y Ctrl+Z' },
                 { key: 'showCardsBlock', title: 'Tarjetas por color', desc: 'Grilla agrupada por categoría' },
                 { key: 'showCodeGuideBlock', title: 'Guía de códigos debajo', desc: 'Tira compacta al pie (siempre disponible en ?)' },
-                { key: 'showOvenPanel', title: 'Panel En Horno', desc: 'Control de pedidos en espera' }
+                { key: 'showOvenPanel', title: 'Panel En Horno', desc: 'Control de pedidos en espera' },
+                { key: 'showOvenStrip', title: 'Tira "En Horno" sobre tarjetas', desc: 'Barra fina de 1 renglón con 1 click para marcar Listo (solo si hay pedidos)' },
+                { key: 'showOvenInEmptyCart', title: 'Mostrar "En Horno" en ticket vacío', desc: 'Aprovecha el panel derecho cuando no estás cargando un pedido' }
               ].map((item) => (
                 <div key={item.key} className="py-2.5 flex items-center justify-between gap-3">
                   <div>
@@ -245,6 +247,30 @@ export default function SettingsPage({ initialTab = 'pos' }) {
               >
                 Input directo
               </button>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <div className="font-semibold text-[#1C1917]">Densidad de tarjetas</div>
+              <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] rounded-xl p-0.5">
+                <button
+                  type="button"
+                  onClick={() => savePosPatch({ cardDensity: 'compact' })}
+                  className={`py-1.5 rounded-lg font-medium cursor-pointer transition ${
+                    (posForm.cardDensity || 'compact') === 'compact' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'
+                  }`}
+                >
+                  Compacta (5 col.)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => savePosPatch({ cardDensity: 'comfortable' })}
+                  className={`py-1.5 rounded-lg font-medium cursor-pointer transition ${
+                    posForm.cardDensity === 'comfortable' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'
+                  }`}
+                >
+                  Cómoda (4 col.)
+                </button>
+              </div>
             </div>
 
             {posForm.cardInputMode === 'input' && (

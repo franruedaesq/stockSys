@@ -88,6 +88,8 @@ function AppContent() {
         <PosPage
           onRefreshOven={refreshOven}
           onNavigate={navigate}
+          ovenOrders={ovenOrders}
+          onDeliverOven={handleDeliverOven}
         />
       )}
       {safePage === 'stock' && <StockPage />}
