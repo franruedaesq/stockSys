@@ -1,0 +1,840 @@
+import { Router } from 'express';
+import { runInTransaction } from '../db/database.js';
+import { requireAuth, requireOwner } from '../middleware/auth.js';
+
+function mapProduct(row) {
+  let aliases = [];
+  try {
+    aliases = JSON.parse(row.aliases_json || '[]');
+  } catch {
+    aliases = [];
+  }
+  const catBox = Math.max(1, Number(row.default_units_per_box) || 48);
+  const ownBox = row.units_per_box ? Math.max(1, Number(row.units_per_box)) : null;
+  return {
+    id: row.id,
+    categoryId: row.category_id,
+    categoryName: row.category_name,
+    categorySlug: row.category_slug,
+    categoryColor: row.color_hex,
+    categoryBg: row.bg_hex,
+    categoryBorder: row.border_hex,
+    categoryUnitsPerBox: catBox,
+    code: row.code,
+    name: row.name,
+    description: row.description,
+    price: row.price,
+    franchiseCost: Number(row.franchise_cost) || 0,
+    targetStock: Number(row.target_stock) || 0,
+    unitsPerBox: ownBox,
+    effectiveUnitsPerBox: ownBox || catBox,
+    isConsignment: row.is_consignment !== undefined ? Boolean(row.is_consignment) : true,
+    usesFreezer: row.uses_freezer !== undefined ? Boolean(row.uses_freezer) : true,
+    barcode: row.barcode || '',
+    stock: row.stock,
+    lowStockThreshold: row.low_stock_threshold,
+    trackStock: Boolean(row.track_stock),
+    isBestSeller: Boolean(row.is_best_seller),
+    aliases,
+    sortOrder: row.sort_order,
+    active: Boolean(row.active),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function hydrateBoxTemplates(db, includeInactive = false) {
+  const tpls = db.prepare(
+    includeInactive
+      ? 'SELECT * FROM box_templates ORDER BY id ASC'
+      : 'SELECT * FROM box_templates WHERE active = 1 ORDER BY id ASC'
+  ).all();
+  if (tpls.length === 0) return [];
+  const items = db.prepare(`
+    SELECT bti.template_id, bti.product_id, bti.qty, p.code, p.name, p.active AS product_active
+    FROM box_template_items bti
+    JOIN products p ON p.id = bti.product_id
+    ORDER BY bti.id ASC
+  `).all();
+  const byTpl = new Map();
+  for (const it of items) {
+    if (!byTpl.has(it.template_id)) byTpl.set(it.template_id, []);
+    byTpl.get(it.template_id).push({
+      productId: it.product_id,
+      code: it.code,
+      name: it.name,
+      qty: it.qty,
+      productActive: Boolean(it.product_active)
+    });
+  }
+  return tpls.map((t) => {
+    const list = byTpl.get(t.id) || [];
+    return {
+      id: t.id,
+      name: t.name,
+      code: t.code,
+      active: Boolean(t.active),
+      totalUnits: list.reduce((acc, i) => acc + i.qty, 0),
+      items: list
+    };
+  });
+}
+
+function mapCategory(row) {
+  return {
+    ...row,
+    defaultUnitsPerBox: Math.max(1, Number(row.default_units_per_box) || 48)
+  };
+}
+
+function slugify(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '') || 'cat-' + Date.now();
+}
+
+export function createProductsRouter(db) {
+  const router = Router();
+  const auth = requireAuth(db);
+
+  // Categories
+  router.get('/categories', auth, (req, res) => {
+    const includeInactive = req.query.includeInactive === 'true';
+    const sql = includeInactive
+      ? 'SELECT * FROM categories ORDER BY sort_order ASC, id ASC'
+      : 'SELECT * FROM categories WHERE active = 1 ORDER BY sort_order ASC, id ASC';
+    res.json(db.prepare(sql).all().map(mapCategory));
+  });
+
+  router.post('/categories', auth, requireOwner, (req, res) => {
+    const {
+      name,
+      color_hex = '#0284C7',
+      bg_hex = '#F0F9FF',
+      border_hex = '#BAE6FD',
+      sort_order,
+      defaultUnitsPerBox,
+      default_units_per_box
+    } = req.body || {};
+
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'El nombre de la categoría es obligatorio.' });
+    }
+    const slug = slugify(name);
+    const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM categories').get().m;
+    const upb = Math.max(1, Math.floor(Number(defaultUnitsPerBox ?? default_units_per_box) || 48));
+
+    try {
+      const result = db.prepare(`
+        INSERT INTO categories (name, slug, color_hex, bg_hex, border_hex, sort_order, default_units_per_box, active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+      `).run(String(name).trim(), slug, color_hex, bg_hex, border_hex, sort_order ?? maxOrder + 1, upb);
+      const created = db.prepare('SELECT * FROM categories WHERE id = ?').get(Number(result.lastInsertRowid));
+      res.status(201).json(mapCategory(created));
+    } catch (err) {
+      if (String(err.message).includes('UNIQUE')) {
+        return res.status(409).json({ error: 'Ya existe una categoría con ese nombre.' });
+      }
+      throw err;
+    }
+  });
+
+  router.patch('/categories/:id', auth, requireOwner, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+    if (!existing) return res.status(404).json({ error: 'Categoría no encontrada.' });
+
+    const { name, color_hex, bg_hex, border_hex, sort_order, defaultUnitsPerBox, default_units_per_box, active } = req.body || {};
+    const rawUpb = defaultUnitsPerBox ?? default_units_per_box;
+    const nextUpb = rawUpb !== undefined
+      ? Math.max(1, Math.floor(Number(rawUpb) || 1))
+      : Math.max(1, Number(existing.default_units_per_box) || 48);
+
+    db.prepare(`
+      UPDATE categories
+      SET name = ?, color_hex = ?, bg_hex = ?, border_hex = ?, sort_order = ?, default_units_per_box = ?, active = ?
+      WHERE id = ?
+    `).run(
+      name !== undefined ? String(name).trim() || existing.name : existing.name,
+      color_hex ?? existing.color_hex,
+      bg_hex ?? existing.bg_hex,
+      border_hex ?? existing.border_hex,
+      sort_order !== undefined ? Number(sort_order) : existing.sort_order,
+      nextUpb,
+      active !== undefined ? (active ? 1 : 0) : existing.active,
+      id
+    );
+    res.json(mapCategory(db.prepare('SELECT * FROM categories WHERE id = ?').get(id)));
+  });
+
+  // Products
+  router.get('/products', auth, (req, res) => {
+    const includeInactive = req.query.includeInactive === 'true';
+    const sql = `
+      SELECT p.*, c.name AS category_name, c.slug AS category_slug,
+             c.color_hex, c.bg_hex, c.border_hex, c.sort_order AS cat_sort_order,
+             c.default_units_per_box
+      FROM products p
+      JOIN categories c ON c.id = p.category_id
+      ${includeInactive ? '' : 'WHERE p.active = 1 AND c.active = 1'}
+      ORDER BY p.sort_order ASC, p.id ASC
+    `;
+    res.json(db.prepare(sql).all().map(mapProduct));
+  });
+
+  router.post('/products', auth, requireOwner, (req, res) => {
+    const {
+      categoryId,
+      code,
+      name,
+      description = '',
+      price,
+      franchiseCost = 0,
+      targetStock = 0,
+      unitsPerBox = null,
+      isConsignment,
+      usesFreezer,
+      barcode = '',
+      stock = 0,
+      lowStockThreshold = 5,
+      trackStock = true,
+      isBestSeller = false,
+      aliases = []
+    } = req.body || {};
+
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'El nombre del producto es obligatorio.' });
+    }
+    if (!code || !String(code).trim()) {
+      return res.status(400).json({ error: 'El código corto es obligatorio.' });
+    }
+    if (!Number.isFinite(Number(price)) || Number(price) < 0) {
+      return res.status(400).json({ error: 'El precio debe ser un número válido.' });
+    }
+    const cat = db.prepare('SELECT id, slug FROM categories WHERE id = ?').get(Number(categoryId));
+    if (!cat) {
+      return res.status(400).json({ error: 'Categoría inválida.' });
+    }
+
+    const isDrink = String(cat.slug || '').toLowerCase() === 'bebidas';
+    const cleanCode = String(code).trim().toUpperCase().slice(0, 6);
+    const cleanAliases = Array.isArray(aliases)
+      ? aliases.map((a) => String(a).trim()).filter(Boolean)
+      : String(aliases || '').split(',').map((a) => a.trim()).filter(Boolean);
+    const initStock = Math.max(0, Math.floor(Number(stock) || 0));
+    const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM products').get().m;
+    const cleanUpb = unitsPerBox !== null && unitsPerBox !== '' && Number(unitsPerBox) > 0
+      ? Math.max(1, Math.floor(Number(unitsPerBox)))
+      : null;
+
+    try {
+      const createdId = runInTransaction(db, () => {
+        const result = db.prepare(`
+          INSERT INTO products (
+            category_id, code, name, description, price, franchise_cost, target_stock,
+            units_per_box, is_consignment, uses_freezer, barcode, stock,
+            low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+        `).run(
+          cat.id,
+          cleanCode,
+          String(name).trim(),
+          String(description || '').trim(),
+          Math.round(Number(price)),
+          Math.max(0, Math.round(Number(franchiseCost) || 0)),
+          Math.max(0, Math.floor(Number(targetStock) || 0)),
+          cleanUpb,
+          (isConsignment !== undefined ? Boolean(isConsignment) : !isDrink) ? 1 : 0,
+          (usesFreezer !== undefined ? Boolean(usesFreezer) : !isDrink) ? 1 : 0,
+          String(barcode || '').trim(),
+          initStock,
+          Math.max(0, Math.floor(Number(lowStockThreshold) || 0)),
+          trackStock ? 1 : 0,
+          isBestSeller ? 1 : 0,
+          JSON.stringify(cleanAliases),
+          maxOrder + 1
+        );
+        const id = Number(result.lastInsertRowid);
+        if (trackStock && initStock > 0) {
+          db.prepare(`
+            INSERT INTO stock_movements (
+              product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used, reason, note, stock_after
+            ) VALUES (?, ?, NULL, 'in', ?, 'unit', ?, 1, 'Stock inicial', 'Alta de producto', ?)
+          `).run(id, req.user.id, initStock, initStock, initStock);
+        }
+        return id;
+      });
+
+      const row = db.prepare(`
+        SELECT p.*, c.name AS category_name, c.slug AS category_slug,
+               c.color_hex, c.bg_hex, c.border_hex, c.default_units_per_box
+        FROM products p JOIN categories c ON c.id = p.category_id
+        WHERE p.id = ?
+      `).get(createdId);
+      res.status(201).json(mapProduct(row));
+    } catch (err) {
+      if (String(err.message).includes('UNIQUE')) {
+        return res.status(409).json({ error: `Ya existe un producto con el código ${cleanCode}.` });
+      }
+      throw err;
+    }
+  });
+
+  // Bulk reorder products (must come before :id)
+  router.patch('/products/reorder', auth, requireOwner, (req, res) => {
+    const { orderedIds } = req.body || {};
+    if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+      return res.status(400).json({ error: 'Se esperaba una lista de IDs.' });
+    }
+    runInTransaction(db, () => {
+      const stmt = db.prepare("UPDATE products SET sort_order = ?, updated_at = datetime('now', 'localtime') WHERE id = ?");
+      orderedIds.forEach((id, idx) => {
+        stmt.run(idx + 1, Number(id));
+      });
+    });
+    res.json({ ok: true });
+  });
+
+  // Bulk price or franchise cost update with optional dryRun preview
+  router.post('/products/bulk-price', auth, requireOwner, (req, res) => {
+    const {
+      categoryId = null,
+      onlyCurrentPrice = null,
+      targetField = 'price', // 'price' | 'franchise_cost'
+      mode = 'fixed', // 'fixed' | 'percent' | 'delta'
+      value,
+      roundTo = 100,
+      dryRun = false
+    } = req.body || {};
+
+    const numVal = Number(value);
+    if (!Number.isFinite(numVal)) {
+      return res.status(400).json({ error: 'Ingresá un valor numérico válido.' });
+    }
+
+    const col = targetField === 'franchise_cost' ? 'franchise_cost' : 'price';
+    const clauses = ['active = 1'];
+    const params = [];
+    if (categoryId) {
+      clauses.push('category_id = ?');
+      params.push(Number(categoryId));
+    }
+    if (onlyCurrentPrice !== null && onlyCurrentPrice !== '' && Number.isFinite(Number(onlyCurrentPrice))) {
+      clauses.push(`${col} = ?`);
+      params.push(Number(onlyCurrentPrice));
+    }
+
+    const targets = db.prepare(`SELECT id, code, name, ${col} AS cur_val FROM products WHERE ${clauses.join(' AND ')} ORDER BY sort_order ASC`).all(...params);
+    const step = Math.max(1, Number(roundTo) || 1);
+
+    const preview = targets.map((p) => {
+      let nextPrice = p.cur_val;
+      if (mode === 'fixed') {
+        nextPrice = Math.max(0, Math.round(numVal));
+      } else if (mode === 'percent') {
+        const raw = p.cur_val * (1 + numVal / 100);
+        nextPrice = Math.max(0, Math.round(raw / step) * step);
+      } else if (mode === 'delta') {
+        nextPrice = Math.max(0, Math.round(p.cur_val + numVal));
+      }
+      return { id: p.id, code: p.code, name: p.name, oldPrice: p.cur_val, newPrice: nextPrice };
+    });
+
+    if (!dryRun && preview.length > 0) {
+      runInTransaction(db, () => {
+        const stmt = db.prepare(`UPDATE products SET ${col} = ?, updated_at = datetime('now', 'localtime') WHERE id = ?`);
+        for (const item of preview) {
+          stmt.run(item.newPrice, item.id);
+        }
+      });
+    }
+
+    res.json({ count: preview.length, targetField: col, dryRun: Boolean(dryRun), items: preview });
+  });
+
+  // Export / Import Catalog JSON (cloning carta between locations without wiping stock)
+  router.get('/catalog/export', auth, requireOwner, (req, res) => {
+    const categories = db.prepare('SELECT name, slug, color_hex, bg_hex, border_hex, sort_order, default_units_per_box, active FROM categories ORDER BY sort_order ASC, id ASC').all();
+    const products = db.prepare(`
+      SELECT p.code, p.name, p.description, p.price, p.franchise_cost, p.target_stock,
+             p.units_per_box, p.is_consignment, p.uses_freezer, p.barcode,
+             p.low_stock_threshold, p.track_stock, p.is_best_seller, p.aliases_json,
+             p.sort_order, p.active, c.slug AS category_slug
+      FROM products p
+      JOIN categories c ON c.id = p.category_id
+      ORDER BY p.sort_order ASC, p.id ASC
+    `).all().map((p) => {
+      let aliases = [];
+      try { aliases = JSON.parse(p.aliases_json || '[]'); } catch { aliases = []; }
+      return {
+        code: p.code,
+        name: p.name,
+        description: p.description,
+        categorySlug: p.category_slug,
+        price: p.price,
+        franchiseCost: p.franchise_cost,
+        targetStock: p.target_stock,
+        unitsPerBox: p.units_per_box,
+        isConsignment: Boolean(p.is_consignment),
+        usesFreezer: Boolean(p.uses_freezer),
+        barcode: p.barcode || '',
+        lowStockThreshold: p.low_stock_threshold,
+        trackStock: Boolean(p.track_stock),
+        isBestSeller: Boolean(p.is_best_seller),
+        aliases,
+        sortOrder: p.sort_order,
+        active: Boolean(p.active)
+      };
+    });
+
+    const boxTemplates = hydrateBoxTemplates(db, true).map((t) => ({
+      name: t.name,
+      code: t.code,
+      active: t.active,
+      items: t.items.map((i) => ({ productCode: i.code, qty: i.qty }))
+    }));
+
+    res.json({
+      format: 'stocksys-catalog-v2',
+      exportedAt: new Date().toISOString(),
+      categories: categories.map((c) => ({
+        name: c.name,
+        slug: c.slug,
+        color_hex: c.color_hex,
+        bg_hex: c.bg_hex,
+        border_hex: c.border_hex,
+        sort_order: c.sort_order,
+        defaultUnitsPerBox: c.default_units_per_box,
+        active: Boolean(c.active)
+      })),
+      products,
+      boxTemplates
+    });
+  });
+
+  router.post('/catalog/import', auth, requireOwner, (req, res) => {
+    const payload = req.body || {};
+    const categories = Array.isArray(payload.categories) ? payload.categories : [];
+    const products = Array.isArray(payload.products) ? payload.products : [];
+    const boxTemplates = Array.isArray(payload.boxTemplates) ? payload.boxTemplates : [];
+
+    if (categories.length === 0 && products.length === 0) {
+      return res.status(400).json({ error: 'El JSON no contiene categorías ni productos válidos.' });
+    }
+
+    const stats = runInTransaction(db, () => {
+      let categoriesUpserted = 0;
+      let productsCreated = 0;
+      let productsUpdated = 0;
+      let templatesUpserted = 0;
+
+      for (const c of categories) {
+        if (!c?.name) continue;
+        const slug = String(c.slug || slugify(c.name)).trim().toLowerCase();
+        const upb = Math.max(1, Math.floor(Number(c.defaultUnitsPerBox ?? c.default_units_per_box) || 48));
+        const existing = db.prepare('SELECT id FROM categories WHERE slug = ?').get(slug);
+        if (existing) {
+          db.prepare(`
+            UPDATE categories
+            SET name = ?, color_hex = ?, bg_hex = ?, border_hex = ?, sort_order = ?, default_units_per_box = ?, active = ?
+            WHERE id = ?
+          `).run(
+            String(c.name).trim(),
+            c.color_hex || '#0284C7',
+            c.bg_hex || '#F0F9FF',
+            c.border_hex || '#BAE6FD',
+            Number(c.sort_order ?? 0),
+            upb,
+            c.active === false ? 0 : 1,
+            existing.id
+          );
+        } else {
+          db.prepare(`
+            INSERT INTO categories (name, slug, color_hex, bg_hex, border_hex, sort_order, default_units_per_box, active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            String(c.name).trim(),
+            slug,
+            c.color_hex || '#0284C7',
+            c.bg_hex || '#F0F9FF',
+            c.border_hex || '#BAE6FD',
+            Number(c.sort_order ?? 0),
+            upb,
+            c.active === false ? 0 : 1
+          );
+        }
+        categoriesUpserted += 1;
+      }
+
+      const catRows = db.prepare('SELECT id, slug FROM categories').all();
+      const catBySlug = Object.fromEntries(catRows.map((r) => [r.slug.toLowerCase(), r.id]));
+      const fallbackCatId = catRows[0]?.id;
+
+      for (const p of products) {
+        if (!p?.code || !p?.name) continue;
+        const cleanCode = String(p.code).trim().toUpperCase().slice(0, 6);
+        const catId = catBySlug[String(p.categorySlug || '').toLowerCase()] || fallbackCatId;
+        if (!catId) continue;
+
+        const cleanAliases = Array.isArray(p.aliases) ? p.aliases.map((a) => String(a).trim()).filter(Boolean) : [];
+        const cleanUpb = p.unitsPerBox !== null && p.unitsPerBox !== undefined && Number(p.unitsPerBox) > 0
+          ? Math.max(1, Math.floor(Number(p.unitsPerBox)))
+          : null;
+
+        const existing = db.prepare('SELECT id FROM products WHERE UPPER(code) = ?').get(cleanCode);
+        if (existing) {
+          db.prepare(`
+            UPDATE products
+            SET category_id = ?, name = ?, description = ?, price = ?, franchise_cost = ?, target_stock = ?,
+                units_per_box = ?, is_consignment = ?, uses_freezer = ?, barcode = ?,
+                low_stock_threshold = ?, track_stock = ?, is_best_seller = ?, aliases_json = ?,
+                sort_order = ?, active = ?, updated_at = datetime('now', 'localtime')
+            WHERE id = ?
+          `).run(
+            catId,
+            String(p.name).trim(),
+            String(p.description || '').trim(),
+            Math.max(0, Math.round(Number(p.price) || 0)),
+            Math.max(0, Math.round(Number(p.franchiseCost) || 0)),
+            Math.max(0, Math.floor(Number(p.targetStock) || 0)),
+            cleanUpb,
+            p.isConsignment === false ? 0 : 1,
+            p.usesFreezer === false ? 0 : 1,
+            String(p.barcode || '').trim(),
+            Math.max(0, Math.floor(Number(p.lowStockThreshold ?? 5))),
+            p.trackStock === false ? 0 : 1,
+            p.isBestSeller ? 1 : 0,
+            JSON.stringify(cleanAliases),
+            Number(p.sortOrder ?? 0),
+            p.active === false ? 0 : 1,
+            existing.id
+          );
+          productsUpdated += 1;
+        } else {
+          db.prepare(`
+            INSERT INTO products (
+              category_id, code, name, description, price, franchise_cost, target_stock,
+              units_per_box, is_consignment, uses_freezer, barcode, stock,
+              low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+          `).run(
+            catId,
+            cleanCode,
+            String(p.name).trim(),
+            String(p.description || '').trim(),
+            Math.max(0, Math.round(Number(p.price) || 0)),
+            Math.max(0, Math.round(Number(p.franchiseCost) || 0)),
+            Math.max(0, Math.floor(Number(p.targetStock) || 0)),
+            cleanUpb,
+            p.isConsignment === false ? 0 : 1,
+            p.usesFreezer === false ? 0 : 1,
+            String(p.barcode || '').trim(),
+            Math.max(0, Math.floor(Number(p.lowStockThreshold ?? 5))),
+            p.trackStock === false ? 0 : 1,
+            p.isBestSeller ? 1 : 0,
+            JSON.stringify(cleanAliases),
+            Number(p.sortOrder ?? 0),
+            p.active === false ? 0 : 1
+          );
+          productsCreated += 1;
+        }
+      }
+
+      const prodRows = db.prepare('SELECT id, code FROM products').all();
+      const prodByCode = Object.fromEntries(prodRows.map((r) => [r.code.toUpperCase(), r.id]));
+
+      for (const t of boxTemplates) {
+        if (!t?.name || !t?.code || !Array.isArray(t.items)) continue;
+        const cleanCode = String(t.code).trim().toUpperCase();
+        const existing = db.prepare('SELECT id FROM box_templates WHERE UPPER(code) = ?').get(cleanCode);
+        let tplId;
+        if (existing) {
+          db.prepare('UPDATE box_templates SET name = ?, active = ? WHERE id = ?')
+            .run(String(t.name).trim(), t.active === false ? 0 : 1, existing.id);
+          db.prepare('DELETE FROM box_template_items WHERE template_id = ?').run(existing.id);
+          tplId = existing.id;
+        } else {
+          const ins = db.prepare('INSERT INTO box_templates (name, code, active) VALUES (?, ?, ?)')
+            .run(String(t.name).trim(), cleanCode, t.active === false ? 0 : 1);
+          tplId = Number(ins.lastInsertRowid);
+        }
+        const insItem = db.prepare('INSERT INTO box_template_items (template_id, product_id, qty) VALUES (?, ?, ?)');
+        for (const it of t.items) {
+          const pid = prodByCode[String(it.productCode || '').toUpperCase()];
+          const qty = Math.floor(Number(it.qty));
+          if (pid && qty > 0) insItem.run(tplId, pid, qty);
+        }
+        templatesUpserted += 1;
+      }
+
+      return { categoriesUpserted, productsCreated, productsUpdated, templatesUpserted };
+    });
+
+    res.json({ ok: true, ...stats });
+  });
+
+  // Box Templates (Caja Surtida) CRUD
+  router.get('/box-templates', auth, (req, res) => {
+    const includeInactive = req.query.includeInactive === 'true';
+    res.json(hydrateBoxTemplates(db, includeInactive));
+  });
+
+  router.post('/box-templates', auth, requireOwner, (req, res) => {
+    const { name, code, items = [] } = req.body || {};
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'El nombre de la caja surtida es obligatorio.' });
+    }
+    const cleanCode = String(code || slugify(name)).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12) || `CAJA${Date.now()}`;
+    const validItems = Array.isArray(items)
+      ? items.filter((i) => Number(i.productId) > 0 && Math.floor(Number(i.qty)) > 0)
+      : [];
+    if (validItems.length === 0) {
+      return res.status(400).json({ error: 'Agregá al menos un producto a la caja surtida.' });
+    }
+
+    try {
+      const id = runInTransaction(db, () => {
+        const resIns = db.prepare('INSERT INTO box_templates (name, code, active) VALUES (?, ?, 1)')
+          .run(String(name).trim(), cleanCode);
+        const tplId = Number(resIns.lastInsertRowid);
+        const insItem = db.prepare('INSERT INTO box_template_items (template_id, product_id, qty) VALUES (?, ?, ?)');
+        for (const it of validItems) {
+          insItem.run(tplId, Number(it.productId), Math.floor(Number(it.qty)));
+        }
+        return tplId;
+      });
+      const created = hydrateBoxTemplates(db, true).find((t) => t.id === id);
+      res.status(201).json(created);
+    } catch (err) {
+      if (String(err.message).includes('UNIQUE')) {
+        return res.status(409).json({ error: `Ya existe una caja surtida con el código ${cleanCode}.` });
+      }
+      throw err;
+    }
+  });
+
+  router.patch('/box-templates/:id', auth, requireOwner, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM box_templates WHERE id = ?').get(id);
+    if (!existing) return res.status(404).json({ error: 'Plantilla no encontrada.' });
+
+    const { name, code, active, items } = req.body || {};
+    const cleanCode = code !== undefined
+      ? String(code).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12) || existing.code
+      : existing.code;
+
+    try {
+      runInTransaction(db, () => {
+        db.prepare('UPDATE box_templates SET name = ?, code = ?, active = ? WHERE id = ?').run(
+          name !== undefined ? String(name).trim() || existing.name : existing.name,
+          cleanCode,
+          active !== undefined ? (active ? 1 : 0) : existing.active,
+          id
+        );
+        if (Array.isArray(items)) {
+          const validItems = items.filter((i) => Number(i.productId) > 0 && Math.floor(Number(i.qty)) > 0);
+          db.prepare('DELETE FROM box_template_items WHERE template_id = ?').run(id);
+          const insItem = db.prepare('INSERT INTO box_template_items (template_id, product_id, qty) VALUES (?, ?, ?)');
+          for (const it of validItems) {
+            insItem.run(id, Number(it.productId), Math.floor(Number(it.qty)));
+          }
+        }
+      });
+      const updated = hydrateBoxTemplates(db, true).find((t) => t.id === id);
+      res.json(updated);
+    } catch (err) {
+      if (String(err.message).includes('UNIQUE')) {
+        return res.status(409).json({ error: `Ya existe otra caja surtida con el código ${cleanCode}.` });
+      }
+      throw err;
+    }
+  });
+
+  router.delete('/box-templates/:id', auth, requireOwner, (req, res) => {
+    db.prepare('DELETE FROM box_templates WHERE id = ?').run(Number(req.params.id));
+    res.json({ ok: true });
+  });
+
+  router.patch('/products/:id', auth, requireOwner, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+    if (!existing) return res.status(404).json({ error: 'Producto no encontrado.' });
+
+    const {
+      categoryId,
+      code,
+      name,
+      description,
+      price,
+      franchiseCost,
+      targetStock,
+      unitsPerBox,
+      isConsignment,
+      usesFreezer,
+      barcode,
+      lowStockThreshold,
+      trackStock,
+      isBestSeller,
+      aliases,
+      sortOrder,
+      active
+    } = req.body || {};
+
+    const cleanCode = code !== undefined ? String(code).trim().toUpperCase().slice(0, 6) : existing.code;
+    const cleanAliases = aliases !== undefined
+      ? (Array.isArray(aliases)
+          ? aliases.map((a) => String(a).trim()).filter(Boolean)
+          : String(aliases).split(',').map((a) => a.trim()).filter(Boolean))
+      : JSON.parse(existing.aliases_json || '[]');
+    const cleanUpb = unitsPerBox !== undefined
+      ? (unitsPerBox !== null && unitsPerBox !== '' && Number(unitsPerBox) > 0
+          ? Math.max(1, Math.floor(Number(unitsPerBox)))
+          : null)
+      : existing.units_per_box;
+
+    try {
+      db.prepare(`
+        UPDATE products
+        SET category_id = ?,
+            code = ?,
+            name = ?,
+            description = ?,
+            price = ?,
+            franchise_cost = ?,
+            target_stock = ?,
+            units_per_box = ?,
+            is_consignment = ?,
+            uses_freezer = ?,
+            barcode = ?,
+            low_stock_threshold = ?,
+            track_stock = ?,
+            is_best_seller = ?,
+            aliases_json = ?,
+            sort_order = ?,
+            active = ?,
+            updated_at = datetime('now', 'localtime')
+        WHERE id = ?
+      `).run(
+        categoryId !== undefined ? Number(categoryId) : existing.category_id,
+        cleanCode || existing.code,
+        name !== undefined ? String(name).trim() || existing.name : existing.name,
+        description !== undefined ? String(description).trim() : existing.description,
+        price !== undefined ? Math.max(0, Math.round(Number(price))) : existing.price,
+        franchiseCost !== undefined ? Math.max(0, Math.round(Number(franchiseCost) || 0)) : (existing.franchise_cost || 0),
+        targetStock !== undefined ? Math.max(0, Math.floor(Number(targetStock) || 0)) : (existing.target_stock || 0),
+        cleanUpb,
+        isConsignment !== undefined ? (isConsignment ? 1 : 0) : (existing.is_consignment ?? 1),
+        usesFreezer !== undefined ? (usesFreezer ? 1 : 0) : (existing.uses_freezer ?? 1),
+        barcode !== undefined ? String(barcode || '').trim() : (existing.barcode || ''),
+        lowStockThreshold !== undefined ? Math.max(0, Math.floor(Number(lowStockThreshold))) : existing.low_stock_threshold,
+        trackStock !== undefined ? (trackStock ? 1 : 0) : existing.track_stock,
+        isBestSeller !== undefined ? (isBestSeller ? 1 : 0) : existing.is_best_seller,
+        JSON.stringify(cleanAliases),
+        sortOrder !== undefined ? Number(sortOrder) : existing.sort_order,
+        active !== undefined ? (active ? 1 : 0) : existing.active,
+        id
+      );
+
+      const row = db.prepare(`
+        SELECT p.*, c.name AS category_name, c.slug AS category_slug,
+               c.color_hex, c.bg_hex, c.border_hex, c.default_units_per_box
+        FROM products p JOIN categories c ON c.id = p.category_id
+        WHERE p.id = ?
+      `).get(id);
+      res.json(mapProduct(row));
+    } catch (err) {
+      if (String(err.message).includes('UNIQUE')) {
+        return res.status(409).json({ error: `Ya existe otro producto con el código ${cleanCode}.` });
+      }
+      throw err;
+    }
+  });
+
+  // Optional promo rules
+  router.get('/promos', auth, (req, res) => {
+    const rows = db.prepare(`
+      SELECT pr.*, c.name AS category_name
+      FROM promo_rules pr
+      LEFT JOIN categories c ON c.id = pr.category_id
+      ORDER BY pr.id ASC
+    `).all();
+    res.json(rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      categoryId: r.category_id,
+      categoryName: r.category_name || 'Todas las categorías',
+      minQty: r.min_qty,
+      discountType: r.discount_type,
+      discountValue: r.discount_value,
+      active: Boolean(r.active)
+    })));
+  });
+
+  router.post('/promos', auth, requireOwner, (req, res) => {
+    const { name, categoryId = null, minQty = 12, discountType = 'percent', discountValue = 10, active = false } = req.body || {};
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'El nombre de la promo es obligatorio.' });
+    }
+    const result = db.prepare(`
+      INSERT INTO promo_rules (name, category_id, min_qty, discount_type, discount_value, active)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      String(name).trim(),
+      categoryId ? Number(categoryId) : null,
+      Math.max(2, Math.floor(Number(minQty) || 12)),
+      ['fixed_total', 'percent', 'per_unit'].includes(discountType) ? discountType : 'percent',
+      Math.max(0, Math.round(Number(discountValue) || 0)),
+      active ? 1 : 0
+    );
+    const created = db.prepare('SELECT * FROM promo_rules WHERE id = ?').get(Number(result.lastInsertRowid));
+    res.status(201).json({
+      id: created.id,
+      name: created.name,
+      categoryId: created.category_id,
+      minQty: created.min_qty,
+      discountType: created.discount_type,
+      discountValue: created.discount_value,
+      active: Boolean(created.active)
+    });
+  });
+
+  router.patch('/promos/:id', auth, requireOwner, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM promo_rules WHERE id = ?').get(id);
+    if (!existing) return res.status(404).json({ error: 'Promo no encontrada.' });
+    const { name, categoryId, minQty, discountType, discountValue, active } = req.body || {};
+    db.prepare(`
+      UPDATE promo_rules
+      SET name = ?, category_id = ?, min_qty = ?, discount_type = ?, discount_value = ?, active = ?
+      WHERE id = ?
+    `).run(
+      name !== undefined ? String(name).trim() || existing.name : existing.name,
+      categoryId !== undefined ? (categoryId ? Number(categoryId) : null) : existing.category_id,
+      minQty !== undefined ? Math.max(2, Math.floor(Number(minQty))) : existing.min_qty,
+      discountType && ['fixed_total', 'percent', 'per_unit'].includes(discountType) ? discountType : existing.discount_type,
+      discountValue !== undefined ? Math.max(0, Math.round(Number(discountValue))) : existing.discount_value,
+      active !== undefined ? (active ? 1 : 0) : existing.active,
+      id
+    );
+    const updated = db.prepare('SELECT * FROM promo_rules WHERE id = ?').get(id);
+    res.json({
+      id: updated.id,
+      name: updated.name,
+      categoryId: updated.category_id,
+      minQty: updated.min_qty,
+      discountType: updated.discount_type,
+      discountValue: updated.discount_value,
+      active: Boolean(updated.active)
+    });
+  });
+
+  router.delete('/promos/:id', auth, requireOwner, (req, res) => {
+    db.prepare('DELETE FROM promo_rules WHERE id = ?').run(Number(req.params.id));
+    res.json({ ok: true });
+  });
+
+  return router;
+}

@@ -1,0 +1,466 @@
+import { Router } from 'express';
+import { getSetting, localDateString, runInTransaction } from '../db/database.js';
+import { DEFAULT_SHOP_SETTINGS } from '../db/seed.js';
+import { requireAuth, requireStockAccess } from '../middleware/auth.js';
+import { buildAiSkillPrompt, extractTextFromPdfBase64, parseRemitoDraft } from '../services/remitoParser.js';
+
+function loadProductsForParser(db) {
+  return db.prepare(`
+    SELECT p.*, c.name AS category_name, c.default_units_per_box
+    FROM products p
+    JOIN categories c ON c.id = p.category_id
+    WHERE p.active = 1 AND c.active = 1
+    ORDER BY p.sort_order ASC, p.id ASC
+  `).all().map((r) => {
+    let aliases = [];
+    try { aliases = JSON.parse(r.aliases_json || '[]'); } catch { aliases = []; }
+    const catBox = Math.max(1, Number(r.default_units_per_box) || 48);
+    const ownBox = r.units_per_box ? Math.max(1, Number(r.units_per_box)) : null;
+    return {
+      id: r.id,
+      code: r.code,
+      name: r.name,
+      description: r.description,
+      stock: r.stock,
+      trackStock: Boolean(r.track_stock),
+      isBestSeller: Boolean(r.is_best_seller),
+      aliases,
+      barcode: r.barcode || '',
+      unitsPerBox: ownBox,
+      categoryUnitsPerBox: catBox,
+      effectiveUnitsPerBox: ownBox || catBox,
+      active: Boolean(r.active)
+    };
+  });
+}
+
+export function createStockRouter(db) {
+  const router = Router();
+  const auth = requireAuth(db);
+  const canStock = requireStockAccess;
+
+  // Stock summary with current-month movements
+  router.get('/stock/summary', auth, (req, res) => {
+    const today = localDateString();
+    const defaultFrom = `${today.slice(0, 7)}-01`;
+    const from = String(req.query.from || defaultFrom);
+    const to = String(req.query.to || today);
+    const fromTs = `${from} 00:00:00`;
+    const toTs = `${to} 23:59:59`;
+
+    const rows = db.prepare(`
+      SELECT
+        p.id, p.code, p.name, p.stock, p.low_stock_threshold, p.track_stock, p.price, p.active,
+        p.franchise_cost, p.target_stock, p.units_per_box, p.is_consignment, p.uses_freezer, p.barcode,
+        c.name AS category_name, c.color_hex, c.default_units_per_box,
+        COALESCE(SUM(CASE WHEN sm.type = 'in' AND sm.created_at BETWEEN ? AND ? THEN sm.qty_delta ELSE 0 END), 0) AS total_in,
+        COALESCE(SUM(CASE WHEN sm.type = 'sale' AND sm.created_at BETWEEN ? AND ? THEN ABS(sm.qty_delta) ELSE 0 END), 0) AS total_sold,
+        COALESCE(SUM(CASE WHEN sm.type = 'waste' AND sm.created_at BETWEEN ? AND ? THEN ABS(sm.qty_delta) ELSE 0 END), 0) AS total_waste,
+        COALESCE(SUM(CASE WHEN sm.type = 'adjustment' AND sm.created_at BETWEEN ? AND ? THEN sm.qty_delta ELSE 0 END), 0) AS total_adj,
+        COALESCE(SUM(CASE WHEN sm.type = 'cancel_return' AND sm.created_at BETWEEN ? AND ? THEN sm.qty_delta ELSE 0 END), 0) AS total_return
+      FROM products p
+      JOIN categories c ON c.id = p.category_id
+      LEFT JOIN stock_movements sm ON sm.product_id = p.id
+      WHERE p.active = 1
+      GROUP BY p.id
+      ORDER BY p.sort_order ASC, p.id ASC
+    `).all(fromTs, toTs, fromTs, toTs, fromTs, toTs, fromTs, toTs, fromTs, toTs);
+
+    const items = rows.map((r) => {
+      let status = 'ok';
+      if (!r.track_stock) status = 'untracked';
+      else if (r.stock < 0) status = 'negative';
+      else if (r.stock === 0) status = 'out';
+      else if (r.stock <= r.low_stock_threshold) status = 'low';
+
+      const catBox = Math.max(1, Number(r.default_units_per_box) || 48);
+      const ownBox = r.units_per_box ? Math.max(1, Number(r.units_per_box)) : null;
+
+      return {
+        id: r.id,
+        code: r.code,
+        name: r.name,
+        categoryName: r.category_name,
+        colorHex: r.color_hex,
+        price: r.price,
+        franchiseCost: Number(r.franchise_cost) || 0,
+        targetStock: Number(r.target_stock) || 0,
+        unitsPerBox: ownBox,
+        effectiveUnitsPerBox: ownBox || catBox,
+        isConsignment: Boolean(r.is_consignment),
+        usesFreezer: Boolean(r.uses_freezer),
+        barcode: r.barcode || '',
+        stock: r.stock,
+        lowStockThreshold: r.low_stock_threshold,
+        trackStock: Boolean(r.track_stock),
+        status,
+        totalIn: r.total_in,
+        totalSold: r.total_sold,
+        totalWaste: r.total_waste,
+        totalAdj: r.total_adj,
+        totalReturn: r.total_return
+      };
+    });
+
+    res.json({
+      from,
+      to,
+      totalUnits: items.filter((i) => i.trackStock).reduce((acc, i) => acc + i.stock, 0),
+      lowCount: items.filter((i) => i.status === 'low').length,
+      outCount: items.filter((i) => i.status === 'out').length,
+      negativeCount: items.filter((i) => i.status === 'negative').length,
+      items
+    });
+  });
+
+  // Add stock (single or batch), by unit, dozen or box (with optional u./caja override)
+  router.post('/stock/in', auth, canStock, (req, res) => {
+    const body = req.body || {};
+    const entries = Array.isArray(body.items) && body.items.length > 0
+      ? body.items
+      : [{
+          productId: body.productId,
+          qty: body.qty,
+          unitMode: body.unitMode || 'unit',
+          unitsPerBox: body.unitsPerBox
+        }];
+
+    const reason = String(body.reason || 'Ingreso de stock').trim();
+    const note = String(body.note || '').trim();
+
+    const validEntries = entries.filter((e) => Number(e.productId) > 0 && Number(e.qty) > 0);
+    if (validEntries.length === 0) {
+      return res.status(400).json({ error: 'Ingresá al menos un producto con cantidad mayor a 0.' });
+    }
+
+    const results = runInTransaction(db, () => {
+      const out = [];
+      for (const entry of validEntries) {
+        const product = db.prepare(`
+          SELECT p.id, p.name, p.stock, p.units_per_box, c.default_units_per_box
+          FROM products p
+          JOIN categories c ON c.id = p.category_id
+          WHERE p.id = ?
+        `).get(Number(entry.productId));
+        if (!product) {
+          throw Object.assign(new Error('Producto no encontrado.'), { status: 404 });
+        }
+        const unitMode = entry.unitMode === 'box' ? 'box' : entry.unitMode === 'dozen' ? 'dozen' : 'unit';
+        const rawQty = Math.floor(Number(entry.qty));
+        const defaultUpb = Math.max(1, Number(product.units_per_box || product.default_units_per_box) || 48);
+        const overrideUpb = entry.unitsPerBox && Number(entry.unitsPerBox) > 0
+          ? Math.max(1, Math.floor(Number(entry.unitsPerBox)))
+          : defaultUpb;
+
+        let unitsPerBoxUsed = 1;
+        let delta = rawQty;
+        if (unitMode === 'box') {
+          unitsPerBoxUsed = overrideUpb;
+          delta = rawQty * unitsPerBoxUsed;
+        } else if (unitMode === 'dozen') {
+          unitsPerBoxUsed = 12;
+          delta = rawQty * 12;
+        }
+
+        const newStock = product.stock + delta;
+
+        db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+          .run(newStock, product.id);
+        db.prepare(`
+          INSERT INTO stock_movements (
+            product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used, reason, note, stock_after
+          ) VALUES (?, ?, NULL, 'in', ?, ?, ?, ?, ?, ?, ?)
+        `).run(product.id, req.user.id, delta, unitMode, rawQty, unitsPerBoxUsed, reason, note, newStock);
+
+        out.push({
+          productId: product.id,
+          name: product.name,
+          unitMode,
+          rawQty,
+          unitsPerBoxUsed,
+          added: delta,
+          stockAfter: newStock
+        });
+      }
+      return out;
+    });
+
+    res.status(201).json({ ok: true, results });
+  });
+
+  // Bulk physical freezer count (boxes + loose)
+  router.post('/stock/audit', auth, canStock, (req, res) => {
+    const body = req.body || {};
+    const items = Array.isArray(body.items) ? body.items : [];
+    const reason = String(body.reason || 'Conteo físico freezer').trim();
+    const note = String(body.note || '').trim();
+
+    if (items.length === 0) {
+      return res.status(400).json({ error: 'No hay productos para aplicar el conteo.' });
+    }
+
+    const results = runInTransaction(db, () => {
+      const out = [];
+      for (const entry of items) {
+        const productId = Number(entry.productId);
+        if (!productId) continue;
+        const product = db.prepare(`
+          SELECT p.id, p.name, p.stock, p.units_per_box, c.default_units_per_box
+          FROM products p
+          JOIN categories c ON c.id = p.category_id
+          WHERE p.id = ?
+        `).get(productId);
+        if (!product) continue;
+
+        const defaultUpb = Math.max(1, Number(product.units_per_box || product.default_units_per_box) || 48);
+        const upb = entry.unitsPerBox && Number(entry.unitsPerBox) > 0
+          ? Math.max(1, Math.floor(Number(entry.unitsPerBox)))
+          : defaultUpb;
+
+        let countedTotal;
+        if (entry.countedTotal !== undefined && entry.countedTotal !== null && entry.countedTotal !== '') {
+          countedTotal = Math.max(0, Math.floor(Number(entry.countedTotal)));
+        } else {
+          const boxes = Math.max(0, Math.floor(Number(entry.boxes) || 0));
+          const loose = Math.max(0, Math.floor(Number(entry.loose) || 0));
+          countedTotal = boxes * upb + loose;
+        }
+
+        const delta = countedTotal - product.stock;
+        if (delta === 0) {
+          out.push({ productId: product.id, name: product.name, previousStock: product.stock, stockAfter: countedTotal, delta: 0 });
+          continue;
+        }
+
+        db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+          .run(countedTotal, product.id);
+        db.prepare(`
+          INSERT INTO stock_movements (
+            product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used, reason, note, stock_after
+          ) VALUES (?, ?, NULL, 'adjustment', ?, 'unit', ?, ?, ?, ?, ?)
+        `).run(product.id, req.user.id, delta, countedTotal, upb, reason, note, countedTotal);
+
+        out.push({ productId: product.id, name: product.name, previousStock: product.stock, stockAfter: countedTotal, delta });
+      }
+      return out;
+    });
+
+    res.status(201).json({
+      ok: true,
+      changedCount: results.filter((r) => r.delta !== 0).length,
+      results
+    });
+  });
+
+  // Parse remito / CSV / JSON / offline PDF into editable draft (no DB writes)
+  router.post('/stock/parse-remito', auth, canStock, async (req, res) => {
+    const { text = '', pdfBase64 = '', format = 'auto', defaultUnitMode = 'box' } = req.body || {};
+    const products = loadProductsForParser(db);
+    let sourceText = String(text || '');
+    let usedPdf = false;
+
+    try {
+      if (pdfBase64) {
+        sourceText = await extractTextFromPdfBase64(pdfBase64);
+        usedPdf = true;
+      }
+      const parsed = parseRemitoDraft({
+        text: sourceText,
+        format: usedPdf && format === 'auto' ? 'text' : format,
+        products,
+        defaultUnitMode: ['box', 'dozen', 'unit'].includes(defaultUnitMode) ? defaultUnitMode : 'box'
+      });
+      res.json({ ok: true, usedPdf, extractedPreview: usedPdf ? sourceText.slice(0, 1200) : undefined, ...parsed });
+    } catch (err) {
+      res.status(400).json({ error: `No se pudo leer el borrador: ${err.message}` });
+    }
+  });
+
+  // Ready-to-copy AI prompt/skill with live catalog
+  router.get('/stock/ai-prompt', auth, canStock, (req, res) => {
+    const mode = req.query.mode === 'audit' ? 'audit' : 'intake';
+    const shop = getSetting(db, 'shop', DEFAULT_SHOP_SETTINGS);
+    const products = loadProductsForParser(db);
+    const prompt = buildAiSkillPrompt(shop.name || 'StockSys', products, mode);
+    res.json({ mode, prompt });
+  });
+
+  // Reorder suggestion + ready-to-copy WhatsApp message
+  router.get('/stock/reorder-suggestion', auth, canStock, (req, res) => {
+    const days = Math.max(1, Math.min(90, Number(req.query.days) || 14));
+    const coverDays = Math.max(1, Math.min(30, Number(req.query.coverDays) || 7));
+    const sinceDate = new Date(Date.now() - days * 86400000);
+    const y = sinceDate.getFullYear();
+    const m = String(sinceDate.getMonth() + 1).padStart(2, '0');
+    const d = String(sinceDate.getDate()).padStart(2, '0');
+    const sinceTs = `${y}-${m}-${d} 00:00:00`;
+
+    const shop = getSetting(db, 'shop', DEFAULT_SHOP_SETTINGS);
+    const rows = db.prepare(`
+      SELECT
+        p.id, p.code, p.name, p.stock, p.target_stock, p.low_stock_threshold, p.units_per_box,
+        p.is_consignment, p.uses_freezer, c.name AS category_name, c.default_units_per_box,
+        COALESCE(SUM(CASE WHEN oi.id IS NOT NULL THEN oi.qty ELSE 0 END), 0) AS sold_recent
+      FROM products p
+      JOIN categories c ON c.id = p.category_id
+      LEFT JOIN order_items oi ON oi.product_id = p.id
+      LEFT JOIN orders o ON o.id = oi.order_id AND o.status != 'cancelled' AND o.created_at >= ?
+      WHERE p.active = 1 AND p.track_stock = 1
+      GROUP BY p.id
+      ORDER BY p.sort_order ASC, p.id ASC
+    `).all(sinceTs);
+
+    const items = rows.map((r) => {
+      const upb = Math.max(1, Number(r.units_per_box || r.default_units_per_box) || 48);
+      const dailyAvg = r.sold_recent / days;
+      const autoTarget = Math.ceil(dailyAvg * coverDays);
+      const targetUnits = r.target_stock > 0 ? r.target_stock : autoTarget;
+      const shortageUnits = Math.max(0, targetUnits - r.stock);
+      const suggestedBoxes = shortageUnits > 0 ? Math.ceil(shortageUnits / upb) : 0;
+
+      return {
+        productId: r.id,
+        code: r.code,
+        name: r.name,
+        categoryName: r.category_name,
+        currentStock: r.stock,
+        targetStock: targetUnits,
+        targetSource: r.target_stock > 0 ? 'manual' : 'sales',
+        soldRecent: r.sold_recent,
+        unitsPerBox: upb,
+        shortageUnits,
+        suggestedBoxes,
+        isConsignment: Boolean(r.is_consignment),
+        usesFreezer: Boolean(r.uses_freezer)
+      };
+    });
+
+    const lines = items
+      .filter((i) => i.suggestedBoxes > 0)
+      .map((i) => `- ${i.suggestedBoxes} ${i.suggestedBoxes === 1 ? 'caja' : 'cajas'} de ${i.name} (${i.suggestedBoxes * i.unitsPerBox} u.)`);
+
+    const whatsappText = lines.length > 0
+      ? `Hola! Te paso pedido para ${shop.name || 'el local'}:\n${lines.join('\n')}\nGracias!`
+      : `Hola! Por el momento ${shop.name || 'el local'} está cubierto de stock.`;
+
+    res.json({ days, coverDays, items, whatsappText });
+  });
+
+  // Register waste / internal consumption
+  router.post('/stock/waste', auth, canStock, (req, res) => {
+    const { productId, qty, reason = 'Rotura / Quemada', note = '' } = req.body || {};
+    const rawQty = Math.floor(Number(qty));
+    if (!Number(productId) || !Number.isFinite(rawQty) || rawQty <= 0) {
+      return res.status(400).json({ error: 'Elegí un producto y una cantidad válida mayor a 0.' });
+    }
+
+    const result = runInTransaction(db, () => {
+      const product = db.prepare('SELECT id, name, stock FROM products WHERE id = ?').get(Number(productId));
+      if (!product) {
+        throw Object.assign(new Error('Producto no encontrado.'), { status: 404 });
+      }
+      const delta = -Math.min(rawQty, Math.max(0, product.stock));
+      if (product.stock <= 0) {
+        throw Object.assign(new Error(`${product.name} ya tiene stock 0.`), { status: 400 });
+      }
+      const newStock = product.stock + delta;
+      db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+        .run(newStock, product.id);
+      db.prepare(`
+        INSERT INTO stock_movements (
+          product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used, reason, note, stock_after
+        ) VALUES (?, ?, NULL, 'waste', ?, 'unit', ?, 1, ?, ?, ?)
+      `).run(product.id, req.user.id, delta, Math.abs(delta), String(reason).trim(), String(note).trim(), newStock);
+      return { productId: product.id, name: product.name, removed: Math.abs(delta), stockAfter: newStock };
+    });
+
+    res.status(201).json({ ok: true, result });
+  });
+
+  // Physical inventory adjustment
+  router.post('/stock/adjust', auth, canStock, (req, res) => {
+    const { productId, countedStock, reason = 'Conteo físico', note = '' } = req.body || {};
+    const counted = Math.floor(Number(countedStock));
+    if (!Number(productId) || !Number.isFinite(counted) || counted < 0) {
+      return res.status(400).json({ error: 'Ingresá un conteo físico válido (0 o más).' });
+    }
+
+    const result = runInTransaction(db, () => {
+      const product = db.prepare('SELECT id, name, stock FROM products WHERE id = ?').get(Number(productId));
+      if (!product) {
+        throw Object.assign(new Error('Producto no encontrado.'), { status: 404 });
+      }
+      const delta = counted - product.stock;
+      if (delta === 0) {
+        return { productId: product.id, name: product.name, previousStock: product.stock, stockAfter: counted, delta: 0 };
+      }
+      db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+        .run(counted, product.id);
+      db.prepare(`
+        INSERT INTO stock_movements (
+          product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used, reason, note, stock_after
+        ) VALUES (?, ?, NULL, 'adjustment', ?, 'unit', ?, 1, ?, ?, ?)
+      `).run(product.id, req.user.id, delta, counted, String(reason).trim(), String(note).trim(), counted);
+      return { productId: product.id, name: product.name, previousStock: product.stock, stockAfter: counted, delta };
+    });
+
+    res.status(201).json({ ok: true, result });
+  });
+
+  // Movement history
+  router.get('/stock/movements', auth, (req, res) => {
+    const { productId, type, from, to, limit = 150 } = req.query;
+    const clauses = [];
+    const params = [];
+
+    if (productId) {
+      clauses.push('sm.product_id = ?');
+      params.push(Number(productId));
+    }
+    if (type) {
+      clauses.push('sm.type = ?');
+      params.push(String(type));
+    }
+    if (from) {
+      clauses.push('sm.created_at >= ?');
+      params.push(`${from} 00:00:00`);
+    }
+    if (to) {
+      clauses.push('sm.created_at <= ?');
+      params.push(`${to} 23:59:59`);
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const lim = Math.min(500, Math.max(10, Number(limit) || 150));
+
+    const rows = db.prepare(`
+      SELECT sm.*, p.name AS product_name, p.code AS product_code, u.name AS user_name
+      FROM stock_movements sm
+      JOIN products p ON p.id = sm.product_id
+      LEFT JOIN users u ON u.id = sm.user_id
+      ${where}
+      ORDER BY sm.id DESC
+      LIMIT ?
+    `).all(...params, lim);
+
+    res.json(rows.map((r) => ({
+      id: r.id,
+      productId: r.product_id,
+      productName: r.product_name,
+      productCode: r.product_code,
+      userName: r.user_name || 'Sistema',
+      orderId: r.order_id,
+      type: r.type,
+      qtyDelta: r.qty_delta,
+      unitMode: r.unit_mode,
+      rawQty: r.raw_qty,
+      unitsPerBoxUsed: Number(r.units_per_box_used) || 1,
+      reason: r.reason,
+      note: r.note,
+      stockAfter: r.stock_after,
+      createdAt: r.created_at
+    })));
+  });
+
+  return router;
+}
