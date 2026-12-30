@@ -26,13 +26,24 @@ const PRODUCTS = [
 ];
 
 test('parseCommand handles qty+text, text+qty, compact, negative, pendingQty, and default qty', () => {
-  assert.deepEqual(parseCommand('3 cri'), { qty: 3, query: 'cri', valid: true, pendingQty: false });
-  assert.deepEqual(parseCommand('cri 3'), { qty: 3, query: 'cri', valid: true, pendingQty: false });
-  assert.deepEqual(parseCommand('3cri'), { qty: 3, query: 'cri', valid: true, pendingQty: false });
-  assert.deepEqual(parseCommand('-1 po'), { qty: -1, query: 'po', valid: true, pendingQty: false });
-  assert.deepEqual(parseCommand('arabe'), { qty: 1, query: 'arabe', valid: true, pendingQty: false });
-  assert.deepEqual(parseCommand('4'), { qty: 4, query: '', valid: false, pendingQty: true });
-  assert.deepEqual(parseCommand('-'), { qty: -1, query: '', valid: false, pendingQty: true });
+  assert.deepEqual(parseCommand('3 cri'), { qty: 3, query: 'cri', valid: true, pendingQty: false, isDecimal: false });
+  assert.deepEqual(parseCommand('cri 3'), { qty: 3, query: 'cri', valid: true, pendingQty: false, isDecimal: false });
+  assert.deepEqual(parseCommand('3cri'), { qty: 3, query: 'cri', valid: true, pendingQty: false, isDecimal: false });
+  assert.deepEqual(parseCommand('-1 po'), { qty: -1, query: 'po', valid: true, pendingQty: false, isDecimal: false });
+  assert.deepEqual(parseCommand('arabe'), { qty: 1, query: 'arabe', valid: true, pendingQty: false, isDecimal: false });
+  assert.deepEqual(parseCommand('4'), { qty: 4, query: '', valid: false, pendingQty: true, isDecimal: false });
+  assert.deepEqual(parseCommand('-'), { qty: -1, query: '', valid: false, pendingQty: true, isDecimal: false });
+});
+
+test('parseCommand handles decimal quantities only when allowDecimals is enabled', () => {
+  assert.deepEqual(parseCommand('0.5 cri', { allowDecimals: true }), { qty: 0.5, query: 'cri', valid: true, pendingQty: false, isDecimal: true });
+  assert.deepEqual(parseCommand('0,75 cri', { allowDecimals: true }), { qty: 0.75, query: 'cri', valid: true, pendingQty: false, isDecimal: true });
+  assert.deepEqual(parseCommand('cri 1.25', { allowDecimals: true }), { qty: 1.25, query: 'cri', valid: true, pendingQty: false, isDecimal: true });
+  assert.deepEqual(parseCommand('0.5', { allowDecimals: true }), { qty: 0.5, query: '', valid: false, pendingQty: true, isDecimal: true });
+  assert.deepEqual(parseCommand('0.', { allowDecimals: true }), { qty: 0, query: '', valid: false, pendingQty: true, isDecimal: true });
+  assert.deepEqual(parseCommand('2 cri', { allowDecimals: true }), { qty: 2, query: 'cri', valid: true, pendingQty: false, isDecimal: false });
+  // When allowDecimals is false, decimals do NOT parse as decimal quantities
+  assert.equal(parseCommand('0.5 cri', { allowDecimals: false }).isDecimal, false);
 });
 
 test('smartMatch resolves subsequence abbreviations, fuzzy typos, and aliases', () => {

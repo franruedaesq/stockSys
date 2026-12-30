@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getSetting, runInTransaction } from '../db/database.js';
+import { getSetting, roundQty, runInTransaction } from '../db/database.js';
 import { requireAuth } from '../middleware/auth.js';
 import { buildCustomerTicket, buildKitchenTicket, buildPrintableHtml } from '../services/escpos.js';
 import { printDocument } from '../services/printer.js';
@@ -19,7 +19,7 @@ function hydrateOrder(db, row) {
     user_name: user ? user.name : 'Usuario',
     payment_breakdown: paymentBreakdown,
     items,
-    total_units: items.reduce((acc, i) => acc + i.qty, 0)
+    total_units: roundQty(items.reduce((acc, i) => acc + Number(i.qty || 0), 0))
   };
 }
 
@@ -66,6 +66,8 @@ export function createOrdersRouter(db, runtime = {}) {
       note = '',
       paymentMethod = 'Efectivo',
       paymentBreakdown = {},
+      paymentAccountId = null,
+      channelId = null,
       cashPaid = 0,
       discountManual = 0,
       skipPrint = false
@@ -84,21 +86,35 @@ export function createOrdersRouter(db, runtime = {}) {
     const order = runInTransaction(db, () => {
       const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'open' ORDER BY id DESC LIMIT 1").get();
       const posSettings = getSetting(db, 'pos', {});
-      const allowNegativeStock = Boolean(posSettings.allowNegativeStock);
+      const allowNegativeStock = posSettings.allowNegativeStock !== false;
+      const enableDecimalQty = Boolean(posSettings.enableDecimalQty);
+      const enableSalesChannels = Boolean(posSettings.enableSalesChannels);
+      const enableMultiAccounts = Boolean(posSettings.enableMultiAccounts);
 
       const resolvedItems = [];
       for (const reqItem of items) {
-        const qty = Math.floor(Number(reqItem.qty));
-        if (!Number.isFinite(qty) || qty <= 0) {
+        const rawQtyNum = Number(reqItem.qty);
+        if (!Number.isFinite(rawQtyNum) || rawQtyNum <= 0) {
           throw Object.assign(new Error('Cantidad inválida en el pedido.'), { status: 400 });
         }
         const product = db.prepare('SELECT * FROM products WHERE id = ? AND active = 1').get(Number(reqItem.productId));
         if (!product) {
           throw Object.assign(new Error('Producto no encontrado o inactivo.'), { status: 404 });
         }
+        const isKg = enableDecimalQty && product.unit_type === 'kg';
+        const qty = isKg ? roundQty(rawQtyNum) : Math.floor(rawQtyNum);
+        if (!isKg && !Number.isInteger(roundQty(rawQtyNum))) {
+          throw Object.assign(
+            new Error(`${product.name} solo admite cantidades enteras.`),
+            { status: 400 }
+          );
+        }
+        if (qty <= 0) {
+          throw Object.assign(new Error('Cantidad inválida en el pedido.'), { status: 400 });
+        }
         if (product.track_stock && !allowNegativeStock && product.stock < qty) {
           throw Object.assign(
-            new Error(`Stock insuficiente de ${product.name}. Hay ${product.stock} u. en el freezer.`),
+            new Error(`Stock insuficiente de ${product.name}. Hay ${roundQty(product.stock)} ${product.unit_type === 'kg' ? 'kg' : 'u.'} en el freezer.`),
             { status: 409 }
           );
         }
@@ -106,9 +122,10 @@ export function createOrdersRouter(db, runtime = {}) {
           product,
           categoryId: product.category_id,
           qty,
+          unitType: product.unit_type === 'kg' ? 'kg' : 'unit',
           unitPrice: product.price,
           unitCost: Number(product.franchise_cost) || 0,
-          subtotal: product.price * qty
+          subtotal: Math.round(product.price * qty)
         });
       }
 
@@ -116,7 +133,31 @@ export function createOrdersRouter(db, runtime = {}) {
       const promoDiscount = calculatePromoDiscount(db, resolvedItems);
       const manualDisc = Math.max(0, Math.round(Number(discountManual) || 0));
       const discount = Math.min(subtotal, promoDiscount + manualDisc);
-      const total = Math.max(0, subtotal - discount);
+      const baseAfterDiscount = Math.max(0, subtotal - discount);
+
+      // Optional sales channel adjustment
+      let resolvedChannel = { id: null, name: 'Mostrador', adjustmentPercent: 0 };
+      if (enableSalesChannels && channelId) {
+        const ch = db.prepare('SELECT id, name, adjustment_percent FROM sales_channels WHERE id = ? AND active = 1').get(Number(channelId));
+        if (ch) {
+          resolvedChannel = {
+            id: ch.id,
+            name: ch.name,
+            adjustmentPercent: Math.round(Number(ch.adjustment_percent || 0) * 100) / 100
+          };
+        }
+      } else if (enableSalesChannels) {
+        const defCh = db.prepare("SELECT id, name, adjustment_percent FROM sales_channels WHERE LOWER(name) = 'mostrador' AND active = 1 LIMIT 1").get();
+        if (defCh) {
+          resolvedChannel = {
+            id: defCh.id,
+            name: defCh.name,
+            adjustmentPercent: Math.round(Number(defCh.adjustment_percent || 0) * 100) / 100
+          };
+        }
+      }
+      const channelAdjustmentAmount = Math.round(baseAfterDiscount * (resolvedChannel.adjustmentPercent / 100));
+      const total = Math.max(0, baseAfterDiscount + channelAdjustmentAmount);
 
       let normalizedBreakdown = {};
       if (paymentMethod === 'Mixto') {
@@ -146,6 +187,28 @@ export function createOrdersRouter(db, runtime = {}) {
         ? Math.max(0, finalCashPaid - total)
         : 0;
 
+      const transferAmount = Number(normalizedBreakdown['Transferencia / QR']) || 0;
+      let resolvedAccount = { id: null, name: '', alias: '', cbu: '', qr: '', amount: 0 };
+      if (enableMultiAccounts && transferAmount > 0) {
+        let acc = null;
+        if (paymentAccountId) {
+          acc = db.prepare('SELECT * FROM payment_accounts WHERE id = ? AND active = 1').get(Number(paymentAccountId));
+        }
+        if (!acc) {
+          acc = db.prepare('SELECT * FROM payment_accounts WHERE active = 1 ORDER BY sort_order ASC, id ASC LIMIT 1').get();
+        }
+        if (acc) {
+          resolvedAccount = {
+            id: acc.id,
+            name: acc.name || '',
+            alias: acc.alias || '',
+            cbu: acc.cbu || '',
+            qr: acc.static_qr || '',
+            amount: transferAmount
+          };
+        }
+      }
+
       const lastNumRow = db.prepare('SELECT COALESCE(MAX(order_number), 100) AS m FROM orders').get();
       const orderNumber = lastNumRow.m + 1;
 
@@ -155,8 +218,11 @@ export function createOrdersRouter(db, runtime = {}) {
         INSERT INTO orders (
           order_number, session_id, user_id, status, cooking, customer_name, note,
           subtotal, discount, total, payment_method, payment_breakdown_json,
+          payment_account_id, payment_account_name, payment_account_alias, payment_account_cbu,
+          payment_account_qr, payment_account_amount,
+          channel_id, channel_name, channel_adjustment_percent, channel_adjustment_amount,
           cash_paid, change_amount, delivered_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         orderNumber,
         openSession ? openSession.id : null,
@@ -170,6 +236,16 @@ export function createOrdersRouter(db, runtime = {}) {
         total,
         paymentMethod,
         JSON.stringify(normalizedBreakdown),
+        resolvedAccount.id,
+        resolvedAccount.name,
+        resolvedAccount.alias,
+        resolvedAccount.cbu,
+        resolvedAccount.qr,
+        resolvedAccount.amount,
+        resolvedChannel.id,
+        resolvedChannel.name,
+        resolvedChannel.adjustmentPercent,
+        channelAdjustmentAmount,
         finalCashPaid,
         changeAmount,
         initialStatus === 'delivered' ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null
@@ -178,8 +254,8 @@ export function createOrdersRouter(db, runtime = {}) {
       const orderId = Number(orderRes.lastInsertRowid);
 
       const insertItem = db.prepare(`
-        INSERT INTO order_items (order_id, product_id, product_name, product_code, unit_price, unit_cost, qty, subtotal)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO order_items (order_id, product_id, product_name, product_code, unit_price, unit_cost, qty, unit_type, subtotal)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const updateStock = db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now', 'localtime') WHERE id = ?");
       const insertMov = db.prepare(`
@@ -197,10 +273,11 @@ export function createOrdersRouter(db, runtime = {}) {
           item.unitPrice,
           item.unitCost,
           item.qty,
+          item.unitType,
           item.subtotal
         );
         if (item.product.track_stock) {
-          const nextStock = item.product.stock - item.qty;
+          const nextStock = roundQty(item.product.stock - item.qty);
           updateStock.run(nextStock, item.product.id);
           insertMov.run(
             item.product.id,
@@ -331,7 +408,7 @@ export function createOrdersRouter(db, runtime = {}) {
       for (const item of items) {
         const prod = db.prepare('SELECT id, stock, track_stock FROM products WHERE id = ?').get(item.product_id);
         if (prod && prod.track_stock) {
-          const nextStock = prod.stock + item.qty;
+          const nextStock = roundQty(prod.stock + item.qty);
           updateStock.run(nextStock, prod.id);
           insertMov.run(
             prod.id,

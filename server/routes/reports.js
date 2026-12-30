@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { localDateString } from '../db/database.js';
+import { localDateString, roundQty } from '../db/database.js';
 import { requireAuth, requireOwner } from '../middleware/auth.js';
 
 function getReportData(db, from, to) {
@@ -13,7 +13,7 @@ function getReportData(db, from, to) {
 
   const products = db.prepare(`
     SELECT p.id, p.code, p.name, p.stock, p.track_stock, p.price,
-           p.franchise_cost, p.units_per_box, p.is_consignment, p.uses_freezer,
+           p.franchise_cost, p.target_stock, p.units_per_box, p.is_consignment, p.uses_freezer, p.unit_type,
            c.name AS category_name, c.default_units_per_box
     FROM products p
     JOIN categories c ON c.id = p.category_id
@@ -43,23 +43,29 @@ function getReportData(db, from, to) {
   const periodMap = Object.fromEntries(periodRows.map((r) => [r.product_id, r]));
 
   const stockBalance = products.map((p) => {
-    const opening = beforeMap[p.id] || 0;
+    const opening = roundQty(beforeMap[p.id] || 0);
     const m = periodMap[p.id] || { entries: 0, sales: 0, waste: 0, adjustments: 0, returns: 0 };
-    const closing = opening + m.entries - m.sales - m.waste + m.adjustments + m.returns;
+    const entries = roundQty(m.entries);
+    const sales = roundQty(m.sales);
+    const waste = roundQty(m.waste);
+    const adjustments = roundQty(m.adjustments);
+    const returns = roundQty(m.returns);
+    const closing = roundQty(opening + entries - sales - waste + adjustments + returns);
     return {
       productId: p.id,
       code: p.code,
       name: p.name,
       categoryName: p.category_name,
+      unitType: p.unit_type === 'kg' ? 'kg' : 'unit',
       trackStock: Boolean(p.track_stock),
       opening,
-      entries: m.entries,
-      sales: m.sales,
-      waste: m.waste,
-      adjustments: m.adjustments,
-      returns: m.returns,
+      entries,
+      sales,
+      waste,
+      adjustments,
+      returns,
       closing,
-      currentStock: p.stock
+      currentStock: roundQty(p.stock)
     };
   });
 
@@ -78,15 +84,17 @@ function getReportData(db, from, to) {
     ORDER BY unitsSold DESC, revenue DESC
   `).all(fromTs, toTs);
 
-  // Orders & payment breakdown
+  // Orders & payment breakdown + sales channel breakdown
   const orders = db.prepare(`
-    SELECT id, order_number, total, discount, status, payment_method, payment_breakdown_json, created_at
+    SELECT id, order_number, total, discount, status, payment_method, payment_breakdown_json,
+           channel_name, channel_adjustment_amount, created_at
     FROM orders
     WHERE created_at BETWEEN ? AND ?
     ORDER BY created_at ASC
   `).all(fromTs, toTs);
 
   const byPayment = { Efectivo: 0, 'Transferencia / QR': 0, Tarjeta: 0 };
+  const channelMap = new Map();
   const dailyMap = new Map();
   let totalRevenue = 0;
   let totalOrders = 0;
@@ -101,6 +109,13 @@ function getReportData(db, from, to) {
     totalOrders += 1;
     totalRevenue += o.total;
     totalDiscounts += o.discount || 0;
+
+    const chName = o.channel_name || 'Mostrador';
+    const prevCh = channelMap.get(chName) || { channelName: chName, orders: 0, revenue: 0, adjustmentTotal: 0 };
+    prevCh.orders += 1;
+    prevCh.revenue += o.total;
+    prevCh.adjustmentTotal += Number(o.channel_adjustment_amount) || 0;
+    channelMap.set(chName, prevCh);
 
     const day = String(o.created_at).slice(0, 10);
     const prev = dailyMap.get(day) || { date: day, orders: 0, revenue: 0 };
@@ -118,7 +133,7 @@ function getReportData(db, from, to) {
     }
   }
 
-  const totalUnitsSold = ranking.reduce((acc, r) => acc + r.unitsSold, 0);
+  const totalUnitsSold = roundQty(ranking.reduce((acc, r) => acc + r.unitsSold, 0));
   const totalExpenses = db.prepare(`
     SELECT COALESCE(SUM(amount), 0) AS s FROM cash_expenses WHERE created_at BETWEEN ? AND ?
   `).get(fromTs, toTs).s;
@@ -185,13 +200,16 @@ function getReportData(db, from, to) {
   const freezerItems = freezerProducts
     .map((p) => {
       const upb = Math.max(1, Number(p.units_per_box || p.default_units_per_box) || 48);
-      const unitsSold = Number(oiStatsMap[p.id]?.net_sold_units) || 0;
+      const unitsSold = roundQty(oiStatsMap[p.id]?.net_sold_units || 0);
+      const curStock = roundQty(p.stock);
+      const targetStock = roundQty(p.target_stock || 0);
+      const targetDiff = targetStock > 0 ? roundQty(curStock - targetStock) : null;
       const dailyAvg = unitsSold / periodDays;
       const weeklyAvgUnits = Number((unitsSold / periodWeeks).toFixed(1));
       const weeklyAvgBoxes = Number((weeklyAvgUnits / upb).toFixed(2));
-      const currentBoxes = Number((p.stock / upb).toFixed(2));
+      const currentBoxes = Number((curStock / upb).toFixed(2));
       const sharePercent = freezerTotalSold > 0 ? Number(((unitsSold / freezerTotalSold) * 100).toFixed(1)) : 0;
-      const coverageDays = dailyAvg > 0 ? Math.max(0, Math.round(p.stock / dailyAvg)) : null;
+      const coverageDays = dailyAvg > 0 ? Math.max(0, Math.round(curStock / dailyAvg)) : null;
       const coverageWeeks = coverageDays !== null ? Number((coverageDays / 7).toFixed(1)) : null;
 
       let tier = 'none';
@@ -206,7 +224,9 @@ function getReportData(db, from, to) {
         name: p.name,
         categoryName: p.category_name,
         unitsPerBox: upb,
-        currentStock: p.stock,
+        currentStock: curStock,
+        targetStock,
+        targetDiff,
         currentBoxes,
         unitsSold,
         weeklyAvgUnits,
@@ -234,6 +254,7 @@ function getReportData(db, from, to) {
       netCashResult: totalRevenue - totalExpenses
     },
     byPayment,
+    byChannel: Array.from(channelMap.values()).sort((a, b) => b.revenue - a.revenue),
     dailySales: Array.from(dailyMap.values()),
     ranking,
     stockBalance,

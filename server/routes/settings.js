@@ -19,9 +19,9 @@ export function createSettingsRouter(db, runtime = {}) {
 
   router.get('/settings', auth, (req, res) => {
     res.json({
-      shop: getSetting(db, 'shop', DEFAULT_SHOP_SETTINGS),
-      pos: getSetting(db, 'pos', DEFAULT_POS_SETTINGS),
-      printer: getSetting(db, 'printer', DEFAULT_PRINTER_SETTINGS)
+      shop: { ...DEFAULT_SHOP_SETTINGS, ...(getSetting(db, 'shop', {}) || {}) },
+      pos: { ...DEFAULT_POS_SETTINGS, ...(getSetting(db, 'pos', {}) || {}) },
+      printer: { ...DEFAULT_PRINTER_SETTINGS, ...(getSetting(db, 'printer', {}) || {}) }
     });
   });
 
@@ -58,8 +58,20 @@ export function createSettingsRouter(db, runtime = {}) {
         ? Math.max(1, Math.min(999, Math.floor(Number(body.confirmHighQtyThreshold) || 12)))
         : current.confirmHighQtyThreshold,
       consignmentMode: body.consignmentMode !== undefined ? Boolean(body.consignmentMode) : (current.consignmentMode !== false),
-      allowNegativeStock: body.allowNegativeStock !== undefined ? Boolean(body.allowNegativeStock) : Boolean(current.allowNegativeStock),
-      blindCashClose: body.blindCashClose !== undefined ? Boolean(body.blindCashClose) : Boolean(current.blindCashClose)
+      allowNegativeStock: body.allowNegativeStock !== undefined ? Boolean(body.allowNegativeStock) : (current.allowNegativeStock !== false),
+      blindCashClose: body.blindCashClose !== undefined ? Boolean(body.blindCashClose) : Boolean(current.blindCashClose),
+      enableMultiAccounts: req.user.role === 'owner' && body.enableMultiAccounts !== undefined
+        ? Boolean(body.enableMultiAccounts)
+        : Boolean(current.enableMultiAccounts),
+      enableBarcodeScanner: req.user.role === 'owner' && body.enableBarcodeScanner !== undefined
+        ? Boolean(body.enableBarcodeScanner)
+        : Boolean(current.enableBarcodeScanner),
+      enableSalesChannels: req.user.role === 'owner' && body.enableSalesChannels !== undefined
+        ? Boolean(body.enableSalesChannels)
+        : Boolean(current.enableSalesChannels),
+      enableDecimalQty: req.user.role === 'owner' && body.enableDecimalQty !== undefined
+        ? Boolean(body.enableDecimalQty)
+        : Boolean(current.enableDecimalQty)
     };
     if (!next.showKeyboardBlock && !next.showCardsBlock) {
       return res.status(400).json({ error: 'Debe quedar visible al menos Teclado Rápido o Tarjetas por color.' });

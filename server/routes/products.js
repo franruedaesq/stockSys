@@ -1,6 +1,46 @@
 import { Router } from 'express';
-import { runInTransaction } from '../db/database.js';
+import { roundQty, runInTransaction } from '../db/database.js';
 import { requireAuth, requireOwner } from '../middleware/auth.js';
+
+function csvCell(val) {
+  const s = String(val ?? '');
+  if (s.includes(';') || s.includes('"') || s.includes('\n')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function parseCsvLine(line, delimiter = ';') {
+  const cells = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseBoolCell(val, fallback = true) {
+  const s = String(val ?? '').trim().toLowerCase();
+  if (!s) return fallback;
+  if (['0', 'false', 'no', 'n', 'off'].includes(s)) return false;
+  if (['1', 'true', 'si', 'sí', 's', 'on', 'yes'].includes(s)) return true;
+  return fallback;
+}
 
 function mapProduct(row) {
   let aliases = [];
@@ -31,8 +71,9 @@ function mapProduct(row) {
     isConsignment: row.is_consignment !== undefined ? Boolean(row.is_consignment) : true,
     usesFreezer: row.uses_freezer !== undefined ? Boolean(row.uses_freezer) : true,
     barcode: row.barcode || '',
-    stock: row.stock,
-    lowStockThreshold: row.low_stock_threshold,
+    unitType: row.unit_type === 'kg' ? 'kg' : 'unit',
+    stock: roundQty(row.stock),
+    lowStockThreshold: roundQty(row.low_stock_threshold),
     trackStock: Boolean(row.track_stock),
     isBestSeller: Boolean(row.is_best_seller),
     aliases,
@@ -198,6 +239,7 @@ export function createProductsRouter(db) {
       isConsignment,
       usesFreezer,
       barcode = '',
+      unitType = 'unit',
       stock = 0,
       lowStockThreshold = 5,
       trackStock = true,
@@ -224,7 +266,8 @@ export function createProductsRouter(db) {
     const cleanAliases = Array.isArray(aliases)
       ? aliases.map((a) => String(a).trim()).filter(Boolean)
       : String(aliases || '').split(',').map((a) => a.trim()).filter(Boolean);
-    const initStock = Math.max(0, Math.floor(Number(stock) || 0));
+    const cleanUnitType = unitType === 'kg' ? 'kg' : 'unit';
+    const initStock = Math.max(0, cleanUnitType === 'kg' ? roundQty(stock) : Math.floor(Number(stock) || 0));
     const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM products').get().m;
     const cleanUpb = unitsPerBox !== null && unitsPerBox !== '' && Number(unitsPerBox) > 0
       ? Math.max(1, Math.floor(Number(unitsPerBox)))
@@ -235,9 +278,9 @@ export function createProductsRouter(db) {
         const result = db.prepare(`
           INSERT INTO products (
             category_id, code, name, description, price, franchise_cost, target_stock,
-            units_per_box, is_consignment, uses_freezer, barcode, stock,
+            units_per_box, is_consignment, uses_freezer, barcode, unit_type, stock,
             low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         `).run(
           cat.id,
           cleanCode,
@@ -245,13 +288,14 @@ export function createProductsRouter(db) {
           String(description || '').trim(),
           Math.round(Number(price)),
           Math.max(0, Math.round(Number(franchiseCost) || 0)),
-          Math.max(0, Math.floor(Number(targetStock) || 0)),
+          Math.max(0, roundQty(targetStock)),
           cleanUpb,
           (isConsignment !== undefined ? Boolean(isConsignment) : !isDrink) ? 1 : 0,
           (usesFreezer !== undefined ? Boolean(usesFreezer) : !isDrink) ? 1 : 0,
           String(barcode || '').trim(),
+          cleanUnitType,
           initStock,
-          Math.max(0, Math.floor(Number(lowStockThreshold) || 0)),
+          Math.max(0, roundQty(lowStockThreshold)),
           trackStock ? 1 : 0,
           isBestSeller ? 1 : 0,
           JSON.stringify(cleanAliases),
@@ -381,6 +425,7 @@ export function createProductsRouter(db) {
         isConsignment: Boolean(p.is_consignment),
         usesFreezer: Boolean(p.uses_freezer),
         barcode: p.barcode || '',
+        unitType: p.unit_type === 'kg' ? 'kg' : 'unit',
         lowStockThreshold: p.low_stock_threshold,
         trackStock: Boolean(p.track_stock),
         isBestSeller: Boolean(p.is_best_seller),
@@ -398,7 +443,7 @@ export function createProductsRouter(db) {
     }));
 
     res.json({
-      format: 'stocksys-catalog-v2',
+      format: 'stocksys-catalog-v3',
       exportedAt: new Date().toISOString(),
       categories: categories.map((c) => ({
         name: c.name,
@@ -489,7 +534,7 @@ export function createProductsRouter(db) {
           db.prepare(`
             UPDATE products
             SET category_id = ?, name = ?, description = ?, price = ?, franchise_cost = ?, target_stock = ?,
-                units_per_box = ?, is_consignment = ?, uses_freezer = ?, barcode = ?,
+                units_per_box = ?, is_consignment = ?, uses_freezer = ?, barcode = ?, unit_type = ?,
                 low_stock_threshold = ?, track_stock = ?, is_best_seller = ?, aliases_json = ?,
                 sort_order = ?, active = ?, updated_at = datetime('now', 'localtime')
             WHERE id = ?
@@ -499,12 +544,13 @@ export function createProductsRouter(db) {
             String(p.description || '').trim(),
             Math.max(0, Math.round(Number(p.price) || 0)),
             Math.max(0, Math.round(Number(p.franchiseCost) || 0)),
-            Math.max(0, Math.floor(Number(p.targetStock) || 0)),
+            Math.max(0, roundQty(p.targetStock)),
             cleanUpb,
             p.isConsignment === false ? 0 : 1,
             p.usesFreezer === false ? 0 : 1,
             String(p.barcode || '').trim(),
-            Math.max(0, Math.floor(Number(p.lowStockThreshold ?? 5))),
+            p.unitType === 'kg' ? 'kg' : 'unit',
+            Math.max(0, roundQty(p.lowStockThreshold ?? 5)),
             p.trackStock === false ? 0 : 1,
             p.isBestSeller ? 1 : 0,
             JSON.stringify(cleanAliases),
@@ -517,9 +563,9 @@ export function createProductsRouter(db) {
           db.prepare(`
             INSERT INTO products (
               category_id, code, name, description, price, franchise_cost, target_stock,
-              units_per_box, is_consignment, uses_freezer, barcode, stock,
+              units_per_box, is_consignment, uses_freezer, barcode, unit_type, stock,
               low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
           `).run(
             catId,
             cleanCode,
@@ -527,12 +573,13 @@ export function createProductsRouter(db) {
             String(p.description || '').trim(),
             Math.max(0, Math.round(Number(p.price) || 0)),
             Math.max(0, Math.round(Number(p.franchiseCost) || 0)),
-            Math.max(0, Math.floor(Number(p.targetStock) || 0)),
+            Math.max(0, roundQty(p.targetStock)),
             cleanUpb,
             p.isConsignment === false ? 0 : 1,
             p.usesFreezer === false ? 0 : 1,
             String(p.barcode || '').trim(),
-            Math.max(0, Math.floor(Number(p.lowStockThreshold ?? 5))),
+            p.unitType === 'kg' ? 'kg' : 'unit',
+            Math.max(0, roundQty(p.lowStockThreshold ?? 5)),
             p.trackStock === false ? 0 : 1,
             p.isBestSeller ? 1 : 0,
             JSON.stringify(cleanAliases),
@@ -574,6 +621,167 @@ export function createProductsRouter(db) {
     });
 
     res.json({ ok: true, ...stats });
+  });
+
+  // Catalog CSV Export / Import
+  router.get('/catalog/export.csv', auth, requireOwner, (req, res) => {
+    const rows = db.prepare(`
+      SELECT p.*, c.name AS category_name
+      FROM products p
+      JOIN categories c ON c.id = p.category_id
+      ORDER BY p.sort_order ASC, p.id ASC
+    `).all();
+    const header = [
+      'codigo', 'nombre', 'categoria', 'precio', 'costo_franquicia', 'stock_objetivo',
+      'u_por_caja', 'consignacion', 'freezer', 'unidad', 'codigo_barras',
+      'controla_stock', 'mas_vendido', 'alias', 'descripcion'
+    ].join(';');
+    const lines = rows.map((p) => {
+      let aliases = [];
+      try { aliases = JSON.parse(p.aliases_json || '[]'); } catch { aliases = []; }
+      return [
+        p.code,
+        p.name,
+        p.category_name,
+        p.price,
+        p.franchise_cost || 0,
+        p.target_stock || 0,
+        p.units_per_box ?? '',
+        p.is_consignment ? 'si' : 'no',
+        p.uses_freezer ? 'si' : 'no',
+        p.unit_type === 'kg' ? 'kg' : 'unit',
+        p.barcode || '',
+        p.track_stock ? 'si' : 'no',
+        p.is_best_seller ? 'si' : 'no',
+        aliases.join('|'),
+        p.description || ''
+      ].map(csvCell).join(';');
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="stocksys-catalogo.csv"');
+    res.send('\ufeff' + [header, ...lines].join('\n'));
+  });
+
+  router.post('/catalog/import-csv', auth, requireOwner, (req, res) => {
+    const { csvText = '' } = req.body || {};
+    const cleanText = String(csvText || '').replace(/^\ufeff/, '').replace(/\r\n/g, '\n').trim();
+    if (!cleanText) {
+      return res.status(400).json({ error: 'El archivo CSV está vacío.' });
+    }
+    const rawLines = cleanText.split('\n').filter((l) => l.trim());
+    if (rawLines.length < 2) {
+      return res.status(400).json({ error: 'El CSV debe tener encabezados y al menos una fila.' });
+    }
+    const delimiter = rawLines[0].includes(';') ? ';' : ',';
+    const headers = parseCsvLine(rawLines[0], delimiter).map((h) => h.toLowerCase().trim());
+    const idx = (names) => headers.findIndex((h) => names.includes(h));
+
+    const cCode = idx(['codigo', 'code', 'cod']);
+    const cName = idx(['nombre', 'name', 'producto']);
+    const cCat = idx(['categoria', 'category', 'cat']);
+    const cPrice = idx(['precio', 'price']);
+    const cCost = idx(['costo_franquicia', 'costo', 'franchise_cost', 'franchisecost']);
+    const cTarget = idx(['stock_objetivo', 'objetivo', 'target_stock', 'targetstock']);
+    const cUpb = idx(['u_por_caja', 'units_per_box', 'caja']);
+    const cCons = idx(['consignacion', 'is_consignment']);
+    const cFreezer = idx(['freezer', 'uses_freezer']);
+    const cUnit = idx(['unidad', 'unit_type', 'unittype']);
+    const cBarcode = idx(['codigo_barras', 'barcode', 'ean']);
+    const cTrack = idx(['controla_stock', 'track_stock']);
+    const cBest = idx(['mas_vendido', 'is_best_seller', 'best_seller']);
+    const cAlias = idx(['alias', 'aliases']);
+    const cDesc = idx(['descripcion', 'description']);
+
+    if (cCode === -1 || cName === -1) {
+      return res.status(400).json({ error: 'El CSV requiere al menos las columnas "codigo" y "nombre".' });
+    }
+
+    const result = runInTransaction(db, () => {
+      let created = 0;
+      let updated = 0;
+      let skipped = 0;
+      const catCache = new Map(
+        db.prepare('SELECT id, name, slug FROM categories').all().map((c) => [c.slug.toLowerCase(), c.id])
+      );
+      let maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM products').get().m;
+
+      for (let i = 1; i < rawLines.length; i++) {
+        const cols = parseCsvLine(rawLines[i], delimiter);
+        const code = String(cols[cCode] || '').trim().toUpperCase().slice(0, 6);
+        const name = String(cols[cName] || '').trim();
+        if (!code || !name) {
+          skipped += 1;
+          continue;
+        }
+        const catName = cCat >= 0 && cols[cCat] ? cols[cCat].trim() : 'General';
+        const catSlug = slugify(catName) || 'general';
+        let catId = catCache.get(catSlug);
+        if (!catId) {
+          const existingCat = db.prepare('SELECT id FROM categories WHERE slug = ? OR LOWER(name) = LOWER(?)').get(catSlug, catName);
+          if (existingCat) {
+            catId = existingCat.id;
+          } else {
+            const catMax = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM categories').get().m;
+            const ins = db.prepare(`
+              INSERT INTO categories (name, slug, color_hex, bg_hex, border_hex, sort_order, default_units_per_box, active)
+              VALUES (?, ?, '#0284C7', '#F0F9FF', '#BAE6FD', ?, 48, 1)
+            `).run(catName, catSlug, catMax + 1);
+            catId = Number(ins.lastInsertRowid);
+          }
+          catCache.set(catSlug, catId);
+        }
+
+        const price = cPrice >= 0 ? Math.max(0, Math.round(Number(String(cols[cPrice] || '0').replace(',', '.')) || 0)) : 0;
+        const cost = cCost >= 0 ? Math.max(0, Math.round(Number(String(cols[cCost] || '0').replace(',', '.')) || 0)) : 0;
+        const target = cTarget >= 0 ? Math.max(0, roundQty(String(cols[cTarget] || '0').replace(',', '.'))) : 0;
+        const upbRaw = cUpb >= 0 ? Number(cols[cUpb]) : NaN;
+        const upb = Number.isFinite(upbRaw) && upbRaw > 0 ? Math.max(1, Math.floor(upbRaw)) : null;
+        const isCons = cCons >= 0 ? (parseBoolCell(cols[cCons], true) ? 1 : 0) : 1;
+        const usesFrz = cFreezer >= 0 ? (parseBoolCell(cols[cFreezer], true) ? 1 : 0) : 1;
+        const unitType = cUnit >= 0 && String(cols[cUnit] || '').trim().toLowerCase() === 'kg' ? 'kg' : 'unit';
+        const barcode = cBarcode >= 0 ? String(cols[cBarcode] || '').trim() : '';
+        const trackStock = cTrack >= 0 ? (parseBoolCell(cols[cTrack], true) ? 1 : 0) : 1;
+        const isBest = cBest >= 0 ? (parseBoolCell(cols[cBest], false) ? 1 : 0) : 0;
+        const aliases = cAlias >= 0 && cols[cAlias]
+          ? String(cols[cAlias]).split(/[|,]/).map((a) => a.trim()).filter(Boolean)
+          : [];
+        const description = cDesc >= 0 ? String(cols[cDesc] || '').trim() : '';
+
+        const existing = db.prepare('SELECT id FROM products WHERE UPPER(code) = ?').get(code);
+        if (existing) {
+          db.prepare(`
+            UPDATE products
+            SET category_id = ?, name = ?, description = ?, price = ?, franchise_cost = ?, target_stock = ?,
+                units_per_box = ?, is_consignment = ?, uses_freezer = ?, barcode = ?, unit_type = ?,
+                track_stock = ?, is_best_seller = ?, aliases_json = ?, updated_at = datetime('now', 'localtime')
+            WHERE id = ?
+          `).run(
+            catId, name, description, price, cost, target,
+            upb, isCons, usesFrz, barcode, unitType,
+            trackStock, isBest, JSON.stringify(aliases), existing.id
+          );
+          updated += 1;
+        } else {
+          maxOrder += 1;
+          db.prepare(`
+            INSERT INTO products (
+              category_id, code, name, description, price, franchise_cost, target_stock,
+              units_per_box, is_consignment, uses_freezer, barcode, unit_type, stock,
+              low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 5, ?, ?, ?, ?, 1)
+          `).run(
+            catId, code, name, description, price, cost, target,
+            upb, isCons, usesFrz, barcode, unitType,
+            trackStock, isBest, JSON.stringify(aliases), maxOrder
+          );
+          created += 1;
+        }
+      }
+
+      return { created, updated, skipped };
+    });
+
+    res.json({ ok: true, ...result });
   });
 
   // Box Templates (Caja Surtida) CRUD
@@ -675,6 +883,7 @@ export function createProductsRouter(db) {
       isConsignment,
       usesFreezer,
       barcode,
+      unitType,
       lowStockThreshold,
       trackStock,
       isBestSeller,
@@ -709,6 +918,7 @@ export function createProductsRouter(db) {
             is_consignment = ?,
             uses_freezer = ?,
             barcode = ?,
+            unit_type = ?,
             low_stock_threshold = ?,
             track_stock = ?,
             is_best_seller = ?,
@@ -724,12 +934,13 @@ export function createProductsRouter(db) {
         description !== undefined ? String(description).trim() : existing.description,
         price !== undefined ? Math.max(0, Math.round(Number(price))) : existing.price,
         franchiseCost !== undefined ? Math.max(0, Math.round(Number(franchiseCost) || 0)) : (existing.franchise_cost || 0),
-        targetStock !== undefined ? Math.max(0, Math.floor(Number(targetStock) || 0)) : (existing.target_stock || 0),
+        targetStock !== undefined ? Math.max(0, roundQty(targetStock)) : (existing.target_stock || 0),
         cleanUpb,
         isConsignment !== undefined ? (isConsignment ? 1 : 0) : (existing.is_consignment ?? 1),
         usesFreezer !== undefined ? (usesFreezer ? 1 : 0) : (existing.uses_freezer ?? 1),
         barcode !== undefined ? String(barcode || '').trim() : (existing.barcode || ''),
-        lowStockThreshold !== undefined ? Math.max(0, Math.floor(Number(lowStockThreshold))) : existing.low_stock_threshold,
+        unitType !== undefined ? (unitType === 'kg' ? 'kg' : 'unit') : (existing.unit_type || 'unit'),
+        lowStockThreshold !== undefined ? Math.max(0, roundQty(lowStockThreshold)) : existing.low_stock_threshold,
         trackStock !== undefined ? (trackStock ? 1 : 0) : existing.track_stock,
         isBestSeller !== undefined ? (isBestSeller ? 1 : 0) : existing.is_best_seller,
         JSON.stringify(cleanAliases),

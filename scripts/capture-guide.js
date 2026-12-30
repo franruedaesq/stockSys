@@ -465,6 +465,11 @@ async function run() {
   await delay(350);
   results.push(['config-system.jpg', await capture(win, 'config-system.jpg')]);
 
+  // 28b. Config Módulos opcionales
+  await clickBtn(win, 'Módulos opcionales');
+  await delay(350);
+  results.push(['config-modules.jpg', await capture(win, 'config-modules.jpg')]);
+
   // 29. Blind Cash Close as Employee (0000)
   setSetting(db, 'pos', {
     ...DEFAULT_POS_SETTINGS,

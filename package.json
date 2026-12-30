@@ -19,6 +19,7 @@
   "dependencies": {
     "electron-updater": "^6.3.9",
     "express": "^4.21.2",
+    "qrcode": "^1.5.4",
     "unpdf": "^0.12.2"
   },
   "devDependencies": {

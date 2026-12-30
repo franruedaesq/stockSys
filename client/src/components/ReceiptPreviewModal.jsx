@@ -1,8 +1,50 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Printer } from 'lucide-react';
-import { fmtDateTime, fmtMoney } from '../lib/format.js';
+import QRCode from 'qrcode';
+import { fmtDateTime, fmtMoney, fmtQty, roundQty } from '../lib/format.js';
 import { apiFetch } from '../lib/api.js';
 import { Modal } from './ui.jsx';
+
+function OfflineQrSvg({ value, size = 148 }) {
+  const svgData = useMemo(() => {
+    const payload = String(value || '').trim();
+    if (!payload) return null;
+    try {
+      const qr = QRCode.create(payload, { errorCorrectionLevel: 'M' });
+      const count = qr.modules.size;
+      const margin = 2;
+      const total = count + margin * 2;
+      let d = '';
+      for (let r = 0; r < count; r++) {
+        for (let c = 0; c < count; c++) {
+          if (qr.modules.get(r, c)) d += `M${c + margin},${r + margin}h1v1h-1z`;
+        }
+      }
+      return { total, d };
+    } catch {
+      return null;
+    }
+  }, [value]);
+
+  if (!svgData) return null;
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox={`0 0 ${svgData.total} ${svgData.total}`}
+      width={size}
+      height={size}
+      shapeRendering="crispEdges"
+      className="mx-auto my-1 bg-white"
+    >
+      <path d={svgData.d} fill="#000" />
+    </svg>
+  );
+}
+
+function fmtLineQty(item) {
+  const q = fmtQty(item.qty);
+  return item.unit_type === 'kg' ? `${q}kg` : `${q}x`;
+}
 
 export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {}, tab = 'kitchen' }) {
   if (!order) return null;
@@ -24,7 +66,7 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
   };
 
   const items = order.items || [];
-  const totalUnits = items.reduce((acc, i) => acc + i.qty, 0);
+  const totalUnits = roundQty(items.reduce((acc, i) => acc + Number(i.qty || 0), 0));
 
   if (tab === 'kitchen') {
     return (
@@ -47,7 +89,7 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
           {items.map((i, idx) => (
             <div key={idx}>
               <div className={kOpts.largeFont !== false ? 'text-sm font-bold' : 'text-xs font-bold'}>
-                {i.qty}x {String(i.product_name || i.name).toUpperCase()}
+                {fmtLineQty(i)} {String(i.product_name || i.name).toUpperCase()}
               </div>
               {kOpts.showPrices && (
                 <div className="text-right text-xs">{fmtMoney(i.subtotal)}</div>
@@ -100,8 +142,8 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
           return (
             <div key={idx} className="flex justify-between gap-2">
               <span className="min-w-0">
-                {i.qty}x {i.product_name || i.name}
-                {i.qty > 1 && unitPrice > 0 && <span className="text-neutral-600"> ({fmtMoney(unitPrice)})</span>}
+                {fmtLineQty(i)} {i.product_name || i.name}
+                {Number(i.qty) !== 1 && unitPrice > 0 && <span className="text-neutral-600"> ({fmtMoney(unitPrice)})</span>}
               </span>
               <span className="shrink-0 tabular-nums">{fmtMoney(i.subtotal)}</span>
             </div>
@@ -121,6 +163,26 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
               <span className="tabular-nums">-{fmtMoney(order.discount)}</span>
             </div>
           </>
+        )}
+        {order.channel_name && order.channel_name !== 'Mostrador' && (
+          <div className="flex justify-between">
+            <span>Canal</span>
+            <span>{order.channel_name}</span>
+          </div>
+        )}
+        {Number(order.channel_adjustment_amount) !== 0 && (
+          <div className="flex justify-between">
+            <span>
+              {Number(order.channel_adjustment_amount) > 0
+                ? `Recargo (${order.channel_adjustment_percent}%)`
+                : `Desc. canal (${order.channel_adjustment_percent}%)`}
+            </span>
+            <span className="tabular-nums">
+              {Number(order.channel_adjustment_amount) > 0
+                ? `+${fmtMoney(order.channel_adjustment_amount)}`
+                : `-${fmtMoney(Math.abs(order.channel_adjustment_amount))}`}
+            </span>
+          </div>
         )}
         <div className="flex justify-between font-bold text-sm pt-0.5">
           <span>TOTAL</span>
@@ -155,6 +217,24 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
           </div>
         )}
       </div>
+
+      {(order.payment_account_alias || order.payment_account_cbu || order.payment_account_qr) && (
+        <div className="text-center mt-2.5 pt-2 border-t border-dashed border-neutral-800 space-y-0.5">
+          <div className="font-bold">DATOS PARA TRANSFERENCIA</div>
+          {order.payment_account_name && <div>{order.payment_account_name}</div>}
+          {order.payment_account_alias && <div className="font-bold">Alias: {order.payment_account_alias}</div>}
+          {order.payment_account_cbu && <div className="break-all text-[11px]">CBU/CVU: {order.payment_account_cbu}</div>}
+          <div className="font-bold text-base pt-1 tabular-nums">
+            {fmtMoney(Number(order.payment_account_amount) > 0 ? order.payment_account_amount : order.total)}
+          </div>
+          {order.payment_account_qr && (
+            <div className="pt-1">
+              <OfflineQrSvg value={order.payment_account_qr} size={148} />
+              <div>Escaneá para pagar</div>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="text-center mt-3 pt-2 border-t border-dashed border-neutral-800">
         <div>Unidades: {totalUnits} ({order.cooking || 'Horneadas'})</div>

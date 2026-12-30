@@ -7,7 +7,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..', '..');
 export const DEFAULT_DB_PATH = path.join(ROOT_DIR, 'data', 'stocksys.db');
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
+
+export function roundQty(n) {
+  return Math.round(Number(n || 0) * 1000) / 1000;
+}
 
 export function getSchemaVersion(db) {
   const row = db.prepare('PRAGMA user_version;').get();
@@ -330,6 +334,244 @@ export function migrate(db, dbPath = ':memory:') {
         `);
 
         db.exec('PRAGMA user_version = 2;');
+        version = 2;
+      });
+    } finally {
+      if (fkOn) db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  // Version 3: REAL quantities/stock, unit_type, remito metadata, payment_accounts, sales_channels, optional module flags
+  if (version < 3) {
+    if (!isMemory && hadData) {
+      createBackupSnapshot(db, path.join(path.dirname(dbPath), 'backups'), 'pre-migrate-v3', 10);
+    }
+
+    const prevFk = db.prepare('PRAGMA foreign_keys;').get();
+    const fkOn = prevFk ? Number(prevFk.foreign_keys) === 1 : true;
+    if (fkOn) db.exec('PRAGMA foreign_keys = OFF;');
+
+    try {
+      runInTransaction(db, () => {
+        // Rebuild products: stock, low_stock_threshold, target_stock -> REAL + unit_type
+        const prodCols = new Set(db.prepare('PRAGMA table_info(products)').all().map((c) => c.name));
+        db.exec(`
+          CREATE TABLE products_v3 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category_id INTEGER NOT NULL,
+            code TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            price INTEGER NOT NULL CHECK (price >= 0),
+            franchise_cost INTEGER NOT NULL DEFAULT 0,
+            target_stock REAL NOT NULL DEFAULT 0,
+            units_per_box INTEGER,
+            is_consignment INTEGER NOT NULL DEFAULT 1,
+            uses_freezer INTEGER NOT NULL DEFAULT 1,
+            barcode TEXT NOT NULL DEFAULT '',
+            unit_type TEXT NOT NULL DEFAULT 'unit' CHECK (unit_type IN ('unit', 'kg')),
+            stock REAL NOT NULL DEFAULT 0,
+            low_stock_threshold REAL NOT NULL DEFAULT 5,
+            track_stock INTEGER NOT NULL DEFAULT 1,
+            is_best_seller INTEGER NOT NULL DEFAULT 0,
+            aliases_json TEXT NOT NULL DEFAULT '[]',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            FOREIGN KEY (category_id) REFERENCES categories(id)
+          );
+        `);
+        db.exec(`
+          INSERT INTO products_v3 (
+            id, category_id, code, name, description, price, franchise_cost, target_stock,
+            units_per_box, is_consignment, uses_freezer, barcode, unit_type, stock,
+            low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active,
+            created_at, updated_at
+          )
+          SELECT
+            id, category_id, code, name, description, price,
+            ${prodCols.has('franchise_cost') ? 'franchise_cost' : '0'},
+            ${prodCols.has('target_stock') ? 'target_stock' : '0'},
+            ${prodCols.has('units_per_box') ? 'units_per_box' : 'NULL'},
+            ${prodCols.has('is_consignment') ? 'is_consignment' : '1'},
+            ${prodCols.has('uses_freezer') ? 'uses_freezer' : '1'},
+            ${prodCols.has('barcode') ? 'barcode' : "''"},
+            ${prodCols.has('unit_type') ? 'unit_type' : "'unit'"},
+            stock, low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active,
+            created_at, updated_at
+          FROM products;
+        `);
+        db.exec('DROP TABLE products;');
+        db.exec('ALTER TABLE products_v3 RENAME TO products;');
+        db.exec('CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);');
+
+        // Rebuild stock_movements: qty_delta, raw_qty, stock_after -> REAL + remito metadata
+        const smCols = new Set(db.prepare('PRAGMA table_info(stock_movements)').all().map((c) => c.name));
+        db.exec(`
+          CREATE TABLE stock_movements_v3 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            user_id INTEGER,
+            order_id INTEGER,
+            type TEXT NOT NULL CHECK (type IN ('in', 'sale', 'waste', 'adjustment', 'cancel_return')),
+            qty_delta REAL NOT NULL,
+            unit_mode TEXT NOT NULL DEFAULT 'unit' CHECK (unit_mode IN ('unit', 'dozen', 'box')),
+            raw_qty REAL NOT NULL DEFAULT 0,
+            units_per_box_used INTEGER NOT NULL DEFAULT 1,
+            remito_number TEXT NOT NULL DEFAULT '',
+            supplier TEXT NOT NULL DEFAULT '',
+            remito_date TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            stock_after REAL NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            FOREIGN KEY (product_id) REFERENCES products(id),
+            FOREIGN KEY (user_id) REFERENCES users(id)
+          );
+        `);
+        db.exec(`
+          INSERT INTO stock_movements_v3 (
+            id, product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty,
+            units_per_box_used, remito_number, supplier, remito_date, reason, note, stock_after, created_at
+          )
+          SELECT
+            id, product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty,
+            ${smCols.has('units_per_box_used') ? 'units_per_box_used' : '1'},
+            ${smCols.has('remito_number') ? 'remito_number' : "''"},
+            ${smCols.has('supplier') ? 'supplier' : "''"},
+            ${smCols.has('remito_date') ? 'remito_date' : "''"},
+            reason, note, stock_after, created_at
+          FROM stock_movements;
+        `);
+        db.exec('DROP TABLE stock_movements;');
+        db.exec('ALTER TABLE stock_movements_v3 RENAME TO stock_movements;');
+        db.exec('CREATE INDEX IF NOT EXISTS idx_stock_movements_product_date ON stock_movements(product_id, created_at);');
+
+        // Rebuild order_items: qty -> REAL + unit_type
+        const oiCols = new Set(db.prepare('PRAGMA table_info(order_items)').all().map((c) => c.name));
+        db.exec(`
+          CREATE TABLE order_items_v3 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            product_name TEXT NOT NULL,
+            product_code TEXT NOT NULL,
+            unit_price INTEGER NOT NULL,
+            unit_cost INTEGER NOT NULL DEFAULT 0,
+            qty REAL NOT NULL CHECK (qty > 0),
+            unit_type TEXT NOT NULL DEFAULT 'unit',
+            subtotal INTEGER NOT NULL,
+            FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE,
+            FOREIGN KEY (product_id) REFERENCES products(id)
+          );
+        `);
+        db.exec(`
+          INSERT INTO order_items_v3 (
+            id, order_id, product_id, product_name, product_code, unit_price, unit_cost, qty, unit_type, subtotal
+          )
+          SELECT
+            id, order_id, product_id, product_name, product_code, unit_price,
+            ${oiCols.has('unit_cost') ? 'unit_cost' : '0'},
+            qty,
+            ${oiCols.has('unit_type') ? 'unit_type' : "'unit'"},
+            subtotal
+          FROM order_items;
+        `);
+        db.exec('DROP TABLE order_items;');
+        db.exec('ALTER TABLE order_items_v3 RENAME TO order_items;');
+        db.exec('CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);');
+
+        // Rebuild box_template_items: qty -> REAL
+        db.exec(`
+          CREATE TABLE box_template_items_v3 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            template_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            qty REAL NOT NULL CHECK (qty > 0),
+            FOREIGN KEY (template_id) REFERENCES box_templates(id) ON DELETE CASCADE,
+            FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+          );
+        `);
+        db.exec(`
+          INSERT INTO box_template_items_v3 (id, template_id, product_id, qty)
+          SELECT id, template_id, product_id, qty FROM box_template_items;
+        `);
+        db.exec('DROP TABLE box_template_items;');
+        db.exec('ALTER TABLE box_template_items_v3 RENAME TO box_template_items;');
+        db.exec('CREATE INDEX IF NOT EXISTS idx_box_template_items_tpl ON box_template_items(template_id);');
+
+        // Multi-account transfer table (free mode now, provider/config_json prepared for future MP)
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS payment_accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            alias TEXT NOT NULL DEFAULT '',
+            cbu TEXT NOT NULL DEFAULT '',
+            monthly_limit INTEGER NOT NULL DEFAULT 0,
+            static_qr TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL DEFAULT 'manual_transfer' CHECK (provider IN ('manual_transfer', 'mercadopago')),
+            config_json TEXT NOT NULL DEFAULT '{}',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+          );
+        `);
+
+        // Sales channels table
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS sales_channels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            adjustment_percent REAL NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+          );
+        `);
+
+        // Orders: payment account snapshot + sales channel snapshot
+        const ordCols = new Set(db.prepare('PRAGMA table_info(orders)').all().map((c) => c.name));
+        const ordAdditions = [
+          ['payment_account_id', 'INTEGER'],
+          ['payment_account_name', "TEXT NOT NULL DEFAULT ''"],
+          ['payment_account_alias', "TEXT NOT NULL DEFAULT ''"],
+          ['payment_account_cbu', "TEXT NOT NULL DEFAULT ''"],
+          ['payment_account_qr', "TEXT NOT NULL DEFAULT ''"],
+          ['payment_account_amount', 'INTEGER NOT NULL DEFAULT 0'],
+          ['channel_id', 'INTEGER'],
+          ['channel_name', "TEXT NOT NULL DEFAULT 'Mostrador'"],
+          ['channel_adjustment_percent', 'REAL NOT NULL DEFAULT 0'],
+          ['channel_adjustment_amount', 'INTEGER NOT NULL DEFAULT 0']
+        ];
+        for (const [col, def] of ordAdditions) {
+          if (!ordCols.has(col)) {
+            db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def};`);
+          }
+        }
+        db.exec('CREATE INDEX IF NOT EXISTS idx_orders_payment_account ON orders(payment_account_id, created_at);');
+
+        // Enable allowNegativeStock: true on existing DBs and default the 4 new optional modules to false
+        const posRow = db.prepare("SELECT value_json FROM settings WHERE key = 'pos'").get();
+        if (posRow) {
+          try {
+            const posCfg = JSON.parse(posRow.value_json || '{}');
+            const updatedPos = {
+              ...posCfg,
+              allowNegativeStock: true,
+              enableMultiAccounts: posCfg.enableMultiAccounts === true ? true : false,
+              enableBarcodeScanner: posCfg.enableBarcodeScanner === true ? true : false,
+              enableSalesChannels: posCfg.enableSalesChannels === true ? true : false,
+              enableDecimalQty: posCfg.enableDecimalQty === true ? true : false
+            };
+            db.prepare("UPDATE settings SET value_json = ?, updated_at = datetime('now', 'localtime') WHERE key = 'pos'")
+              .run(JSON.stringify(updatedPos));
+          } catch {
+            // Keep existing value if unparseable
+          }
+        }
+
+        db.exec('PRAGMA user_version = 3;');
       });
     } finally {
       if (fkOn) db.exec('PRAGMA foreign_keys = ON;');

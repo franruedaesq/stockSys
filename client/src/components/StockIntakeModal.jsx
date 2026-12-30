@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Barcode, Copy, FileText, Package, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
+import { roundQty, todayISO } from '../lib/format.js';
 import { getCmdMatches, normalizeStr } from '../lib/smartMatch.js';
+import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal } from './ui.jsx';
 
@@ -24,22 +26,28 @@ function parseQuickIntake(raw) {
 }
 
 function calcUnits(row) {
-  const q = Math.max(0, Math.floor(Number(row.qty) || 0));
-  if (row.unitMode === 'box') return q * Math.max(1, Math.floor(Number(row.unitsPerBox) || 48));
-  if (row.unitMode === 'dozen') return q * 12;
+  const q = Math.max(0, roundQty(row.qty));
+  if (row.unitMode === 'box') return roundQty(Math.floor(q) * Math.max(1, Math.floor(Number(row.unitsPerBox) || 48)));
+  if (row.unitMode === 'dozen') return roundQty(Math.floor(q) * 12);
   return q;
 }
 
 export default function StockIntakeModal({ open, onClose, products = [], boxTemplates = [], preselectProduct = null, onSaved }) {
+  const { settings } = useSettings();
+  const barcodeEnabled = Boolean(settings?.pos?.enableBarcodeScanner);
   const { showToast } = useToast();
   const [sourceTab, setSourceTab] = useState('quick'); // 'quick' | 'templates' | 'import' | 'ai'
   const [barcodeMode, setBarcodeMode] = useState(false);
+  const [scanUnitMode, setScanUnitMode] = useState('box'); // 'box' | 'unit'
   const [quickText, setQuickText] = useState('');
   const [defaultUnitMode, setDefaultUnitMode] = useState('box');
   const [draft, setDraft] = useState([]);
   const [pasteText, setPasteText] = useState('');
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [remitoNumber, setRemitoNumber] = useState('');
+  const [supplier, setSupplier] = useState('');
+  const [remitoDate, setRemitoDate] = useState(todayISO());
   const [reason, setReason] = useState('Remito / Ingreso');
   const [note, setNote] = useState('');
   const quickRef = useRef(null);
@@ -66,6 +74,10 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
     );
     setQuickText('');
     setPasteText('');
+    setBarcodeMode(false);
+    setRemitoNumber('');
+    setSupplier('');
+    setRemitoDate(todayISO());
     setReason('Remito / Ingreso');
     setNote('');
     setSourceTab('quick');
@@ -88,7 +100,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
         {
           uid: uidRef.current++,
           productId: product ? product.id : null,
-          qty: Math.max(0, Math.floor(Number(qty) || 0)),
+          qty: Math.max(0, roundQty(qty)),
           unitMode: unitMode || 'box',
           unitsPerBox: upb,
           confidence: meta.confidence || (product ? 'high' : 'unmatched'),
@@ -105,13 +117,13 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
     const raw = quickText.trim();
     if (!raw) return;
 
-    // Barcode mode: match exact barcode first
-    if (barcodeMode) {
+    // Barcode mode: match exact barcode first (only when module enabled)
+    if (barcodeEnabled && barcodeMode) {
       const found = products.find((p) => p.barcode && p.barcode.trim() === raw);
       if (found) {
-        addOrBumpDraft(found, 1, defaultUnitMode, found.effectiveUnitsPerBox, { mergeIfSame: true });
+        addOrBumpDraft(found, 1, scanUnitMode, found.effectiveUnitsPerBox, { mergeIfSame: true });
         setQuickText('');
-        showToast(`+1 ${defaultUnitMode === 'box' ? 'caja' : defaultUnitMode === 'dozen' ? 'doc' : 'u.'} ${found.name}`, { type: 'success', duration: 1500 });
+        showToast(`+1 ${scanUnitMode === 'box' ? 'caja' : 'u.'} ${found.name}`, { type: 'success', duration: 1500 });
         return;
       }
       showToast(`Código de barras no encontrado: ${raw}`, { type: 'warning' });
@@ -122,12 +134,13 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
     // Quick keyboard syntax: "2c cri", "1c po", "3d hu"
     const parsed = parseQuickIntake(raw);
     if (!parsed) {
-      // Try exact barcode even if toggle is off
-      const byBc = products.find((p) => p.barcode && p.barcode.trim() === raw);
-      if (byBc) {
-        addOrBumpDraft(byBc, 1, defaultUnitMode, byBc.effectiveUnitsPerBox, { mergeIfSame: true });
-        setQuickText('');
-        return;
+      if (barcodeEnabled) {
+        const byBc = products.find((p) => p.barcode && p.barcode.trim() === raw);
+        if (byBc) {
+          addOrBumpDraft(byBc, 1, scanUnitMode, byBc.effectiveUnitsPerBox, { mergeIfSame: true });
+          setQuickText('');
+          return;
+        }
       }
       showToast('Usá ej: 2c cri · 3d hu · 10u po', { type: 'warning' });
       return;
@@ -230,7 +243,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
     }));
   }
 
-  const totalUnits = useMemo(() => draft.reduce((acc, r) => acc + (r.productId ? calcUnits(r) : 0), 0), [draft]);
+  const totalUnits = useMemo(() => roundQty(draft.reduce((acc, r) => acc + (r.productId ? calcUnits(r) : 0), 0)), [draft]);
   const reviewCount = useMemo(() => draft.filter((r) => r.confidence !== 'high' || !r.productId).length, [draft]);
   const validRows = useMemo(() => draft.filter((r) => Number(r.productId) > 0 && Number(r.qty) > 0), [draft]);
 
@@ -244,14 +257,21 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
       await apiFetch('/api/stock/in', {
         method: 'POST',
         body: {
+          remitoNumber: remitoNumber.trim(),
+          supplier: supplier.trim(),
+          remitoDate,
           reason,
           note,
-          items: validRows.map((r) => ({
-            productId: Number(r.productId),
-            qty: Math.floor(Number(r.qty)),
-            unitMode: r.unitMode,
-            unitsPerBox: r.unitMode === 'box' ? Math.max(1, Math.floor(Number(r.unitsPerBox) || 48)) : undefined
-          }))
+          items: validRows.map((r) => {
+            const p = prodById[Number(r.productId)];
+            const isKgUnit = p?.unitType === 'kg' && r.unitMode === 'unit';
+            return {
+              productId: Number(r.productId),
+              qty: isKgUnit ? roundQty(r.qty) : Math.floor(Number(r.qty)),
+              unitMode: r.unitMode,
+              unitsPerBox: r.unitMode === 'box' ? Math.max(1, Math.floor(Number(r.unitsPerBox) || 48)) : undefined
+            };
+          })
         }
       });
       showToast(`Ingreso confirmado (+${totalUnits} u.)`, { type: 'success' });
@@ -277,7 +297,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1 bg-[#F5F2EC] p-0.5 rounded-xl">
             {[
-              { id: 'quick', label: 'Teclado / Escáner', icon: Barcode },
+              { id: 'quick', label: barcodeEnabled ? 'Teclado / Escáner' : 'Teclado rápido', icon: Barcode },
               { id: 'templates', label: `Cajas surtidas (${boxTemplates.length})`, icon: Package },
               { id: 'import', label: 'PDF / CSV', icon: Upload },
               { id: 'ai', label: 'Borrador IA', icon: Sparkles }
@@ -322,18 +342,40 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
               placeholder={barcodeMode ? 'Escaneá código de barras + Enter...' : 'Ej: 2c cri · 1c po · 3d hu · Enter'}
               className="flex-1 min-w-[200px] h-9 px-3 rounded-lg border border-[#D6CFC5] bg-white font-medium focus:outline-none focus:border-[#D95D39]"
             />
-            <button
-              type="button"
-              onClick={() => {
-                setBarcodeMode((v) => !v);
-                quickRef.current?.focus();
-              }}
-              className={`h-9 px-3 rounded-lg border inline-flex items-center gap-1.5 font-medium cursor-pointer ${
-                barcodeMode ? 'bg-[#292524] text-white border-[#292524]' : 'bg-white border-[#E4DDD3] text-[#57534E]'
-              }`}
-            >
-              <Barcode className="w-3.5 h-3.5" /> Lector USB
-            </button>
+            {barcodeEnabled && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBarcodeMode((v) => !v);
+                    quickRef.current?.focus();
+                  }}
+                  className={`h-9 px-3 rounded-lg border inline-flex items-center gap-1.5 font-medium cursor-pointer ${
+                    barcodeMode ? 'bg-[#292524] text-white border-[#292524]' : 'bg-white border-[#E4DDD3] text-[#57534E]'
+                  }`}
+                >
+                  <Barcode className="w-3.5 h-3.5" /> Lector USB
+                </button>
+                {barcodeMode && (
+                  <div className="inline-flex bg-white border border-[#E4DDD3] rounded-lg p-0.5 h-9 items-center">
+                    <button
+                      type="button"
+                      onClick={() => setScanUnitMode('box')}
+                      className={`px-2 py-1 rounded-md font-medium cursor-pointer ${scanUnitMode === 'box' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
+                    >
+                      +1 caja
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setScanUnitMode('unit')}
+                      className={`px-2 py-1 rounded-md font-medium cursor-pointer ${scanUnitMode === 'unit' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
+                    >
+                      +1 u.
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -507,11 +549,33 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
           )}
         </div>
 
-        {/* Reason & Note */}
+        {/* Remito metadata + Reason & Note */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <input
+            type="text"
+            placeholder="N° remito (opc. ej: R-0042)"
+            value={remitoNumber}
+            onChange={(e) => setRemitoNumber(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
+          />
+          <input
+            type="text"
+            placeholder="Proveedor / origen (opc.)"
+            value={supplier}
+            onChange={(e) => setSupplier(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
+          />
+          <input
+            type="date"
+            value={remitoDate}
+            onChange={(e) => setRemitoDate(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
+          />
+        </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <input
             type="text"
-            placeholder="Motivo (ej: Remito #452)"
+            placeholder="Motivo (ej: Remito / Ingreso)"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"

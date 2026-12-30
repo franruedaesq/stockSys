@@ -103,4 +103,16 @@
   #printable-receipt::after {
     display: none !important;
   }
+  #printable-report,
+  #printable-report * {
+    visibility: visible;
+  }
+  #printable-report {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 8mm !important;
+    background: #ffffff !important;
+  }
 }

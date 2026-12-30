@@ -23,8 +23,12 @@ export const DEFAULT_POS_SETTINGS = {
   confirmHighQtyEnabled: true,
   confirmHighQtyThreshold: 12,
   consignmentMode: true,
-  allowNegativeStock: false,
-  blindCashClose: false
+  allowNegativeStock: true,
+  blindCashClose: false,
+  enableMultiAccounts: false,
+  enableBarcodeScanner: false,
+  enableSalesChannels: false,
+  enableDecimalQty: false
 };
 
 export const DEFAULT_PRINTER_SETTINGS = {
@@ -182,6 +186,15 @@ export function seedDatabase(db) {
           }
         }
       }
+    }
+
+    // Default sales channels (idempotent for both fresh and migrated v2->v3 databases)
+    const channelCount = db.prepare('SELECT COUNT(*) AS c FROM sales_channels').get().c;
+    if (channelCount === 0) {
+      const insChannel = db.prepare('INSERT INTO sales_channels (name, adjustment_percent, sort_order, active) VALUES (?, ?, ?, 1)');
+      insChannel.run('Mostrador', 0, 1);
+      insChannel.run('WhatsApp', 0, 2);
+      insChannel.run('PedidosYa', 0, 3);
     }
 
     if (!getSetting(db, 'shop')) setSetting(db, 'shop', DEFAULT_SHOP_SETTINGS);

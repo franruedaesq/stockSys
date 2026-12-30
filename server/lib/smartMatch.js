@@ -6,30 +6,57 @@ export function normalizeStr(s) {
     .trim();
 }
 
-export function parseCommand(raw) {
+function roundQty(n) {
+  return Math.round(Number(n || 0) * 1000) / 1000;
+}
+
+export function parseCommand(raw, { allowDecimals = false } = {}) {
   const text = normalizeStr(raw);
-  if (!text) return { qty: 1, query: '', valid: false, pendingQty: false };
+  if (!text) return { qty: 1, query: '', valid: false, pendingQty: false, isDecimal: false };
 
-  // Only digits (e.g. "4", "12") or leading minus "-" while typing quantity
-  if (text === '-' || /^-?\d+$/.test(text)) {
-    const qty = text === '-' ? -1 : parseInt(text, 10);
-    return { qty, query: '', valid: false, pendingQty: true };
-  }
+  if (allowDecimals) {
+    // Pending decimal number: "0.", "0,", "1.2", "-0.5"
+    if (text === '-' || /^-?\d+(?:[.,]\d*)?$/.test(text)) {
+      const normalized = text.replace(',', '.');
+      const qty = text === '-' || text.endsWith('.') ? (parseFloat(normalized) || 0) : roundQty(parseFloat(normalized));
+      return { qty, query: '', valid: false, pendingQty: true, isDecimal: text.includes('.') || text.includes(',') };
+    }
 
-  // "3 cri", "-1 cri", "3cri"
-  let m = text.match(/^(-?\d+)\s*([a-z][a-z0-9\s]*)$/);
-  if (m) {
-    return { qty: parseInt(m[1], 10), query: m[2].trim(), valid: true, pendingQty: false };
-  }
+    // "0.5 cri", "0,75 cri", "3cri", "-0.25 cri"
+    let md = text.match(/^(-?\d+(?:[.,]\d+)?)\s*([a-z][a-z0-9\s]*)$/);
+    if (md) {
+      const qty = roundQty(parseFloat(md[1].replace(',', '.')));
+      return { qty, query: md[2].trim(), valid: true, pendingQty: false, isDecimal: !Number.isInteger(qty) };
+    }
 
-  // "cri 3", "ar -1"
-  m = text.match(/^([a-z][a-z0-9\s]*?)\s+(-?\d+)$/);
-  if (m) {
-    return { qty: parseInt(m[2], 10), query: m[1].trim(), valid: true, pendingQty: false };
+    // "cri 0.5", "cri 1,25"
+    md = text.match(/^([a-z][a-z0-9\s]*?)\s+(-?\d+(?:[.,]\d+)?)$/);
+    if (md) {
+      const qty = roundQty(parseFloat(md[2].replace(',', '.')));
+      return { qty, query: md[1].trim(), valid: true, pendingQty: false, isDecimal: !Number.isInteger(qty) };
+    }
+  } else {
+    // Only digits (e.g. "4", "12") or leading minus "-" while typing quantity
+    if (text === '-' || /^-?\d+$/.test(text)) {
+      const qty = text === '-' ? -1 : parseInt(text, 10);
+      return { qty, query: '', valid: false, pendingQty: true, isDecimal: false };
+    }
+
+    // "3 cri", "-1 cri", "3cri"
+    let m = text.match(/^(-?\d+)\s*([a-z][a-z0-9\s]*)$/);
+    if (m) {
+      return { qty: parseInt(m[1], 10), query: m[2].trim(), valid: true, pendingQty: false, isDecimal: false };
+    }
+
+    // "cri 3", "ar -1"
+    m = text.match(/^([a-z][a-z0-9\s]*?)\s+(-?\d+)$/);
+    if (m) {
+      return { qty: parseInt(m[2], 10), query: m[1].trim(), valid: true, pendingQty: false, isDecimal: false };
+    }
   }
 
   // Only letters -> default qty 1
-  return { qty: 1, query: text, valid: true, pendingQty: false };
+  return { qty: 1, query: text, valid: true, pendingQty: false, isDecimal: false };
 }
 
 export function subsequenceInfo(query, target) {

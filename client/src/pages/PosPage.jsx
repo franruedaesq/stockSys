@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Flame, HelpCircle, Plus, RotateCcw, Settings, Trash2, Wallet } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
-import { fmtMoney, minutesSince } from '../lib/format.js';
+import { fmtMoney, fmtQty, fmtShortMoney, minutesSince, roundQty } from '../lib/format.js';
 import {
   getCmdMatches,
   needsHighQtyConfirm,
@@ -41,6 +41,10 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   const [categories, setCategories] = useState([]);
   const [cashSession, setCashSession] = useState(null);
   const [promos, setPromos] = useState([]);
+  const [paymentAccounts, setPaymentAccounts] = useState([]);
+  const [selectedAccountId, setSelectedAccountId] = useState(null);
+  const [salesChannels, setSalesChannels] = useState([]);
+  const [selectedChannelId, setSelectedChannelId] = useState(null);
   const [loading, setLoading] = useState(true);
 
   const [cart, setCart] = useState({});
@@ -76,24 +80,38 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   const [receiptData, setReceiptData] = useState(null);
   const flashTimer = useRef(null);
 
+  const multiAccountsEnabled = Boolean(posCfg.enableMultiAccounts);
+  const barcodeEnabled = Boolean(posCfg.enableBarcodeScanner);
+  const channelsEnabled = Boolean(posCfg.enableSalesChannels);
+  const decimalEnabled = Boolean(posCfg.enableDecimalQty);
+
   const loadPosData = useCallback(async () => {
     try {
-      const [prods, cats, cash, promoList] = await Promise.all([
+      const reqs = [
         apiFetch('/api/products'),
         apiFetch('/api/categories'),
         apiFetch('/api/cash/current'),
         apiFetch('/api/promos')
-      ]);
+      ];
+      if (multiAccountsEnabled) reqs.push(apiFetch('/api/payment-accounts'));
+      if (channelsEnabled) reqs.push(apiFetch('/api/sales-channels'));
+      const results = await Promise.all(reqs);
+      const [prods, cats, cash, promoList] = results;
+      let idx = 4;
       setProducts(prods);
       setCategories(cats);
       setCashSession(cash.session);
       setPromos(promoList.filter((p) => p.active));
+      if (multiAccountsEnabled) setPaymentAccounts(results[idx++] || []);
+      else setPaymentAccounts([]);
+      if (channelsEnabled) setSalesChannels(results[idx++] || []);
+      else setSalesChannels([]);
     } catch (err) {
       showToast(err.message, { type: 'error' });
     } finally {
       setLoading(false);
     }
-  }, [showToast]);
+  }, [showToast, multiAccountsEnabled, channelsEnabled]);
 
   useEffect(() => {
     loadPosData();
@@ -129,18 +147,39 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     [products]
   );
 
+  // Resolve default payment account (auto-select first not reaching monthly cap)
+  const resolvedAccountId = useMemo(() => {
+    if (!multiAccountsEnabled || paymentAccounts.length === 0) return null;
+    if (selectedAccountId && paymentAccounts.some((a) => a.id === selectedAccountId)) {
+      return selectedAccountId;
+    }
+    const available = paymentAccounts.find((a) => !a.limitReached) || paymentAccounts[0];
+    return available ? available.id : null;
+  }, [multiAccountsEnabled, paymentAccounts, selectedAccountId]);
+
+  // Resolve active sales channel
+  const activeChannel = useMemo(() => {
+    if (!channelsEnabled || salesChannels.length === 0) return null;
+    if (selectedChannelId) {
+      const found = salesChannels.find((c) => c.id === selectedChannelId);
+      if (found) return found;
+    }
+    return salesChannels.find((c) => c.name.toLowerCase() === 'mostrador') || salesChannels[0];
+  }, [channelsEnabled, salesChannels, selectedChannelId]);
+
   const cartItems = useMemo(() => {
     return Object.entries(cart)
       .map(([idStr, qty]) => {
         const p = productMap[Number(idStr)];
-        if (!p || !qty || qty <= 0) return null;
-        return { product: p, qty, subtotal: p.price * qty };
+        const q = roundQty(qty);
+        if (!p || !q || q <= 0) return null;
+        return { product: p, qty: q, subtotal: Math.round(p.price * q) };
       })
       .filter(Boolean);
   }, [cart, productMap]);
 
-  const { units, varieties, subtotal, discount, total } = useMemo(() => {
-    const u = cartItems.reduce((a, i) => a + i.qty, 0);
+  const { units, varieties, subtotal, discount, channelAdj, total } = useMemo(() => {
+    const u = roundQty(cartItems.reduce((a, i) => a + i.qty, 0));
     const sub = cartItems.reduce((a, i) => a + i.subtotal, 0);
     let bestDisc = 0;
     for (const rule of promos) {
@@ -159,14 +198,19 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       }
       if (d > bestDisc) bestDisc = d;
     }
+    const disc = Math.min(sub, bestDisc);
+    const base = Math.max(0, sub - disc);
+    const adjPct = activeChannel ? Number(activeChannel.adjustmentPercent || 0) : 0;
+    const cAdj = channelsEnabled ? Math.round(base * (adjPct / 100)) : 0;
     return {
       units: u,
       varieties: cartItems.length,
       subtotal: sub,
-      discount: Math.min(sub, bestDisc),
-      total: Math.max(0, sub - Math.min(sub, bestDisc))
+      discount: disc,
+      channelAdj: cAdj,
+      total: Math.max(0, base + cAdj)
     };
-  }, [cartItems, promos]);
+  }, [cartItems, promos, activeChannel, channelsEnabled]);
 
   const triggerFlash = useCallback((id) => {
     setLastChangedId(id);
@@ -184,16 +228,23 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       return { ok: false, applied: 0 };
     }
 
-    const current = cart[id] || 0;
-    let next = forceDelta ? current + qty : qty;
+    const isKg = decimalEnabled && p.unitType === 'kg';
+    const cleanQty = isKg ? roundQty(qty) : Math.floor(Number(qty));
+    if (!isKg && !Number.isInteger(roundQty(qty))) {
+      showToast(`${p.name} se vende por unidad entera`, { type: 'warning' });
+      return { ok: false, applied: 0 };
+    }
+
+    const current = roundQty(cart[id] || 0);
+    let next = roundQty(forceDelta ? current + cleanQty : cleanQty);
     if (next <= 0) next = 0;
     if (p.trackStock && !allowNeg && next > p.stock) {
-      next = p.stock;
-      showToast(`Solo hay ${p.stock} u. de ${p.name}`, { type: 'warning' });
+      next = roundQty(p.stock);
+      showToast(`Solo hay ${fmtQty(p.stock, p.unitType, { withUnit: true })} de ${p.name}`, { type: 'warning' });
     } else if (p.trackStock && allowNeg && next > p.stock) {
-      showToast(`${p.name} quedará con stock negativo (${p.stock - next})`, { type: 'warning', duration: 2400 });
+      showToast(`${p.name} quedará con stock negativo (${fmtQty(roundQty(p.stock - next))})`, { type: 'warning', duration: 2400 });
     }
-    const delta = next - current;
+    const delta = roundQty(next - current);
 
     setCart((prev) => {
       const copy = { ...prev };
@@ -217,11 +268,16 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     }
 
     return { ok: true, applied: delta };
-  }, [productMap, cart, allowNeg, showToast, triggerFlash]);
+  }, [productMap, cart, allowNeg, decimalEnabled, showToast, triggerFlash]);
 
   const requestOrApplyQty = useCallback((req) => {
     const p = productMap[req.id];
     if (!p) return;
+    const isKg = decimalEnabled && p.unitType === 'kg';
+    if (!isKg && !Number.isInteger(roundQty(req.qty))) {
+      showToast(`${p.name} se vende por unidad entera`, { type: 'warning' });
+      return;
+    }
     if (p.trackStock && !allowNeg && p.stock <= 0) {
       showToast(`${p.name} está sin stock`, { type: 'warning' });
       return;
@@ -231,25 +287,25 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       return;
     }
     applyQtyChange(req.id, req.qty, req);
-  }, [productMap, posCfg, allowNeg, applyQtyChange, showToast]);
+  }, [productMap, posCfg, allowNeg, decimalEnabled, applyQtyChange, showToast]);
 
   const undoLastCmd = useCallback(() => {
     if (cmdHistory.length === 0) return false;
     const latest = cmdHistory[0];
     setCart((prev) => {
-      const next = (prev[latest.id] || 0) - latest.delta;
+      const next = roundQty((prev[latest.id] || 0) - latest.delta);
       const copy = { ...prev };
       if (next <= 0) delete copy[latest.id];
       else copy[latest.id] = next;
       return copy;
     });
     setCmdHistory((prev) => prev.slice(1));
-    showToast(`Deshecho: ${latest.delta > 0 ? '+' : ''}${latest.delta}× ${latest.name}`);
+    showToast(`Deshecho: ${latest.delta > 0 ? '+' : ''}${fmtQty(latest.delta)}× ${latest.name}`);
     return true;
   }, [cmdHistory, showToast]);
 
   // Parsed keyboard command + matches
-  const parsedCmd = useMemo(() => parseCommand(cmdText), [cmdText]);
+  const parsedCmd = useMemo(() => parseCommand(cmdText, { allowDecimals: decimalEnabled }), [cmdText, decimalEnabled]);
   const cmdMatches = useMemo(() => getCmdMatches(parsedCmd.query, products), [parsedCmd.query, products]);
   const showDropdown = cmdFocused && (parsedCmd.pendingQty || Boolean(parsedCmd.valid && parsedCmd.query));
 
@@ -275,6 +331,15 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       }
     } else if (e.key === 'Enter') {
       e.preventDefault();
+      const rawTrim = cmdText.trim();
+      // Barcode scanner USB exact match (only when module enabled; zero extra UI)
+      if (barcodeEnabled && rawTrim) {
+        const byBarcode = products.find((p) => p.barcode && p.barcode.trim() === rawTrim);
+        if (byBarcode) {
+          requestOrApplyQty({ id: byBarcode.id, qty: 1, forceDelta: true, source: 'keyboard', refocusCmd: true });
+          return;
+        }
+      }
       if (parsedCmd.pendingQty) {
         return;
       }
@@ -295,9 +360,11 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   function submitCardInput(productId) {
     const el = cardInputRefs.current[productId];
     if (!el) return;
-    const raw = el.value.trim();
+    const raw = el.value.trim().replace(',', '.');
     if (!raw) return;
-    const parsed = Math.floor(Number(raw));
+    const p = productMap[productId];
+    const isKg = decimalEnabled && p?.unitType === 'kg';
+    const parsed = isKg ? roundQty(raw) : Math.floor(Number(raw));
     if (!Number.isFinite(parsed) || parsed <= 0) {
       el.value = '';
       return;
@@ -312,11 +379,13 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   }
 
   function commitInlineQty(productId) {
-    const raw = editingQtyVal.trim();
+    const raw = editingQtyVal.trim().replace(',', '.');
     setEditingQtyId(null);
     setEditingQtyVal('');
     if (raw === '') return;
-    const parsed = Math.floor(Number(raw));
+    const p = productMap[productId];
+    const isKg = decimalEnabled && p?.unitType === 'kg';
+    const parsed = isKg ? roundQty(raw) : Math.floor(Number(raw));
     if (!Number.isFinite(parsed) || parsed < 0) return;
     requestOrApplyQty({ id: productId, qty: parsed, forceDelta: false, source: 'cards' });
   }
@@ -330,6 +399,8 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     setPaymentMethod('Efectivo');
     setCashPaid('');
     setMixedPay({ Efectivo: '', 'Transferencia / QR': '', Tarjeta: '' });
+    setSelectedAccountId(null);
+    setSelectedChannelId(null);
     setCmdHistory([]);
     if (cardFilter === 'Seleccionados') setCardFilter('Todas');
   }, [cardFilter]);
@@ -369,6 +440,8 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
           note,
           paymentMethod,
           paymentBreakdown: paymentMethod === 'Mixto' ? breakdown : {},
+          paymentAccountId: multiAccountsEnabled ? resolvedAccountId : null,
+          channelId: channelsEnabled && activeChannel ? activeChannel.id : null,
           cashPaid: paymentMethod === 'Efectivo' ? (cashNum || total) : 0
         }
       });
@@ -419,7 +492,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     } finally {
       setSubmitting(false);
     }
-  }, [units, submitting, pendingHighQty, receiptData, hasCashShortfall, mixedInvalid, mixedSum, total, cashNum, cartItems, mixedPay, cooking, customerName, note, paymentMethod, settings.printer, clearCart, loadPosData, onRefreshOven, showToast, posCfg.showKeyboardBlock]);
+  }, [units, submitting, pendingHighQty, receiptData, hasCashShortfall, mixedInvalid, mixedSum, total, cashNum, cartItems, mixedPay, cooking, customerName, note, paymentMethod, multiAccountsEnabled, resolvedAccountId, channelsEnabled, activeChannel, settings.printer, clearCart, loadPosData, onRefreshOven, showToast, posCfg.showKeyboardBlock]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -828,6 +901,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                               <div className="flex items-center justify-between gap-1 min-w-0">
                                 <div className="font-medium text-[13px] text-[#1C1917] leading-tight truncate">
                                   {p.name}
+                                  {decimalEnabled && p.unitType === 'kg' && <span className="ml-1 text-[10px] font-semibold text-[#0369A1]">kg</span>}
                                   {p.isBestSeller && <span className="text-[#D97706] text-[10px] ml-1">★</span>}
                                 </div>
                                 {qty > 0 && cardMode === 'input' && (
@@ -872,6 +946,8 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                                       <input
                                         type="number"
                                         min="0"
+                                        step={decimalEnabled && p.unitType === 'kg' ? '0.05' : '1'}
+                                        inputMode={decimalEnabled && p.unitType === 'kg' ? 'decimal' : 'numeric'}
                                         autoFocus
                                         value={editingQtyVal}
                                         onChange={(e) => setEditingQtyVal(e.target.value)}
@@ -917,6 +993,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                                 <div className="min-w-0">
                                   <div className="font-medium text-sm text-[#1C1917] leading-snug truncate">
                                     {p.name}
+                                    {decimalEnabled && p.unitType === 'kg' && <span className="ml-1 text-xs font-semibold text-[#0369A1]">kg</span>}
                                     {p.isBestSeller && <span className="text-[#D97706] text-xs ml-1">★</span>}
                                   </div>
                                   <div className="flex items-center gap-2 mt-0.5 text-xs tabular-nums">
@@ -961,6 +1038,8 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                                     <input
                                       type="number"
                                       min="0"
+                                      step={decimalEnabled && p.unitType === 'kg' ? '0.05' : '1'}
+                                      inputMode={decimalEnabled && p.unitType === 'kg' ? 'decimal' : 'numeric'}
                                       autoFocus
                                       value={editingQtyVal}
                                       onChange={(e) => setEditingQtyVal(e.target.value)}
@@ -1006,9 +1085,11 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                               <input
                                 ref={(el) => { cardInputRefs.current[p.id] = el; }}
                                 type="number"
-                                min="1"
+                                min={decimalEnabled && p.unitType === 'kg' ? '0.05' : '1'}
+                                step={decimalEnabled && p.unitType === 'kg' ? '0.05' : '1'}
+                                inputMode={decimalEnabled && p.unitType === 'kg' ? 'decimal' : 'numeric'}
                                 disabled={isOut}
-                                placeholder={isOut ? '—' : 'Cant.'}
+                                placeholder={isOut ? '—' : decimalEnabled && p.unitType === 'kg' ? 'Kg' : 'Cant.'}
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') {
                                     e.preventDefault();
@@ -1185,15 +1266,17 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                 <div className="flex items-center gap-0.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => applyQtyChange(p.id, -1, { forceDelta: true, source: 'cards' })}
+                    onClick={() => applyQtyChange(p.id, decimalEnabled && p.unitType === 'kg' ? -0.5 : -1, { forceDelta: true, source: 'cards' })}
                     className="w-6 h-6 rounded border border-[#E4DDD3] bg-white hover:border-[#D95D39] text-xs leading-none cursor-pointer"
                   >
                     −
                   </button>
-                  <span className="w-6 text-center font-semibold tabular-nums">{qty}</span>
+                  <span className="min-w-6 px-1 text-center font-semibold tabular-nums">
+                    {fmtQty(qty, p.unitType, { withUnit: decimalEnabled && p.unitType === 'kg' })}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' })}
+                    onClick={() => requestOrApplyQty({ id: p.id, qty: decimalEnabled && p.unitType === 'kg' ? 0.5 : 1, forceDelta: true, source: 'cards' })}
                     className="w-6 h-6 rounded border border-[#E4DDD3] bg-white hover:border-[#D95D39] text-xs leading-none cursor-pointer"
                   >
                     +
@@ -1265,11 +1348,45 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
-          {/* Promo line only if discount applies */}
-          {discount > 0 && (
-            <div className="flex justify-between text-xs text-[#15803D] px-0.5 tabular-nums">
-              <span>Subtotal {fmtMoney(subtotal)}</span>
-              <span className="font-medium">Promo −{fmtMoney(discount)}</span>
+          {/* Optional Sales Channels selector (HIDDEN when OFF or < 2 active channels) */}
+          {channelsEnabled && salesChannels.length >= 2 && (
+            <div className="flex flex-wrap gap-1 text-[11px]">
+              {salesChannels.map((ch) => {
+                const isSel = activeChannel?.id === ch.id;
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => setSelectedChannelId(ch.id)}
+                    className={`flex-1 min-w-[70px] py-1 px-1.5 rounded-lg border transition cursor-pointer truncate ${
+                      isSel
+                        ? 'bg-[#292524] text-white border-[#292524] font-semibold'
+                        : 'bg-[#FAF8F5] text-[#57534E] border-[#E8E2D9] hover:border-[#C9C1B6]'
+                    }`}
+                  >
+                    {ch.name}
+                    {ch.adjustmentPercent !== 0 && ` (${ch.adjustmentPercent > 0 ? '+' : ''}${ch.adjustmentPercent}%)`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Promo / Channel adjustment line only if applies */}
+          {(discount > 0 || channelAdj !== 0) && (
+            <div className="space-y-0.5 text-xs px-0.5 tabular-nums">
+              {discount > 0 && (
+                <div className="flex justify-between text-[#15803D]">
+                  <span>Subtotal {fmtMoney(subtotal)}</span>
+                  <span className="font-medium">Promo −{fmtMoney(discount)}</span>
+                </div>
+              )}
+              {channelAdj !== 0 && (
+                <div className={`flex justify-between ${channelAdj > 0 ? 'text-[#B45309]' : 'text-[#15803D]'}`}>
+                  <span>{activeChannel?.name} ({activeChannel?.adjustmentPercent > 0 ? '+' : ''}{activeChannel?.adjustmentPercent}%)</span>
+                  <span className="font-medium">{channelAdj > 0 ? `+${fmtMoney(channelAdj)}` : `−${fmtMoney(Math.abs(channelAdj))}`}</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -1352,6 +1469,41 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                 <span>Suma</span>
                 <span>{fmtMoney(mixedSum)} / {fmtMoney(total)}</span>
               </div>
+            </div>
+          )}
+
+          {/* Optional multi-account selector (ONLY when module ON, >=2 accounts, and Transferencia/Mixto > 0) */}
+          {multiAccountsEnabled && paymentAccounts.length >= 2 && (
+            paymentMethod === 'Transferencia / QR' ||
+            (paymentMethod === 'Mixto' && Number(mixedPay['Transferencia / QR']) > 0)
+          ) && (
+            <div className="flex flex-wrap gap-1 text-[11px]">
+              {paymentAccounts.map((acc) => {
+                const isSel = resolvedAccountId === acc.id;
+                const progress = acc.monthlyLimit > 0
+                  ? `${fmtShortMoney(acc.monthTotal)} / ${fmtShortMoney(acc.monthlyLimit)}`
+                  : fmtShortMoney(acc.monthTotal);
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    onClick={() => setSelectedAccountId(acc.id)}
+                    className={`flex-1 min-w-[115px] text-left px-2 py-1 rounded-lg border transition cursor-pointer ${
+                      isSel
+                        ? 'bg-[#FFF3EC] border-[#D95D39] text-[#1C1917]'
+                        : acc.limitReached
+                          ? 'bg-[#F5F2EC] border-[#E8E2D9] text-[#A8A29E]'
+                          : 'bg-[#FAF8F5] border-[#E8E2D9] text-[#44403C] hover:border-[#C9C1B6]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-semibold truncate">{acc.name}</span>
+                      {acc.limitReached && <span className="text-[10px] px-1 rounded bg-[#FEF3C7] text-[#92400E] shrink-0">Tope</span>}
+                    </div>
+                    <div className="tabular-nums text-[10px] opacity-80">{progress}</div>
+                  </button>
+                );
+              })}
             </div>
           )}
 

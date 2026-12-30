@@ -480,7 +480,7 @@ test('printer calibration ticket, cut modes, 42/48 cols, codePages, and electron
   }
 });
 
-test('SQLite migration v1 -> v2 preserves existing data, creates backup, and sets user_version = 2', () => {
+test('SQLite migration v1 -> v3 preserves existing data, creates backups, and sets user_version = 3', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-mig-test-'));
   const dbFile = path.join(tmpDir, 'legacy.db');
   try {
@@ -491,7 +491,10 @@ test('SQLite migration v1 -> v2 preserves existing data, creates backup, and set
       CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, color_hex TEXT NOT NULL DEFAULT '#DC2626', bg_hex TEXT NOT NULL DEFAULT '#FEF2F2', border_hex TEXT NOT NULL DEFAULT '#FECACA', sort_order INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
       CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER NOT NULL, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', price INTEGER NOT NULL, stock INTEGER NOT NULL DEFAULT 0, low_stock_threshold INTEGER NOT NULL DEFAULT 5, track_stock INTEGER NOT NULL DEFAULT 1, is_best_seller INTEGER NOT NULL DEFAULT 0, aliases_json TEXT NOT NULL DEFAULT '[]', sort_order INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
       CREATE TABLE stock_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL, user_id INTEGER, order_id INTEGER, type TEXT NOT NULL CHECK (type IN ('in','sale','waste','adjustment','cancel_return')), qty_delta INTEGER NOT NULL, unit_mode TEXT NOT NULL DEFAULT 'unit' CHECK (unit_mode IN ('unit','dozen')), raw_qty INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', stock_after INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_number INTEGER NOT NULL UNIQUE, session_id INTEGER, user_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'in_oven', cooking TEXT NOT NULL DEFAULT 'Horneadas', customer_name TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', subtotal INTEGER NOT NULL DEFAULT 0, discount INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, payment_method TEXT NOT NULL DEFAULT 'Efectivo', payment_breakdown_json TEXT NOT NULL DEFAULT '{}', cash_paid INTEGER NOT NULL DEFAULT 0, change_amount INTEGER NOT NULL DEFAULT 0, cancel_reason TEXT NOT NULL DEFAULT '', cancelled_by INTEGER, cancelled_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), delivered_at TEXT);
       CREATE TABLE order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, product_id INTEGER NOT NULL, product_name TEXT NOT NULL, product_code TEXT NOT NULL, unit_price INTEGER NOT NULL, qty INTEGER NOT NULL, subtotal INTEGER NOT NULL);
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+      INSERT INTO settings (key, value_json) VALUES ('pos', '{"allowNegativeStock":false,"showKeyboardBlock":true}');
       INSERT INTO categories (name, slug) VALUES ('Carnes', 'carnes'), ('Bebidas', 'bebidas');
       INSERT INTO products (category_id, code, name, price, stock) VALUES (1, 'CR', 'Carne Criolla', 2800, 30), (2, 'CO', 'Coca 500', 2000, 10);
       INSERT INTO stock_movements (product_id, type, qty_delta, unit_mode, raw_qty, reason, stock_after) VALUES (1, 'in', 30, 'unit', 30, 'Inicial', 30);
@@ -499,24 +502,40 @@ test('SQLite migration v1 -> v2 preserves existing data, creates backup, and set
     `);
     raw.close();
 
-    // Open with openDatabase -> triggers v1 -> v2 migration + backup
+    // Open with openDatabase -> triggers v1 -> v2 -> v3 migration + backups
     const migrated = openDatabase(dbFile);
-    assert.equal(getSchemaVersion(migrated), 2);
-    const prods = migrated.prepare('SELECT code, stock, is_consignment, uses_freezer FROM products ORDER BY id').all();
+    assert.equal(getSchemaVersion(migrated), 3);
+    const prods = migrated.prepare('SELECT code, stock, is_consignment, uses_freezer, unit_type FROM products ORDER BY id').all();
     assert.equal(prods.length, 2);
     assert.equal(prods[0].stock, 30);
     assert.equal(prods[0].is_consignment, 1);
+    assert.equal(prods[0].unit_type, 'unit');
     assert.equal(prods[1].is_consignment, 0);
     assert.equal(prods[1].uses_freezer, 0);
 
-    const movs = migrated.prepare('SELECT qty_delta, units_per_box_used FROM stock_movements').all();
+    // Check REAL column affinity on products.stock & order_items.qty
+    const stockCol = migrated.prepare('PRAGMA table_info(products)').all().find((c) => c.name === 'stock');
+    assert.equal(stockCol.type, 'REAL');
+    const qtyCol = migrated.prepare('PRAGMA table_info(order_items)').all().find((c) => c.name === 'qty');
+    assert.equal(qtyCol.type, 'REAL');
+
+    // Existing pos setting updated to allowNegativeStock: true and 4 optional modules false
+    const posCfg = JSON.parse(migrated.prepare("SELECT value_json FROM settings WHERE key = 'pos'").get().value_json);
+    assert.equal(posCfg.allowNegativeStock, true);
+    assert.equal(posCfg.enableMultiAccounts, false);
+    assert.equal(posCfg.enableBarcodeScanner, false);
+    assert.equal(posCfg.enableSalesChannels, false);
+    assert.equal(posCfg.enableDecimalQty, false);
+
+    const movs = migrated.prepare('SELECT qty_delta, units_per_box_used, remito_number FROM stock_movements').all();
     assert.equal(movs.length, 1);
     assert.equal(movs[0].qty_delta, 30);
     assert.equal(movs[0].units_per_box_used, 1);
+    assert.equal(movs[0].remito_number, '');
 
-    // Pre-migration backup exists
-    const backups = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v2'));
-    assert.equal(backups.length, 1);
+    // Pre-migration backups exist
+    const backupsV2 = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v2'));
+    assert.equal(backupsV2.length, 1);
     migrated.close();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -646,7 +665,8 @@ test('boxes intake, audit, remito parser, AI prompt, reorder, negative stock, co
     const rawCsv = Buffer.from(await csvRes.arrayBuffer());
     assert.deepEqual([...rawCsv.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
 
-    // allowNegativeStock: blocked by default, allowed when enabled
+    // allowNegativeStock: allowed by default (ON), blocked when turned OFF
+    await req('/api/settings/pos', { method: 'PUT', token: ownerToken, body: { allowNegativeStock: false } });
     await req(`/api/products/${criolla.id}`, { method: 'PATCH', token: ownerToken, body: { stock: 0 } });
     await req('/api/stock/adjust', { method: 'POST', token: ownerToken, body: { productId: criolla.id, countedStock: 0 } });
     const blockedSale = await req('/api/orders', {
@@ -691,7 +711,7 @@ test('boxes intake, audit, remito parser, AI prompt, reorder, negative stock, co
     // Catalog export & import preserves existing stock
     const exported = await req('/api/catalog/export', { token: ownerToken });
     assert.equal(exported.status, 200);
-    assert.equal(exported.data.format, 'stocksys-catalog-v2');
+    assert.equal(exported.data.format, 'stocksys-catalog-v3');
     const imported = await req('/api/catalog/import', {
       method: 'POST',
       token: ownerToken,
@@ -764,6 +784,157 @@ test('printer async error returns JSON instead of hanging, product delete respec
     seedDatabase(db);
     assert.equal((await req('/api/products?includeInactive=true', { token })).data.length, 0);
     assert.equal((await req('/api/categories?includeInactive=true', { token })).data.length, 0);
+  } finally {
+    await close();
+  }
+});
+
+test('Fase 2: CSV catalog, remito metadata, multi-accounts + QR, sales channels, and decimal Kg', async () => {
+  const { req, close, baseUrl } = await startTestServer();
+  try {
+    const { data: { token } } = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+
+    // Defaults: allowNegativeStock ON, 4 expansion modules OFF
+    const initSettings = await req('/api/settings', { token });
+    assert.equal(initSettings.data.pos.allowNegativeStock, true);
+    assert.equal(initSettings.data.pos.enableMultiAccounts, false);
+    assert.equal(initSettings.data.pos.enableBarcodeScanner, false);
+    assert.equal(initSettings.data.pos.enableSalesChannels, false);
+    assert.equal(initSettings.data.pos.enableDecimalQty, false);
+
+    // CSV Export + Import
+    const csvRes = await fetch(`${baseUrl}/api/catalog/export.csv`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    assert.equal(csvRes.status, 200);
+    const csvBody = await csvRes.text();
+    assert.ok(csvBody.includes('codigo;nombre;categoria'));
+    assert.ok(csvBody.includes('CR;Carne Criolla'));
+
+    const csvImp = await req('/api/catalog/import-csv', {
+      method: 'POST',
+      token,
+      body: { csvText: 'codigo;nombre;categoria;precio;unidad;codigo_barras\nHE;Helado x Kg;Postres;12000;kg;779000111' }
+    });
+    assert.equal(csvImp.status, 200);
+    assert.equal(csvImp.data.created, 1);
+
+    const prods = (await req('/api/products', { token })).data;
+    const criolla = prods.find((p) => p.code === 'CR');
+    const helado = prods.find((p) => p.code === 'HE');
+    assert.equal(helado.unitType, 'kg');
+    assert.equal(helado.barcode, '779000111');
+
+    // Remito metadata persisted in stock_movements
+    const remitoIn = await req('/api/stock/in', {
+      method: 'POST',
+      token,
+      body: {
+        remitoNumber: 'R-0099',
+        supplier: 'Franquicia Central',
+        remitoDate: '2026-12-30',
+        items: [{ productId: helado.id, qty: 2.5, unitMode: 'unit' }]
+      }
+    });
+    assert.equal(remitoIn.status, 201);
+    const movs = (await req(`/api/stock/movements?productId=${helado.id}`, { token })).data;
+    assert.equal(movs[0].remitoNumber, 'R-0099');
+    assert.equal(movs[0].supplier, 'Franquicia Central');
+    assert.equal(movs[0].stockAfter, 2.5);
+
+    // Decimal Kg OFF -> rejects 0.5
+    const badDec = await req('/api/orders', {
+      method: 'POST',
+      token,
+      body: { items: [{ productId: helado.id, qty: 0.5 }], paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(badDec.status, 400);
+
+    // Sales channels OFF -> ignores channelId and forces Mostrador 0%
+    const channels = (await req('/api/sales-channels', { token })).data;
+    const pedidosYa = channels.find((c) => c.name === 'PedidosYa');
+    await req(`/api/sales-channels/${pedidosYa.id}`, { method: 'PATCH', token, body: { adjustmentPercent: 15 } });
+    const offChOrder = await req('/api/orders', {
+      method: 'POST',
+      token,
+      body: { items: [{ productId: criolla.id, qty: 1 }], channelId: pedidosYa.id, paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(offChOrder.data.order.channel_name, 'Mostrador');
+    assert.equal(offChOrder.data.order.total, criolla.price);
+
+    // Turn ON multiAccounts, salesChannels, decimalQty
+    await req('/api/settings/pos', {
+      method: 'PUT',
+      token,
+      body: { enableMultiAccounts: true, enableSalesChannels: true, enableDecimalQty: true }
+    });
+
+    // Decimal Kg ON -> allows 0.5 on kg product, rejects 0.5 on unit product
+    const kgSale = await req('/api/orders', {
+      method: 'POST',
+      token,
+      body: { items: [{ productId: helado.id, qty: 0.5 }], channelId: pedidosYa.id, paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(kgSale.status, 201);
+    assert.equal(kgSale.data.order.subtotal, 6000);
+    assert.equal(kgSale.data.order.channel_name, 'PedidosYa');
+    assert.equal(kgSale.data.order.channel_adjustment_amount, 900);
+    assert.equal(kgSale.data.order.total, 6900);
+    const heladoAfter = (await req('/api/products', { token })).data.find((p) => p.code === 'HE');
+    assert.equal(heladoAfter.stock, 2);
+
+    const badUnitDec = await req('/api/orders', {
+      method: 'POST',
+      token,
+      body: { items: [{ productId: criolla.id, qty: 0.5 }], paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(badUnitDec.status, 400);
+
+    // Multi-accounts: monthly cap + Mixto + ESC/POS QR + HTML SVG QR
+    const acc1 = (await req('/api/payment-accounts', {
+      method: 'POST',
+      token,
+      body: { name: 'Cuenta 1', alias: 'local.uno.mp', cbu: '000000310001', monthlyLimit: 5000, staticQr: '000201010211' }
+    })).data;
+    const acc2 = (await req('/api/payment-accounts', {
+      method: 'POST',
+      token,
+      body: { name: 'Cuenta 2', alias: 'local.dos.mp', cbu: '000000310002', monthlyLimit: 50000 }
+    })).data;
+    assert.equal(acc1.provider, 'manual_transfer');
+
+    const trOrder = await req('/api/orders', {
+      method: 'POST',
+      token,
+      body: {
+        items: [{ productId: criolla.id, qty: 2 }],
+        paymentMethod: 'Mixto',
+        paymentBreakdown: { Efectivo: 600, 'Transferencia / QR': 5000 },
+        paymentAccountId: acc1.id,
+        skipPrint: true
+      }
+    });
+    assert.equal(trOrder.status, 201);
+    assert.equal(trOrder.data.order.payment_account_alias, 'local.uno.mp');
+    assert.equal(trOrder.data.order.payment_account_amount, 5000);
+
+    // Verify monthly accumulation & limitReached
+    const accList = (await req('/api/payment-accounts', { token })).data;
+    assert.equal(accList.find((a) => a.id === acc1.id).monthTotal, 5000);
+    assert.equal(accList.find((a) => a.id === acc1.id).limitReached, true);
+    assert.equal(accList.find((a) => a.id === acc2.id).limitReached, false);
+
+    // ESC/POS native QR command (GS ( k = 0x1d 0x28 0x6b) & HTML SVG
+    const escBuf = buildCustomerTicket(trOrder.data.order, { name: 'Local Test' }, {});
+    assert.ok(escBuf.includes(Buffer.from([0x1d, 0x28, 0x6b])));
+    assert.ok(escBuf.includes(Buffer.from('local.uno.mp')));
+    const htmlQr = buildPrintableHtml(trOrder.data.order, { name: 'Local Test' }, {}, 'customer');
+    assert.ok(htmlQr.includes('<svg'));
+    assert.ok(htmlQr.includes('local.uno.mp'));
+
+    // Reports include byChannel
+    const rep = (await req('/api/reports/overview', { token })).data;
+    assert.ok(rep.byChannel.some((c) => c.channelName === 'PedidosYa' && c.revenue === 6900));
   } finally {
     await close();
   }

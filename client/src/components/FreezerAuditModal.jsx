@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Copy, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
+import { roundQty } from '../lib/format.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal } from './ui.jsx';
 
@@ -12,8 +13,11 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState('');
+  const [locationFilter, setLocationFilter] = useState('all'); // 'all' | 'freezer' | 'drinks'
+  const [catFilter, setCatFilter] = useState('');
 
   const freezerItems = useMemo(() => items.filter((i) => i.trackStock), [items]);
+  const categories = useMemo(() => Array.from(new Set(freezerItems.map((i) => i.categoryName).filter(Boolean))), [freezerItems]);
 
   useEffect(() => {
     if (!open) return;
@@ -21,6 +25,8 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
     setPasteOpen(false);
     setPasteText('');
     setNote('');
+    setLocationFilter('all');
+    setCatFilter('');
   }, [open]);
 
   const rows = useMemo(() => {
@@ -29,15 +35,23 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
       const entry = counts[it.id];
       const hasInput = entry && (entry.boxes !== '' || entry.loose !== '');
       const boxes = hasInput ? Math.max(0, Math.floor(Number(entry.boxes) || 0)) : 0;
-      const loose = hasInput ? Math.max(0, Math.floor(Number(entry.loose) || 0)) : 0;
-      const countedTotal = hasInput ? boxes * upb + loose : null;
-      const diff = countedTotal !== null ? countedTotal - it.stock : 0;
+      const loose = hasInput ? Math.max(0, it.unitType === 'kg' ? roundQty(entry.loose) : Math.floor(Number(entry.loose) || 0)) : 0;
+      const countedTotal = hasInput ? roundQty(boxes * upb + loose) : null;
+      const diff = countedTotal !== null ? roundQty(countedTotal - it.stock) : 0;
       return { ...it, upb, hasInput, boxes: entry?.boxes ?? '', loose: entry?.loose ?? '', countedTotal, diff };
     });
   }, [freezerItems, counts]);
 
   const editedRows = useMemo(() => rows.filter((r) => r.hasInput), [rows]);
   const diffRows = useMemo(() => editedRows.filter((r) => r.diff !== 0), [editedRows]);
+  const visibleRows = useMemo(() => {
+    return rows.filter((r) => {
+      if (locationFilter === 'freezer' && !r.usesFreezer) return false;
+      if (locationFilter === 'drinks' && r.usesFreezer) return false;
+      if (catFilter && r.categoryName !== catFilter) return false;
+      return true;
+    });
+  }, [rows, locationFilter, catFilter]);
 
   async function handleCopyAiPrompt() {
     try {
@@ -121,25 +135,52 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
     >
       <div className="space-y-3 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleCopyAiPrompt}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'all', label: 'Todos' },
+              { id: 'freezer', label: 'Freezer' },
+              { id: 'drinks', label: 'Bebidas / Heladera' }
+            ].map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setLocationFilter(f.id)}
+                className={`px-2.5 py-1 rounded-lg border font-medium cursor-pointer ${
+                  locationFilter === f.id ? 'bg-[#292524] text-white border-[#292524]' : 'bg-white border-[#E4DDD3] text-[#57534E]'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+            <select
+              value={catFilter}
+              onChange={(e) => setCatFilter(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-[#E4DDD3] bg-white text-[#44403C]"
             >
-              <Copy className="w-3.5 h-3.5" /> Prompt IA
-            </button>
-            <button
-              type="button"
-              onClick={() => setPasteOpen((v) => !v)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" /> Pegar borrador IA
-            </button>
+              <option value="">Todas las categorías</option>
+              {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
           </div>
           <span className="text-[#78716C] tabular-nums">
             {editedRows.length} contadas · <strong className={diffRows.length > 0 ? 'text-[#B45309]' : ''}>{diffRows.length} con diferencia</strong>
           </span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleCopyAiPrompt}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" /> Prompt IA
+          </button>
+          <button
+            type="button"
+            onClick={() => setPasteOpen((v) => !v)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" /> Pegar borrador IA
+          </button>
         </div>
 
         {pasteOpen && (
@@ -178,7 +219,7 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
               </tr>
             </thead>
             <tbody className="divide-y divide-[#F0EBE3]">
-              {rows.map((r) => (
+              {visibleRows.map((r) => (
                 <tr key={r.id} className={r.diff !== 0 ? 'bg-[#FFFBEB]' : 'bg-white'}>
                   <td className="px-3 py-1.5 font-medium text-[#1C1917] whitespace-nowrap">
                     <span className="font-mono text-[#A8A29E] mr-1.5">{r.code}</span>
@@ -203,6 +244,7 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
                     <input
                       type="number"
                       min="0"
+                      step={r.unitType === 'kg' ? '0.05' : '1'}
                       placeholder="0"
                       value={r.loose}
                       onChange={(e) => setCounts((p) => ({

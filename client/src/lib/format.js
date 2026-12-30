@@ -2,6 +2,30 @@ export function fmtMoney(n) {
   return '$' + Number(n || 0).toLocaleString('es-AR');
 }
 
+export function fmtShortMoney(n) {
+  const num = Number(n || 0);
+  if (Math.abs(num) >= 1_000_000) {
+    const val = num / 1_000_000;
+    return `$${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1).replace('.', ',')}M`;
+  }
+  if (Math.abs(num) >= 1_000) {
+    const val = num / 1_000;
+    return `$${val % 1 === 0 ? val.toFixed(0) : val.toFixed(0)}k`;
+  }
+  return `$${Math.round(num)}`;
+}
+
+export function roundQty(n) {
+  return Math.round(Number(n || 0) * 1000) / 1000;
+}
+
+export function fmtQty(qty, unitType = 'unit', { withUnit = false } = {}) {
+  const n = roundQty(qty);
+  const str = Number.isInteger(n) ? String(n) : String(n).replace(/(\.\d*?[1-9])0+$/, '$1');
+  if (withUnit && unitType === 'kg') return `${str} kg`;
+  return str;
+}
+
 export function fmtTime(ts) {
   if (!ts) return '';
   const m = String(ts).match(/(\d{2}:\d{2})/);

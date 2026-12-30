@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getSetting, localDateString, runInTransaction } from '../db/database.js';
+import { getSetting, localDateString, roundQty, runInTransaction } from '../db/database.js';
 import { DEFAULT_SHOP_SETTINGS } from '../db/seed.js';
 import { requireAuth, requireStockAccess } from '../middleware/auth.js';
 import { buildAiSkillPrompt, extractTextFromPdfBase64, parseRemitoDraft } from '../services/remitoParser.js';
@@ -26,6 +26,7 @@ function loadProductsForParser(db) {
       isBestSeller: Boolean(r.is_best_seller),
       aliases,
       barcode: r.barcode || '',
+      unitType: r.unit_type === 'kg' ? 'kg' : 'unit',
       unitsPerBox: ownBox,
       categoryUnitsPerBox: catBox,
       effectiveUnitsPerBox: ownBox || catBox,
@@ -51,7 +52,7 @@ export function createStockRouter(db) {
     const rows = db.prepare(`
       SELECT
         p.id, p.code, p.name, p.stock, p.low_stock_threshold, p.track_stock, p.price, p.active,
-        p.franchise_cost, p.target_stock, p.units_per_box, p.is_consignment, p.uses_freezer, p.barcode,
+        p.franchise_cost, p.target_stock, p.units_per_box, p.is_consignment, p.uses_freezer, p.barcode, p.unit_type,
         c.name AS category_name, c.color_hex, c.default_units_per_box,
         COALESCE(SUM(CASE WHEN sm.type = 'in' AND sm.created_at BETWEEN ? AND ? THEN sm.qty_delta ELSE 0 END), 0) AS total_in,
         COALESCE(SUM(CASE WHEN sm.type = 'sale' AND sm.created_at BETWEEN ? AND ? THEN ABS(sm.qty_delta) ELSE 0 END), 0) AS total_sold,
@@ -90,15 +91,16 @@ export function createStockRouter(db) {
         isConsignment: Boolean(r.is_consignment),
         usesFreezer: Boolean(r.uses_freezer),
         barcode: r.barcode || '',
-        stock: r.stock,
-        lowStockThreshold: r.low_stock_threshold,
+        unitType: r.unit_type === 'kg' ? 'kg' : 'unit',
+        stock: roundQty(r.stock),
+        lowStockThreshold: roundQty(r.low_stock_threshold),
         trackStock: Boolean(r.track_stock),
         status,
-        totalIn: r.total_in,
-        totalSold: r.total_sold,
-        totalWaste: r.total_waste,
-        totalAdj: r.total_adj,
-        totalReturn: r.total_return
+        totalIn: roundQty(r.total_in),
+        totalSold: roundQty(r.total_sold),
+        totalWaste: roundQty(r.total_waste),
+        totalAdj: roundQty(r.total_adj),
+        totalReturn: roundQty(r.total_return)
       };
     });
 
@@ -127,6 +129,9 @@ export function createStockRouter(db) {
 
     const reason = String(body.reason || 'Ingreso de stock').trim();
     const note = String(body.note || '').trim();
+    const remitoNumber = String(body.remitoNumber || '').trim();
+    const supplier = String(body.supplier || '').trim();
+    const remitoDate = String(body.remitoDate || '').trim();
 
     const validEntries = entries.filter((e) => Number(e.productId) > 0 && Number(e.qty) > 0);
     if (validEntries.length === 0) {
@@ -137,7 +142,7 @@ export function createStockRouter(db) {
       const out = [];
       for (const entry of validEntries) {
         const product = db.prepare(`
-          SELECT p.id, p.name, p.stock, p.units_per_box, c.default_units_per_box
+          SELECT p.id, p.name, p.stock, p.units_per_box, p.unit_type, c.default_units_per_box
           FROM products p
           JOIN categories c ON c.id = p.category_id
           WHERE p.id = ?
@@ -146,7 +151,8 @@ export function createStockRouter(db) {
           throw Object.assign(new Error('Producto no encontrado.'), { status: 404 });
         }
         const unitMode = entry.unitMode === 'box' ? 'box' : entry.unitMode === 'dozen' ? 'dozen' : 'unit';
-        const rawQty = Math.floor(Number(entry.qty));
+        const isKgUnit = product.unit_type === 'kg' && unitMode === 'unit';
+        const rawQty = isKgUnit ? roundQty(entry.qty) : Math.floor(Number(entry.qty));
         const defaultUpb = Math.max(1, Number(product.units_per_box || product.default_units_per_box) || 48);
         const overrideUpb = entry.unitsPerBox && Number(entry.unitsPerBox) > 0
           ? Math.max(1, Math.floor(Number(entry.unitsPerBox)))
@@ -156,21 +162,22 @@ export function createStockRouter(db) {
         let delta = rawQty;
         if (unitMode === 'box') {
           unitsPerBoxUsed = overrideUpb;
-          delta = rawQty * unitsPerBoxUsed;
+          delta = roundQty(rawQty * unitsPerBoxUsed);
         } else if (unitMode === 'dozen') {
           unitsPerBoxUsed = 12;
-          delta = rawQty * 12;
+          delta = roundQty(rawQty * 12);
         }
 
-        const newStock = product.stock + delta;
+        const newStock = roundQty(product.stock + delta);
 
         db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
           .run(newStock, product.id);
         db.prepare(`
           INSERT INTO stock_movements (
-            product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used, reason, note, stock_after
-          ) VALUES (?, ?, NULL, 'in', ?, ?, ?, ?, ?, ?, ?)
-        `).run(product.id, req.user.id, delta, unitMode, rawQty, unitsPerBoxUsed, reason, note, newStock);
+            product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used,
+            remito_number, supplier, remito_date, reason, note, stock_after
+          ) VALUES (?, ?, NULL, 'in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(product.id, req.user.id, delta, unitMode, rawQty, unitsPerBoxUsed, remitoNumber, supplier, remitoDate, reason, note, newStock);
 
         out.push({
           productId: product.id,
@@ -205,7 +212,7 @@ export function createStockRouter(db) {
         const productId = Number(entry.productId);
         if (!productId) continue;
         const product = db.prepare(`
-          SELECT p.id, p.name, p.stock, p.units_per_box, c.default_units_per_box
+          SELECT p.id, p.name, p.stock, p.units_per_box, p.unit_type, c.default_units_per_box
           FROM products p
           JOIN categories c ON c.id = p.category_id
           WHERE p.id = ?
@@ -216,17 +223,18 @@ export function createStockRouter(db) {
         const upb = entry.unitsPerBox && Number(entry.unitsPerBox) > 0
           ? Math.max(1, Math.floor(Number(entry.unitsPerBox)))
           : defaultUpb;
+        const isKg = product.unit_type === 'kg';
 
         let countedTotal;
         if (entry.countedTotal !== undefined && entry.countedTotal !== null && entry.countedTotal !== '') {
-          countedTotal = Math.max(0, Math.floor(Number(entry.countedTotal)));
+          countedTotal = Math.max(0, isKg ? roundQty(entry.countedTotal) : Math.floor(Number(entry.countedTotal)));
         } else {
           const boxes = Math.max(0, Math.floor(Number(entry.boxes) || 0));
-          const loose = Math.max(0, Math.floor(Number(entry.loose) || 0));
-          countedTotal = boxes * upb + loose;
+          const loose = Math.max(0, isKg ? roundQty(entry.loose) : Math.floor(Number(entry.loose) || 0));
+          countedTotal = roundQty(boxes * upb + loose);
         }
 
-        const delta = countedTotal - product.stock;
+        const delta = roundQty(countedTotal - product.stock);
         if (delta === 0) {
           out.push({ productId: product.id, name: product.name, previousStock: product.stock, stockAfter: countedTotal, delta: 0 });
           continue;
@@ -349,21 +357,25 @@ export function createStockRouter(db) {
   // Register waste / internal consumption
   router.post('/stock/waste', auth, canStock, (req, res) => {
     const { productId, qty, reason = 'Rotura / Quemada', note = '' } = req.body || {};
-    const rawQty = Math.floor(Number(qty));
-    if (!Number(productId) || !Number.isFinite(rawQty) || rawQty <= 0) {
+    const numQty = Number(qty);
+    if (!Number(productId) || !Number.isFinite(numQty) || numQty <= 0) {
       return res.status(400).json({ error: 'Elegí un producto y una cantidad válida mayor a 0.' });
     }
 
     const result = runInTransaction(db, () => {
-      const product = db.prepare('SELECT id, name, stock FROM products WHERE id = ?').get(Number(productId));
+      const product = db.prepare('SELECT id, name, stock, unit_type FROM products WHERE id = ?').get(Number(productId));
       if (!product) {
         throw Object.assign(new Error('Producto no encontrado.'), { status: 404 });
       }
-      const delta = -Math.min(rawQty, Math.max(0, product.stock));
+      const rawQty = product.unit_type === 'kg' ? roundQty(numQty) : Math.floor(numQty);
+      if (rawQty <= 0) {
+        throw Object.assign(new Error('Cantidad inválida.'), { status: 400 });
+      }
+      const delta = -roundQty(Math.min(rawQty, Math.max(0, product.stock)));
       if (product.stock <= 0) {
         throw Object.assign(new Error(`${product.name} ya tiene stock 0.`), { status: 400 });
       }
-      const newStock = product.stock + delta;
+      const newStock = roundQty(product.stock + delta);
       db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
         .run(newStock, product.id);
       db.prepare(`
@@ -380,17 +392,18 @@ export function createStockRouter(db) {
   // Physical inventory adjustment
   router.post('/stock/adjust', auth, canStock, (req, res) => {
     const { productId, countedStock, reason = 'Conteo físico', note = '' } = req.body || {};
-    const counted = Math.floor(Number(countedStock));
-    if (!Number(productId) || !Number.isFinite(counted) || counted < 0) {
+    const numCounted = Number(countedStock);
+    if (!Number(productId) || !Number.isFinite(numCounted) || numCounted < 0) {
       return res.status(400).json({ error: 'Ingresá un conteo físico válido (0 o más).' });
     }
 
     const result = runInTransaction(db, () => {
-      const product = db.prepare('SELECT id, name, stock FROM products WHERE id = ?').get(Number(productId));
+      const product = db.prepare('SELECT id, name, stock, unit_type FROM products WHERE id = ?').get(Number(productId));
       if (!product) {
         throw Object.assign(new Error('Producto no encontrado.'), { status: 404 });
       }
-      const delta = counted - product.stock;
+      const counted = product.unit_type === 'kg' ? roundQty(numCounted) : Math.floor(numCounted);
+      const delta = roundQty(counted - product.stock);
       if (delta === 0) {
         return { productId: product.id, name: product.name, previousStock: product.stock, stockAfter: counted, delta: 0 };
       }
@@ -451,13 +464,16 @@ export function createStockRouter(db) {
       userName: r.user_name || 'Sistema',
       orderId: r.order_id,
       type: r.type,
-      qtyDelta: r.qty_delta,
+      qtyDelta: roundQty(r.qty_delta),
       unitMode: r.unit_mode,
-      rawQty: r.raw_qty,
+      rawQty: roundQty(r.raw_qty),
       unitsPerBoxUsed: Number(r.units_per_box_used) || 1,
+      remitoNumber: r.remito_number || '',
+      supplier: r.supplier || '',
+      remitoDate: r.remito_date || '',
       reason: r.reason,
       note: r.note,
-      stockAfter: r.stock_after,
+      stockAfter: roundQty(r.stock_after),
       createdAt: r.created_at
     })));
   });

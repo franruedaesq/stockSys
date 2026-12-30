@@ -1,6 +1,39 @@
 // ESC/POS binary generator & HTML 80mm renderer for POS80-CX thermal printers
+import QRCode from 'qrcode';
 
 export const COLS_80MM = 48;
+
+function roundQty(n) {
+  return Math.round(Number(n || 0) * 1000) / 1000;
+}
+
+function fmtItemQty(item) {
+  const q = roundQty(item.qty);
+  const str = Number.isInteger(q) ? String(q) : String(q).replace(/(\.\d*?[1-9])0+$/, '$1');
+  return item.unit_type === 'kg' ? `${str}kg` : `${str}x`;
+}
+
+export function qrToSvg(text, sizePx = 156) {
+  const payload = String(text || '').trim();
+  if (!payload) return '';
+  try {
+    const qr = QRCode.create(payload, { errorCorrectionLevel: 'M' });
+    const count = qr.modules.size;
+    const margin = 2;
+    const total = count + margin * 2;
+    let d = '';
+    for (let r = 0; r < count; r++) {
+      for (let c = 0; c < count; c++) {
+        if (qr.modules.get(r, c)) {
+          d += `M${c + margin},${r + margin}h1v1h-1z`;
+        }
+      }
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" width="${sizePx}" height="${sizePx}" shape-rendering="crispEdges" style="display:block;margin:4px auto;background:#fff"><path d="${d}" fill="#000"/></svg>`;
+  } catch {
+    return '';
+  }
+}
 
 const ESC = 0x1b;
 const GS = 0x1d;
@@ -241,6 +274,27 @@ class EscPosBuilder {
     return this;
   }
 
+  qrCode(data, moduleSize = 5) {
+    const payload = Buffer.from(String(data || '').trim(), 'utf8');
+    if (payload.length === 0) return this;
+    const size = Math.max(3, Math.min(8, Math.floor(Number(moduleSize) || 5)));
+    const storeLen = payload.length + 3;
+    const pL = storeLen & 0xff;
+    const pH = (storeLen >> 8) & 0xff;
+    // Function 165: Model 2
+    this.raw([GS, 0x28, 0x6b, 4, 0, 0x31, 0x41, 0x32, 0x00]);
+    // Function 167: Module size
+    this.raw([GS, 0x28, 0x6b, 3, 0, 0x31, 0x43, size]);
+    // Function 169: Error correction M (49 = 0x31)
+    this.raw([GS, 0x28, 0x6b, 3, 0, 0x31, 0x45, 0x31]);
+    // Function 180: Store data
+    this.raw([GS, 0x28, 0x6b, pL, pH, 0x31, 0x50, 0x30]);
+    this.chunks.push(payload);
+    // Function 181: Print QR
+    this.raw([GS, 0x28, 0x6b, 3, 0, 0x31, 0x51, 0x30]);
+    return this;
+  }
+
   toBuffer() {
     return Buffer.concat(this.chunks);
   }
@@ -290,8 +344,8 @@ export function buildKitchenTicket(order, printerConfig = {}, shopConfig = {}) {
   const items = order.items || [];
   let totalUnits = 0;
   for (const item of items) {
-    totalUnits += item.qty;
-    const label = `${item.qty}x ${String(item.product_name || item.name).toUpperCase()}`;
+    totalUnits = roundQty(totalUnits + Number(item.qty || 0));
+    const label = `${fmtItemQty(item)} ${String(item.product_name || item.name).toUpperCase()}`;
     if (opts.largeFont) {
       b.bold(true).size(2, 2);
       for (const l of wrapText(label, doubleCols)) b.line(l);
@@ -372,17 +426,18 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
   const items = order.items || [];
   let totalUnits = 0;
   for (const item of items) {
-    totalUnits += item.qty;
+    totalUnits = roundQty(totalUnits + Number(item.qty || 0));
     const unitPrice = getItemUnitPrice(item);
     const name = item.product_name || item.name;
-    const label = item.qty > 1 && unitPrice > 0 ? `${name} (${money(unitPrice)})` : name;
-    const left = `${String(item.qty).padStart(2, ' ')}x   ${label}`;
+    const qLabel = fmtItemQty(item);
+    const label = Number(item.qty) !== 1 && unitPrice > 0 ? `${name} (${money(unitPrice)})` : name;
+    const left = `${qLabel.padStart(4, ' ')}  ${label}`;
     const right = money(item.subtotal);
     if (left.length + right.length + 1 <= columns) {
       b.line(padTwoCols(left, right, columns));
     } else {
-      b.line(`${String(item.qty).padStart(2, ' ')}x   ${name}`);
-      const subLeft = item.qty > 1 && unitPrice > 0 ? `      ${item.qty} x ${money(unitPrice)}` : '';
+      b.line(`${qLabel.padStart(4, ' ')}  ${name}`);
+      const subLeft = Number(item.qty) !== 1 && unitPrice > 0 ? `      ${roundQty(item.qty)} x ${money(unitPrice)}` : '';
       b.line(padTwoCols(subLeft, right, columns));
     }
   }
@@ -391,6 +446,16 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
   if (order.discount && order.discount > 0) {
     b.line(padTwoCols('Subtotal:', money(order.subtotal), columns));
     b.line(padTwoCols('Descuento / Promo:', `-${money(order.discount)}`, columns));
+  }
+  if (order.channel_name && order.channel_name !== 'Mostrador') {
+    b.line(padTwoCols('Canal:', String(order.channel_name), columns));
+  }
+  if (Number(order.channel_adjustment_amount) !== 0) {
+    const chAdj = Number(order.channel_adjustment_amount);
+    const chLabel = chAdj > 0
+      ? `Recargo (${order.channel_adjustment_percent}%):`
+      : `Desc. canal (${order.channel_adjustment_percent}%):`;
+    b.line(padTwoCols(chLabel, chAdj > 0 ? `+${money(chAdj)}` : `-${money(Math.abs(chAdj))}`, columns));
   }
 
   b.bold(true).size(1, 2);
@@ -409,6 +474,26 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
     if (opts.showChange && order.payment_method === 'Efectivo' && order.cash_paid > 0) {
       b.line(padTwoCols('Paga con:', money(order.cash_paid), columns));
       b.line(padTwoCols('Vuelto:', money(order.change_amount), columns));
+    }
+  }
+
+  // Optional transfer account block + static QR (ESC/POS native GS ( k)
+  const hasTransferBlock = Boolean(order.payment_account_alias || order.payment_account_cbu || order.payment_account_qr);
+  if (hasTransferBlock) {
+    const transferAmt = Number(order.payment_account_amount) > 0 ? Number(order.payment_account_amount) : Number(order.total || 0);
+    b.divider('-');
+    b.align('center');
+    b.bold(true).line('DATOS PARA TRANSFERENCIA').bold(false);
+    if (order.payment_account_name) b.line(String(order.payment_account_name));
+    b.align('left');
+    if (order.payment_account_alias) b.bold(true).line(`Alias: ${order.payment_account_alias}`).bold(false);
+    if (order.payment_account_cbu) b.line(`CBU/CVU: ${order.payment_account_cbu}`);
+    b.align('center');
+    b.bold(true).size(2, 2).line(money(transferAmt)).size(1, 1).bold(false);
+    if (order.payment_account_qr) {
+      b.line('');
+      b.qrCode(order.payment_account_qr, 5);
+      b.line('Escaneá para pagar');
     }
   }
 
@@ -516,7 +601,7 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
     ...(printerConfig.customerOptions || {})
   };
   const items = order.items || [];
-  const totalUnits = items.reduce((acc, i) => acc + i.qty, 0);
+  const totalUnits = roundQty(items.reduce((acc, i) => acc + Number(i.qty || 0), 0));
 
   let bodyHtml = '';
   if (isKitchen) {
@@ -530,7 +615,7 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
       </div>
       <div class="border-b py">
         ${items.map((i) => `
-          <div class="${kOpts.largeFont !== false ? 'lg bold' : 'bold'}">${escapeHtml(i.qty)}x ${escapeHtml(String(i.product_name || i.name).toUpperCase())}</div>
+          <div class="${kOpts.largeFont !== false ? 'lg bold' : 'bold'}">${escapeHtml(fmtItemQty(i))} ${escapeHtml(String(i.product_name || i.name).toUpperCase())}</div>
           ${kOpts.showPrices ? `<div class="right">${escapeHtml(money(i.subtotal))}</div>` : ''}
         `).join('')}
       </div>
@@ -555,10 +640,10 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
       <div class="border-b py">
         ${items.map((i) => {
           const unitPrice = getItemUnitPrice(i);
-          const unitSuffix = i.qty > 1 && unitPrice > 0 ? ` (${money(unitPrice)})` : '';
+          const unitSuffix = Number(i.qty) !== 1 && unitPrice > 0 ? ` (${money(unitPrice)})` : '';
           return `
           <div class="row">
-            <span>${escapeHtml(i.qty)}x ${escapeHtml(i.product_name || i.name)}${escapeHtml(unitSuffix)}</span>
+            <span>${escapeHtml(fmtItemQty(i))} ${escapeHtml(i.product_name || i.name)}${escapeHtml(unitSuffix)}</span>
             <span>${escapeHtml(money(i.subtotal))}</span>
           </div>`;
         }).join('')}
@@ -567,6 +652,13 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
         ${order.discount > 0 ? `
           <div class="row"><span>Subtotal</span><span>${escapeHtml(money(order.subtotal))}</span></div>
           <div class="row"><span>Descuento</span><span>-${escapeHtml(money(order.discount))}</span></div>
+        ` : ''}
+        ${order.channel_name && order.channel_name !== 'Mostrador' ? `<div class="row"><span>Canal</span><span>${escapeHtml(order.channel_name)}</span></div>` : ''}
+        ${Number(order.channel_adjustment_amount) !== 0 ? `
+          <div class="row">
+            <span>${Number(order.channel_adjustment_amount) > 0 ? `Recargo (${escapeHtml(order.channel_adjustment_percent)}%)` : `Desc. canal (${escapeHtml(order.channel_adjustment_percent)}%)`}</span>
+            <span>${Number(order.channel_adjustment_amount) > 0 ? `+${escapeHtml(money(order.channel_adjustment_amount))}` : `-${escapeHtml(money(Math.abs(order.channel_adjustment_amount)))}`}</span>
+          </div>
         ` : ''}
         <div class="row lg bold"><span>TOTAL</span><span>${escapeHtml(money(order.total))}</span></div>
         ${cOpts.showPayment !== false ? `
@@ -581,6 +673,16 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
           ` : ''}
         ` : ''}
       </div>
+      ${(order.payment_account_alias || order.payment_account_cbu || order.payment_account_qr) ? `
+        <div class="center border-t py">
+          <div class="bold">DATOS PARA TRANSFERENCIA</div>
+          ${order.payment_account_name ? `<div>${escapeHtml(order.payment_account_name)}</div>` : ''}
+          ${order.payment_account_alias ? `<div class="bold">Alias: ${escapeHtml(order.payment_account_alias)}</div>` : ''}
+          ${order.payment_account_cbu ? `<div style="word-break:break-all">CBU/CVU: ${escapeHtml(order.payment_account_cbu)}</div>` : ''}
+          <div class="xl bold mt">${escapeHtml(money(Number(order.payment_account_amount) > 0 ? order.payment_account_amount : order.total))}</div>
+          ${order.payment_account_qr ? `${qrToSvg(order.payment_account_qr, 156)}<div>Escaneá para pagar</div>` : ''}
+        </div>
+      ` : ''}
       <div class="center border-t py">
         <div>Unidades: ${totalUnits} (${escapeHtml(order.cooking || 'Horneadas')})</div>
         ${cOpts.showFooter !== false && shopConfig.footerMessage ? `<div class="pre bold mt">${escapeHtml(shopConfig.footerMessage)}</div>` : ''}

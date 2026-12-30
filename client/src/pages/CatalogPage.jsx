@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, ChevronDown, DollarSign, Download, Edit2, Package, Plus, Search, Star, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { fmtMoney } from '../lib/format.js';
+import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal, Switch } from '../components/ui.jsx';
 
@@ -16,6 +17,10 @@ const COLOR_PRESETS = [
 ];
 
 export default function CatalogPage() {
+  const { settings } = useSettings();
+  const posCfg = settings?.pos || {};
+  const showBarcodeField = Boolean(posCfg.enableBarcodeScanner);
+  const showUnitTypeField = Boolean(posCfg.enableDecimalQty);
   const { showToast } = useToast();
   const [tab, setTab] = useState('products');
   const [products, setProducts] = useState([]);
@@ -44,6 +49,7 @@ export default function CatalogPage() {
   const [tplModal, setTplModal] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const importRef = useRef(null);
+  const importCsvRef = useRef(null);
 
   const load = useCallback(async () => {
     try {
@@ -93,6 +99,7 @@ export default function CatalogPage() {
         isConsignment: true,
         usesFreezer: true,
         barcode: '',
+        unitType: 'unit',
         stock: 0,
         lowStockThreshold: 5,
         trackStock: true,
@@ -130,6 +137,7 @@ export default function CatalogPage() {
         isConsignment: Boolean(d.isConsignment),
         usesFreezer: Boolean(d.usesFreezer),
         barcode: d.barcode || '',
+        unitType: d.unitType === 'kg' ? 'kg' : 'unit',
         stock: Number(d.stock || 0),
         lowStockThreshold: Number(d.lowStockThreshold || 5),
         trackStock: Boolean(d.trackStock),
@@ -265,6 +273,46 @@ export default function CatalogPage() {
         await load();
       } catch (err) {
         showToast(err.message || 'JSON inválido', { type: 'error' });
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  }
+
+  async function handleExportCatalogCsv() {
+    try {
+      const token = localStorage.getItem('stocksys_token');
+      const res = await fetch('/api/catalog/export.csv', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      if (!res.ok) throw new Error('No se pudo exportar CSV');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `stocksys-catalogo-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Catálogo exportado en CSV', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  function handleImportCatalogCsvFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const csvText = String(reader.result || '');
+        const res = await apiFetch('/api/catalog/import-csv', { method: 'POST', body: { csvText } });
+        showToast(`CSV importado: ${res.created} nuevos, ${res.updated} actualizados`, { type: 'success' });
+        await load();
+      } catch (err) {
+        showToast(err.message || 'CSV inválido', { type: 'error' });
       }
     };
     reader.readAsText(file, 'utf-8');
@@ -411,13 +459,14 @@ export default function CatalogPage() {
         <h1 className="font-semibold text-xl text-[#1C1917]">Catálogo</h1>
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <input ref={importRef} type="file" accept=".json" onChange={handleImportCatalogFile} className="hidden" />
+          <input ref={importCsvRef} type="file" accept=".csv" onChange={handleImportCatalogCsvFile} className="hidden" />
           <button
             type="button"
             onClick={handleExportCatalog}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
             title="Exportar catálogo JSON"
           >
-            <Download className="w-3.5 h-3.5" /> Exportar
+            <Download className="w-3.5 h-3.5" /> JSON
           </button>
           <button
             type="button"
@@ -425,7 +474,23 @@ export default function CatalogPage() {
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
             title="Importar catálogo JSON"
           >
-            <Upload className="w-3.5 h-3.5" /> Importar
+            <Upload className="w-3.5 h-3.5" /> JSON
+          </button>
+          <button
+            type="button"
+            onClick={handleExportCatalogCsv}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
+            title="Exportar catálogo CSV"
+          >
+            <Download className="w-3.5 h-3.5" /> CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => importCsvRef.current?.click()}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
+            title="Importar catálogo CSV"
+          >
+            <Upload className="w-3.5 h-3.5" /> CSV
           </button>
           <button
             type="button"
@@ -757,21 +822,45 @@ export default function CatalogPage() {
               </div>
             </div>
 
+            {showUnitTypeField && (
+              <div className="flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+                <span className="font-medium text-[#57534E]">Unidad de venta</span>
+                <div className="inline-flex bg-white border border-[#E4DDD3] rounded-lg p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setProdModal((m) => ({ ...m, data: { ...m.data, unitType: 'unit' } }))}
+                    className={`px-3 py-1 rounded-md font-medium cursor-pointer ${(prodModal.data.unitType || 'unit') === 'unit' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
+                  >
+                    Unidad
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProdModal((m) => ({ ...m, data: { ...m.data, unitType: 'kg' } }))}
+                    className={`px-3 py-1 rounded-md font-medium cursor-pointer ${prodModal.data.unitType === 'kg' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
+                  >
+                    Kg (decimales)
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() => setShowAdvanced((v) => !v)}
               className="flex items-center gap-1 text-[#78716C] hover:text-[#1C1917] font-medium cursor-pointer"
             >
               <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
-              Avanzado (código de barras, alias, descripción)
+              {showBarcodeField ? 'Avanzado (código de barras, alias, descripción)' : 'Avanzado (alias, descripción)'}
             </button>
 
             {showAdvanced && (
               <div className="space-y-2 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
-                <div>
-                  <label className="font-medium text-[#57534E] block mb-1">Código de barras (USB)</label>
-                  <input type="text" placeholder="Ej: 7791234567890" value={prodModal.data.barcode || ''} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, barcode: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white font-mono" />
-                </div>
+                {showBarcodeField && (
+                  <div>
+                    <label className="font-medium text-[#57534E] block mb-1">Código de barras (USB)</label>
+                    <input type="text" placeholder="Ej: 7791234567890" value={prodModal.data.barcode || ''} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, barcode: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white font-mono" />
+                  </div>
+                )}
                 <div>
                   <label className="font-medium text-[#57534E] block mb-1">Alias (coma)</label>
                   <input type="text" placeholder="Ej: muzza, pizza" value={prodModal.data.aliases} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, aliases: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white" />

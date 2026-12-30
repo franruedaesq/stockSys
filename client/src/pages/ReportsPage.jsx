@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Download } from 'lucide-react';
+import { Download, Printer } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../lib/api.js';
 import { daysAgoISO, fmtMoney, monthStartISO, todayISO } from '../lib/format.js';
 import { useSettings } from '../context/SettingsContext.jsx';
@@ -16,6 +16,7 @@ export default function ReportsPage() {
   const { settings } = useSettings();
   const { showToast } = useToast();
   const consignmentEnabled = settings?.pos?.consignmentMode !== false;
+  const channelsEnabled = Boolean(settings?.pos?.enableSalesChannels);
 
   const [tab, setTab] = useState('overview'); // 'overview' | 'consignment' | 'freezer'
   const [from, setFrom] = useState(monthStartISO());
@@ -152,6 +153,24 @@ export default function ReportsPage() {
                 ))}
               </div>
 
+              {(channelsEnabled || (data.byChannel || []).some((c) => c.channelName !== 'Mostrador')) && (
+                <div className="bg-white border border-[#E4DDD3] rounded-2xl p-3.5 shadow-xs space-y-1.5 text-xs">
+                  <h2 className="font-semibold text-sm text-[#1C1917] mb-1">Ventas por canal</h2>
+                  {(data.byChannel || []).length === 0 ? (
+                    <p className="text-[#A8A29E] py-1">Sin ventas</p>
+                  ) : (
+                    data.byChannel.map((c) => (
+                      <div key={c.channelName} className="flex justify-between items-center py-1 border-b border-[#F0EBE3] last:border-0 gap-2">
+                        <span className="text-[#57534E] truncate">
+                          {c.channelName} <span className="text-[#A8A29E]">({c.orders})</span>
+                        </span>
+                        <span className="font-semibold tabular-nums shrink-0">{fmtMoney(c.revenue)}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
               <div className="bg-white border border-[#E4DDD3] rounded-2xl p-3.5 shadow-xs space-y-2 text-xs">
                 <h2 className="font-semibold text-sm text-[#1C1917]">Ranking</h2>
                 {data.ranking.length === 0 ? (
@@ -221,7 +240,11 @@ export default function ReportsPage() {
           </div>
         </>
       ) : tab === 'consignment' && data.consignment ? (
-        <div className="space-y-3">
+        <div id="printable-report" className="space-y-3">
+          <div className="hidden print:block pb-2 border-b border-neutral-400">
+            <div className="text-lg font-bold">Rendición a Franquicia (Consignación)</div>
+            <div className="text-xs">Período: {from} al {to} · {settings?.shop?.name || 'StockSys'}</div>
+          </div>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
             {[
               { label: 'Ventas netas (u.)', val: `${data.consignment.totals.netSoldUnits}`, sub: `${data.consignment.totals.wasteUnits} mermas · ${data.consignment.totals.adjustmentUnits} dif.` },
@@ -245,13 +268,22 @@ export default function ReportsPage() {
           <div className="bg-white border border-[#E4DDD3] rounded-2xl shadow-xs overflow-x-auto">
             <div className="px-3.5 py-2.5 border-b border-[#EFEAE2] flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold text-sm text-[#1C1917]">Detalle de rendición (excluye bebidas propias)</h2>
-              <button
-                type="button"
-                onClick={() => downloadWithAuth(`/api/reports/export/consignment.csv?from=${from}&to=${to}`)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium text-xs cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" /> Rendición CSV
-              </button>
+              <div className="flex items-center gap-1.5 print:hidden">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium text-xs cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" /> Imprimir
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadWithAuth(`/api/reports/export/consignment.csv?from=${from}&to=${to}`)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium text-xs cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Rendición CSV
+                </button>
+              </div>
             </div>
             <table className="w-full text-xs">
               <thead className="bg-[#FAF8F5] border-b border-[#EFEAE2] text-[#78716C] font-medium text-left">
@@ -312,6 +344,7 @@ export default function ReportsPage() {
                 <tr>
                   <th className="px-3.5 py-2">Variedad</th>
                   <th className="px-2 py-2 text-right">Stock</th>
+                  <th className="px-2 py-2 text-right">Objetivo</th>
                   <th className="px-2 py-2 text-right">Prom./sem</th>
                   <th className="px-2 py-2 text-right">Cobertura</th>
                   <th className="px-2 py-2 text-right">% Venta</th>
@@ -326,6 +359,18 @@ export default function ReportsPage() {
                       <td className="px-3.5 py-2 font-medium text-[#1C1917]">{r.name}</td>
                       <td className="px-2 py-2 text-right tabular-nums">
                         {r.currentStock} u. <span className="text-[#A8A29E]">({r.currentBoxes} cj)</span>
+                      </td>
+                      <td className="px-2 py-2 text-right tabular-nums">
+                        {r.targetStock > 0 ? (
+                          <span>
+                            {r.targetStock}{' '}
+                            <span className={r.targetDiff < 0 ? 'text-[#B91C1C] font-medium' : 'text-[#15803D]'}>
+                              ({r.targetDiff >= 0 ? `+${r.targetDiff}` : r.targetDiff})
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-[#C7BFB4]">—</span>
+                        )}
                       </td>
                       <td className="px-2 py-2 text-right tabular-nums">
                         {r.weeklyAvgUnits} u. <span className="text-[#A8A29E]">({r.weeklyAvgBoxes} cj)</span>

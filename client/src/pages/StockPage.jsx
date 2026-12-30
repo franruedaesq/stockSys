@@ -355,7 +355,16 @@ export default function StockPage() {
                       )}
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-[#44403C]">{m.stockAfter}</td>
-                    <td className="px-3 py-2 text-[#57534E]">{m.reason}{m.note ? ` · ${m.note}` : ''}</td>
+                    <td className="px-3 py-2 text-[#57534E]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(m.remitoNumber || m.supplier || m.remitoDate) && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#EFEAE2] text-[#44403C] text-[11px] font-medium">
+                            {[m.remitoNumber && `Remito ${m.remitoNumber}`, m.supplier, m.remitoDate].filter(Boolean).join(' · ')}
+                          </span>
+                        )}
+                        <span>{m.reason}{m.note ? ` · ${m.note}` : ''}</span>
+                      </div>
+                    </td>
                     <td className="px-3.5 py-2 text-[#78716C]">{m.userName}</td>
                   </tr>
                 );
@@ -419,7 +428,8 @@ export default function StockPage() {
             </label>
             <input
               type="number"
-              min={modal === 'adjust' ? 0 : 1}
+              min={modal === 'adjust' ? 0 : (selectedProd?.unitType === 'kg' ? 0.01 : 1)}
+              step={selectedProd?.unitType === 'kg' ? '0.05' : '1'}
               required
               value={qty}
               onChange={(e) => setQty(e.target.value)}

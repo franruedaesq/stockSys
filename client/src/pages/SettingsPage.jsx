@@ -7,6 +7,7 @@ import { useToast } from '../context/ToastContext.jsx';
 import { ThermalTicketPreview } from '../components/ReceiptPreviewModal.jsx';
 import { Modal, Switch } from '../components/ui.jsx';
 import PrinterPage, { SAMPLE_ORDER } from './PrinterPage.jsx';
+import OptionalModulesTab from '../components/OptionalModulesTab.jsx';
 
 export default function SettingsPage({ initialTab = 'pos' }) {
   const { user } = useAuth();
@@ -164,6 +165,7 @@ export default function SettingsPage({ initialTab = 'pos' }) {
   const tabs = isOwner
     ? [
         { id: 'pos', label: 'Mostrador' },
+        { id: 'modules', label: 'Módulos opcionales' },
         { id: 'shop', label: 'Local y Ticket' },
         { id: 'printer', label: 'Impresora' },
         { id: 'users', label: 'Usuarios' },
@@ -368,6 +370,11 @@ export default function SettingsPage({ initialTab = 'pos' }) {
             </div>
           </div>
         </div>
+      )}
+
+      {/* TAB: MÓDULOS OPCIONALES (Owner only) */}
+      {isOwner && tab === 'modules' && (
+        <OptionalModulesTab posForm={posForm} onToggle={savePosPatch} />
       )}
 
       {/* TAB 2: LOCAL Y TICKET (single source of truth + live 80mm preview) */}

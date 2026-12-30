@@ -665,6 +665,41 @@ export const GUIDE_MODULES = [
         ]
       },
       {
+        id: 'settings-modules',
+        screenId: 'settings',
+        settingsTab: 'modules',
+        screenLabel: 'Config → Módulos opcionales',
+        title: 'Módulos opcionales de expansión (OFF por defecto)',
+        summary: 'Cuatro módulos listos para activar únicamente si un local los necesita, sin recargar el Mostrador.',
+        screenshots: [
+          {
+            src: '/guide/config-modules.jpg',
+            caption: 'Config → Módulos opcionales: los 4 switches arrancan apagados por defecto.'
+          }
+        ],
+        options: [
+          {
+            title: 'Múltiples cuentas de cobro · Modo gratis ($0)',
+            desc: 'Cargá 2 o más cuentas con Alias, CBU/CVU, tope mensual opcional y QR estático. Imprime los datos y el QR en el ticket POS80-CX.'
+          },
+          {
+            title: 'Lector de código de barras USB',
+            desc: 'Habilita el campo de código de barras en Catálogo, escaneo directo en la barra rápida del Mostrador (+1 u.) y modo lector en Remitos.'
+          },
+          {
+            title: 'Canales de venta',
+            desc: 'Activá Mostrador, WhatsApp o PedidosYa con recargo o descuento (%) opcional y desglose en Reportes.'
+          },
+          {
+            title: 'Venta por peso / decimales (Kg)',
+            desc: 'Habilita la unidad Kg en Catálogo para vender con decimales (ej. 0.5) solo en productos marcados como Kg.'
+          }
+        ],
+        tips: [
+          'Mientras cada módulo esté apagado, no muestra ningún botón, columna ni campo extra en el Mostrador.'
+        ]
+      },
+      {
         id: 'config-system',
         screenId: 'settings',
         settingsTab: 'system',
