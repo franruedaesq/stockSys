@@ -57,8 +57,9 @@ export function createOrdersRouter(db, runtime = {}) {
   const router = Router();
   const auth = requireAuth(db);
 
-  router.post('/orders', auth, async (req, res) => {
-    const {
+  router.post('/orders', auth, async (req, res, next) => {
+    try {
+      const {
       items = [],
       cooking = 'Horneadas',
       customerName = '',
@@ -250,6 +251,9 @@ export function createOrdersRouter(db, runtime = {}) {
     }
 
     res.status(201).json({ order, printResult });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   router.get('/orders/oven', auth, (req, res) => {
