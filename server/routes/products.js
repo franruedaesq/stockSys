@@ -753,6 +753,26 @@ export function createProductsRouter(db) {
     }
   });
 
+  router.delete('/products/:id', auth, requireOwner, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT id, name FROM products WHERE id = ?').get(id);
+    if (!existing) return res.status(404).json({ error: 'Producto no encontrado.' });
+
+    const salesCount = db.prepare('SELECT COUNT(*) AS c FROM order_items WHERE product_id = ?').get(id).c;
+    if (salesCount > 0) {
+      return res.status(409).json({
+        error: 'Este producto ya tiene ventas registradas. Usá "Ocultar" para no alterar los reportes.'
+      });
+    }
+
+    runInTransaction(db, () => {
+      db.prepare('DELETE FROM stock_movements WHERE product_id = ?').run(id);
+      db.prepare('DELETE FROM box_template_items WHERE product_id = ?').run(id);
+      db.prepare('DELETE FROM products WHERE id = ?').run(id);
+    });
+    res.json({ ok: true });
+  });
+
   // Optional promo rules
   router.get('/promos', auth, (req, res) => {
     const rows = db.prepare(`

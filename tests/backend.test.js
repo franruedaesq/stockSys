@@ -667,3 +667,66 @@ test('boxes intake, audit, remito parser, AI prompt, reorder, negative stock, co
     await close();
   }
 });
+
+test('printer async error returns JSON instead of hanging, product delete respects sales, and system reset works cleanly', async () => {
+  const { db, req, close } = await startTestServer();
+  try {
+    const { data: { token } } = await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+
+    // Invalid LAN IP returns HTTP 500 JSON cleanly instead of hanging
+    const badLan = await req('/api/printer/test', {
+      method: 'POST',
+      token,
+      body: { mode: 'lan', lanIp: '127.0.0.1', lanPort: 1 }
+    });
+    assert.equal(badLan.status, 500);
+    assert.ok(badLan.data.error);
+
+    // Product without sales can be deleted
+    const { data: products } = await req('/api/products', { token });
+    const criolla = products.find((p) => p.code === 'CR');
+    const cats = await req('/api/categories', { token });
+    const tempProd = await req('/api/products', {
+      method: 'POST',
+      token,
+      body: { categoryId: cats.data[0].id, code: 'TMP', name: 'Temporal Test', price: 1000, stock: 5 }
+    });
+    assert.equal(tempProd.status, 201);
+    const delOk = await req(`/api/products/${tempProd.data.id}`, { method: 'DELETE', token });
+    assert.equal(delOk.status, 200);
+
+    // Sell Criolla -> delete must return 409
+    const sale = await req('/api/orders', {
+      method: 'POST',
+      token,
+      body: { items: [{ productId: criolla.id, qty: 1 }], paymentMethod: 'Efectivo', skipPrint: true }
+    });
+    assert.equal(sale.status, 201);
+    const delBlocked = await req(`/api/products/${criolla.id}`, { method: 'DELETE', token });
+    assert.equal(delBlocked.status, 409);
+
+    // Reset with wrong PIN -> 401
+    const badReset = await req('/api/system/reset', { method: 'POST', token, body: { mode: 'day0', pin: '9999' } });
+    assert.equal(badReset.status, 401);
+
+    // Day-0 reset clears orders/movements and zeroes stock while preserving 22 products
+    const day0 = await req('/api/system/reset', { method: 'POST', token, body: { mode: 'day0', pin: '1234' } });
+    assert.equal(day0.status, 200);
+    assert.equal(day0.data.mode, 'day0');
+    const afterDay0Prods = await req('/api/products', { token });
+    assert.equal(afterDay0Prods.data.length, 22);
+    assert.ok(afterDay0Prods.data.every((p) => p.stock === 0));
+    assert.equal((await req('/api/orders', { token })).data.length, 0);
+
+    // Empty-catalog reset clears products/categories and seedDatabase does NOT re-insert them
+    const emptyRes = await req('/api/system/reset', { method: 'POST', token, body: { mode: 'empty_catalog', pin: '1234' } });
+    assert.equal(emptyRes.status, 200);
+    assert.equal((await req('/api/products?includeInactive=true', { token })).data.length, 0);
+    assert.equal((await req('/api/categories?includeInactive=true', { token })).data.length, 0);
+    seedDatabase(db);
+    assert.equal((await req('/api/products?includeInactive=true', { token })).data.length, 0);
+    assert.equal((await req('/api/categories?includeInactive=true', { token })).data.length, 0);
+  } finally {
+    await close();
+  }
+});

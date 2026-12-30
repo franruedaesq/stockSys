@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Router } from 'express';
-import { createBackupSnapshot, DEFAULT_DB_PATH, getSetting, localDateString, setSetting } from '../db/database.js';
+import { createBackupSnapshot, DEFAULT_DB_PATH, getSetting, localDateString, runInTransaction, setSetting } from '../db/database.js';
 import { DEFAULT_POS_SETTINGS, DEFAULT_PRINTER_SETTINGS, DEFAULT_SHOP_SETTINGS } from '../db/seed.js';
-import { requireAuth, requireOwner, requirePosConfigAccess } from '../middleware/auth.js';
+import { requireAuth, requireOwner, requirePosConfigAccess, verifyPin } from '../middleware/auth.js';
 
 export function createSettingsRouter(db, runtime = {}) {
   const router = Router();
@@ -115,15 +115,19 @@ export function createSettingsRouter(db, runtime = {}) {
     }
   });
 
-  router.post('/system/check-updates', auth, requireOwner, async (req, res) => {
-    if (typeof runtime.checkForUpdates !== 'function') {
-      return res.json({
-        ok: true,
-        updater: { status: 'web', message: 'La actualización automática funciona en la app instalada (.exe / Electron).' }
-      });
+  router.post('/system/check-updates', auth, requireOwner, async (req, res, next) => {
+    try {
+      if (typeof runtime.checkForUpdates !== 'function') {
+        return res.json({
+          ok: true,
+          updater: { status: 'web', message: 'La actualización automática funciona en la app instalada (.exe / Electron).' }
+        });
+      }
+      const updater = await runtime.checkForUpdates();
+      return res.json({ ok: true, updater });
+    } catch (err) {
+      return next(err);
     }
-    const updater = await runtime.checkForUpdates();
-    return res.json({ ok: true, updater });
   });
 
   router.post('/system/install-update', auth, requireOwner, (req, res) => {
@@ -135,6 +139,64 @@ export function createSettingsRouter(db, runtime = {}) {
       return res.json({ ok: true, ...result });
     } catch (err) {
       return res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/system/reset', auth, requireOwner, (req, res, next) => {
+    try {
+      const { mode, pin } = req.body || {};
+      if (mode !== 'day0' && mode !== 'empty_catalog') {
+        return res.status(400).json({ error: 'Modo de reinicio inválido.' });
+      }
+      const ownerRow = db.prepare('SELECT pin_hash FROM users WHERE id = ?').get(req.user.id);
+      if (!ownerRow || !verifyPin(String(pin || ''), ownerRow.pin_hash)) {
+        return res.status(401).json({ error: 'PIN de Dueño incorrecto.' });
+      }
+
+      const dbListRow = db.prepare('PRAGMA database_list;').get();
+      const dbFile = dbListRow?.file || '';
+      const isMemory = runtime.dbPath === ':memory:' || !dbFile;
+
+      let backupFileName = null;
+      if (!isMemory) {
+        const snap = createBackupSnapshot(db, backupsDir, `pre-reset-${mode}`, 10);
+        backupFileName = snap.fileName;
+      }
+
+      runInTransaction(db, () => {
+        db.exec('DELETE FROM order_items;');
+        db.exec('DELETE FROM orders;');
+        db.exec('DELETE FROM cash_expenses;');
+        db.exec('DELETE FROM cash_sessions;');
+        db.exec('DELETE FROM stock_movements;');
+
+        const resetTables = ['order_items', 'orders', 'cash_expenses', 'cash_sessions', 'stock_movements'];
+
+        if (mode === 'day0') {
+          db.exec("UPDATE products SET stock = 0, updated_at = datetime('now', 'localtime');");
+        } else {
+          db.exec('DELETE FROM box_template_items;');
+          db.exec('DELETE FROM box_templates;');
+          db.exec('DELETE FROM promo_rules;');
+          db.exec('DELETE FROM products;');
+          db.exec('DELETE FROM categories;');
+          resetTables.push('box_template_items', 'box_templates', 'promo_rules', 'products', 'categories');
+        }
+
+        const seqExists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'").get();
+        if (seqExists) {
+          const delSeq = db.prepare('DELETE FROM sqlite_sequence WHERE name = ?');
+          for (const tbl of resetTables) {
+            delSeq.run(tbl);
+          }
+        }
+
+        setSetting(db, 'seeded', true);
+      });
+
+      return res.json({ ok: true, mode, backupFileName });
+    } catch (err) {
+      return next(err);
     }
   });
 

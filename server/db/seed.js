@@ -94,6 +94,8 @@ const SEED_PRODUCTS = [
 
 export function seedDatabase(db) {
   runInTransaction(db, () => {
+    const alreadySeeded = Boolean(getSetting(db, 'seeded', false));
+
     const userCount = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
     if (userCount === 0) {
       const insertUser = db.prepare(`
@@ -104,75 +106,77 @@ export function seedDatabase(db) {
       insertUser.run('Empleado', 'employee', hashPin('0000'), 1, 0, 0);
     }
 
-    const catCount = db.prepare('SELECT COUNT(*) AS c FROM categories').get().c;
-    if (catCount === 0) {
-      const insertCat = db.prepare(`
-        INSERT INTO categories (name, slug, color_hex, bg_hex, border_hex, sort_order, default_units_per_box, active)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-      `);
-      for (const c of SEED_CATEGORIES) {
-        insertCat.run(c.name, c.slug, c.color_hex, c.bg_hex, c.border_hex, c.sort_order, c.default_units_per_box);
-      }
-    }
-
-    const prodCount = db.prepare('SELECT COUNT(*) AS c FROM products').get().c;
-    if (prodCount === 0) {
-      const owner = db.prepare('SELECT id FROM users ORDER BY id ASC LIMIT 1').get();
-      const catRows = db.prepare('SELECT id, slug FROM categories').all();
-      const catMap = Object.fromEntries(catRows.map((r) => [r.slug, r.id]));
-
-      const insertProd = db.prepare(`
-        INSERT INTO products (
-          category_id, code, name, description, price, stock,
-          low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active
-        ) VALUES (?, ?, ?, ?, ?, ?, 5, 1, ?, ?, ?, 1)
-      `);
-
-      const insertMov = db.prepare(`
-        INSERT INTO stock_movements (
-          product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, reason, note, stock_after
-        ) VALUES (?, ?, NULL, 'in', ?, 'unit', ?, 'Stock inicial', 'Carga inicial del sistema', ?)
-      `);
-
-      SEED_PRODUCTS.forEach((p, idx) => {
-        const res = insertProd.run(
-          catMap[p.cat],
-          p.code,
-          p.name,
-          p.desc,
-          p.price,
-          p.stock,
-          p.best,
-          JSON.stringify(p.aliases),
-          idx + 1
-        );
-        if (p.stock > 0) {
-          insertMov.run(Number(res.lastInsertRowid), owner ? owner.id : null, p.stock, p.stock, p.stock);
+    if (!alreadySeeded) {
+      const catCount = db.prepare('SELECT COUNT(*) AS c FROM categories').get().c;
+      if (catCount === 0) {
+        const insertCat = db.prepare(`
+          INSERT INTO categories (name, slug, color_hex, bg_hex, border_hex, sort_order, default_units_per_box, active)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        `);
+        for (const c of SEED_CATEGORIES) {
+          insertCat.run(c.name, c.slug, c.color_hex, c.bg_hex, c.border_hex, c.sort_order, c.default_units_per_box);
         }
-      });
-    }
+      }
 
-    const promoCount = db.prepare('SELECT COUNT(*) AS c FROM promo_rules').get().c;
-    if (promoCount === 0) {
-      db.prepare(`
-        INSERT INTO promo_rules (name, category_id, min_qty, discount_type, discount_value, active)
-        VALUES ('Docena Empanadas (ejemplo)', NULL, 12, 'percent', 10, 0)
-      `).run();
-    }
+      const prodCount = db.prepare('SELECT COUNT(*) AS c FROM products').get().c;
+      if (prodCount === 0) {
+        const owner = db.prepare('SELECT id FROM users ORDER BY id ASC LIMIT 1').get();
+        const catRows = db.prepare('SELECT id, slug FROM categories').all();
+        const catMap = Object.fromEntries(catRows.map((r) => [r.slug, r.id]));
 
-    const tplCount = db.prepare('SELECT COUNT(*) AS c FROM box_templates').get().c;
-    if (tplCount === 0) {
-      const classicCodes = ['CR', 'SA', 'PO', 'HU'];
-      const prods = db.prepare(`SELECT id, code FROM products WHERE code IN ('CR','SA','PO','HU')`).all();
-      if (prods.length === classicCodes.length) {
-        const res = db.prepare(`
-          INSERT INTO box_templates (name, code, active)
-          VALUES ('Caja Surtida Clásica (48 u.)', 'SURTIDA', 1)
+        const insertProd = db.prepare(`
+          INSERT INTO products (
+            category_id, code, name, description, price, stock,
+            low_stock_threshold, track_stock, is_best_seller, aliases_json, sort_order, active
+          ) VALUES (?, ?, ?, ?, ?, ?, 5, 1, ?, ?, ?, 1)
+        `);
+
+        const insertMov = db.prepare(`
+          INSERT INTO stock_movements (
+            product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, reason, note, stock_after
+          ) VALUES (?, ?, NULL, 'in', ?, 'unit', ?, 'Stock inicial', 'Carga inicial del sistema', ?)
+        `);
+
+        SEED_PRODUCTS.forEach((p, idx) => {
+          const res = insertProd.run(
+            catMap[p.cat],
+            p.code,
+            p.name,
+            p.desc,
+            p.price,
+            p.stock,
+            p.best,
+            JSON.stringify(p.aliases),
+            idx + 1
+          );
+          if (p.stock > 0) {
+            insertMov.run(Number(res.lastInsertRowid), owner ? owner.id : null, p.stock, p.stock, p.stock);
+          }
+        });
+      }
+
+      const promoCount = db.prepare('SELECT COUNT(*) AS c FROM promo_rules').get().c;
+      if (promoCount === 0) {
+        db.prepare(`
+          INSERT INTO promo_rules (name, category_id, min_qty, discount_type, discount_value, active)
+          VALUES ('Docena Empanadas (ejemplo)', NULL, 12, 'percent', 10, 0)
         `).run();
-        const tplId = Number(res.lastInsertRowid);
-        const insItem = db.prepare('INSERT INTO box_template_items (template_id, product_id, qty) VALUES (?, ?, 12)');
-        for (const p of prods) {
-          insItem.run(tplId, p.id);
+      }
+
+      const tplCount = db.prepare('SELECT COUNT(*) AS c FROM box_templates').get().c;
+      if (tplCount === 0) {
+        const classicCodes = ['CR', 'SA', 'PO', 'HU'];
+        const prods = db.prepare(`SELECT id, code FROM products WHERE code IN ('CR','SA','PO','HU')`).all();
+        if (prods.length === classicCodes.length) {
+          const res = db.prepare(`
+            INSERT INTO box_templates (name, code, active)
+            VALUES ('Caja Surtida Clásica (48 u.)', 'SURTIDA', 1)
+          `).run();
+          const tplId = Number(res.lastInsertRowid);
+          const insItem = db.prepare('INSERT INTO box_template_items (template_id, product_id, qty) VALUES (?, ?, 12)');
+          for (const p of prods) {
+            insItem.run(tplId, p.id);
+          }
         }
       }
     }
@@ -180,5 +184,6 @@ export function seedDatabase(db) {
     if (!getSetting(db, 'shop')) setSetting(db, 'shop', DEFAULT_SHOP_SETTINGS);
     if (!getSetting(db, 'pos')) setSetting(db, 'pos', DEFAULT_POS_SETTINGS);
     if (!getSetting(db, 'printer')) setSetting(db, 'printer', DEFAULT_PRINTER_SETTINGS);
+    setSetting(db, 'seeded', true);
   });
 }

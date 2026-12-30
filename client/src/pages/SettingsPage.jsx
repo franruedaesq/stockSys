@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ChevronDown, Database, Plus, RefreshCw, Save } from 'lucide-react';
+import { ChevronDown, Database, Plus, RefreshCw, RotateCcw, Save, Trash2 } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../lib/api.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { ThermalTicketPreview } from '../components/ReceiptPreviewModal.jsx';
-import { Switch } from '../components/ui.jsx';
+import { Modal, Switch } from '../components/ui.jsx';
 import PrinterPage, { SAMPLE_ORDER } from './PrinterPage.jsx';
 
 export default function SettingsPage({ initialTab = 'pos' }) {
@@ -21,6 +21,9 @@ export default function SettingsPage({ initialTab = 'pos' }) {
   const [sysInfo, setSysInfo] = useState(null);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [resetModal, setResetModal] = useState(null); // 'day0' | 'empty_catalog' | null
+  const [resetPin, setResetPin] = useState('');
+  const [resetting, setResetting] = useState(false);
   const [newUser, setNewUser] = useState({ name: '', pin: '' });
   const [pinDrafts, setPinDrafts] = useState({});
 
@@ -130,6 +133,31 @@ export default function SettingsPage({ initialTab = 'pos' }) {
       showToast(`Backup guardado: ${res.fileName}`, { type: 'success' });
     } catch (err) {
       showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function handleConfirmReset(e) {
+    e.preventDefault();
+    if (!resetModal) return;
+    setResetting(true);
+    try {
+      const res = await apiFetch('/api/system/reset', {
+        method: 'POST',
+        body: { mode: resetModal, pin: resetPin }
+      });
+      const bakNote = res.backupFileName ? ` · Backup: ${res.backupFileName}` : '';
+      showToast(
+        resetModal === 'day0'
+          ? `Datos de prueba limpiados (Día 0)${bakNote}`
+          : `Catálogo vaciado listo para cargar desde cero${bakNote}`,
+        { type: 'success', duration: 6000 }
+      );
+      setResetModal(null);
+      setResetPin('');
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setResetting(false);
     }
   }
 
@@ -424,79 +452,174 @@ export default function SettingsPage({ initialTab = 'pos' }) {
 
       {/* TAB 5: SISTEMA */}
       {tab === 'system' && isOwner && (
-        <div className="max-w-2xl mx-auto bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-3.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <div className="font-semibold text-sm text-[#1C1917]">StockSys v{sysInfo?.version || '1.0.0'}</div>
-              <div className="text-[#78716C]">{sysInfo?.isDesktop ? 'Escritorio' : 'Web local'}</div>
+        <div className="max-w-2xl mx-auto space-y-4">
+          <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-3.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-sm text-[#1C1917]">StockSys v{sysInfo?.version || '1.0.0'}</div>
+                <div className="text-[#78716C]">{sysInfo?.isDesktop ? 'Escritorio' : 'Web local'}</div>
+              </div>
+              <span className={`px-2 py-0.5 rounded-full font-medium ${
+                sysInfo?.updater?.status === 'downloaded' ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-[#EFEAE2] text-[#44403C]'
+              }`}>
+                {sysInfo?.updater?.status === 'downloaded' ? 'Lista para instalar' : sysInfo?.updater?.status === 'up-to-date' ? 'Al día' : 'Local'}
+              </span>
             </div>
-            <span className={`px-2 py-0.5 rounded-full font-medium ${
-              sysInfo?.updater?.status === 'downloaded' ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-[#EFEAE2] text-[#44403C]'
-            }`}>
-              {sysInfo?.updater?.status === 'downloaded' ? 'Lista para instalar' : sysInfo?.updater?.status === 'up-to-date' ? 'Al día' : 'Local'}
-            </span>
-          </div>
 
-          {sysInfo?.updater?.message && (
-            <div className="text-[#57534E]">{sysInfo.updater.message}</div>
-          )}
+            {sysInfo?.updater?.message && (
+              <div className="text-[#57534E]">{sysInfo.updater.message}</div>
+            )}
 
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={handleCheckUpdates}
-              disabled={checkingUpdates}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
-              {checkingUpdates ? 'Buscando...' : 'Buscar actualizaciones'}
-            </button>
-
-            {sysInfo?.updater?.status === 'downloaded' && (
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={handleInstallUpdate}
-                className="px-3 py-2 rounded-xl bg-[#15803D] text-white font-semibold cursor-pointer"
+                onClick={handleCheckUpdates}
+                disabled={checkingUpdates}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer disabled:opacity-50"
               >
-                Reiniciar y actualizar
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                {checkingUpdates ? 'Buscando...' : 'Buscar actualizaciones'}
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={handleLocalBackupNow}
-              className="px-3 py-2 rounded-xl border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-[#EFEAE2] font-medium cursor-pointer"
-            >
-              Guardar backup
-            </button>
+              {sysInfo?.updater?.status === 'downloaded' && (
+                <button
+                  type="button"
+                  onClick={handleInstallUpdate}
+                  className="px-3 py-2 rounded-xl bg-[#15803D] text-white font-semibold cursor-pointer"
+                >
+                  Reiniciar y actualizar
+                </button>
+              )}
 
-            <button
-              type="button"
-              onClick={() => downloadWithAuth('/api/backup/download')}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer"
-            >
-              <Database className="w-3.5 h-3.5" /> Descargar .db
-            </button>
+              <button
+                type="button"
+                onClick={handleLocalBackupNow}
+                className="px-3 py-2 rounded-xl border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-[#EFEAE2] font-medium cursor-pointer"
+              >
+                Guardar backup
+              </button>
+
+              <button
+                type="button"
+                onClick={() => downloadWithAuth('/api/backup/download')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer"
+              >
+                <Database className="w-3.5 h-3.5" /> Descargar .db
+              </button>
+            </div>
+
+            <div className="pt-2 border-t border-[#EFEAE2]">
+              <button
+                type="button"
+                onClick={() => setShowTechDetails((v) => !v)}
+                className="flex items-center gap-1 text-[#78716C] hover:text-[#1C1917] font-medium cursor-pointer"
+              >
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showTechDetails ? 'rotate-180' : ''}`} />
+                Detalles técnicos
+              </button>
+              {showTechDetails && sysInfo && (
+                <div className="mt-2 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-1 text-[#57534E]">
+                  <div className="break-all"><strong>DB:</strong> <code>{sysInfo.dbPath}</code></div>
+                  <div className="break-all"><strong>Backups:</strong> <code>{sysInfo.backupsDir}</code></div>
+                </div>
+              )}
+            </div>
           </div>
 
-          <div className="pt-2 border-t border-[#EFEAE2]">
-            <button
-              type="button"
-              onClick={() => setShowTechDetails((v) => !v)}
-              className="flex items-center gap-1 text-[#78716C] hover:text-[#1C1917] font-medium cursor-pointer"
-            >
-              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showTechDetails ? 'rotate-180' : ''}`} />
-              Detalles técnicos
-            </button>
-            {showTechDetails && sysInfo && (
-              <div className="mt-2 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-1 text-[#57534E]">
-                <div className="break-all"><strong>DB:</strong> <code>{sysInfo.dbPath}</code></div>
-                <div className="break-all"><strong>Backups:</strong> <code>{sysInfo.backupsDir}</code></div>
-              </div>
-            )}
+          <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-3 text-xs">
+            <div>
+              <h2 className="font-semibold text-sm text-[#1C1917]">Reiniciar datos (Día 0)</h2>
+              <p className="text-[#78716C] mt-0.5">
+                Antes de borrar se guarda un backup automático <code>.db</code> y se pide tu PIN de Dueño.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => { setResetPin(''); setResetModal('day0'); }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] hover:bg-[#FEF3C7] text-[#92400E] font-medium cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" /> Limpiar pruebas (Día 0)
+              </button>
+              <button
+                type="button"
+                onClick={() => { setResetPin(''); setResetModal('empty_catalog'); }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] font-medium cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Empezar catálogo vacío
+              </button>
+            </div>
           </div>
         </div>
       )}
+
+      {/* Reset confirmation modal */}
+      <Modal
+        open={Boolean(resetModal)}
+        onClose={() => { if (!resetting) { setResetModal(null); setResetPin(''); } }}
+        title={resetModal === 'day0' ? 'Limpiar pruebas (Día 0)' : 'Empezar catálogo vacío'}
+        subtitle="Se creará un backup automático antes de aplicar"
+        maxWidth="max-w-md"
+        borderCls={resetModal === 'empty_catalog' ? 'border-[#FECACA]' : 'border-[#FCD34D]'}
+      >
+        {resetModal && (
+          <form onSubmit={handleConfirmReset} className="space-y-3 text-xs">
+            {resetModal === 'day0' ? (
+              <div className="space-y-2 text-[#44403C]">
+                <p>
+                  <strong className="text-[#B91C1C]">Se borra:</strong> pedidos, cajas, gastos y movimientos de stock. El contador vuelve a <code>#101</code> y todo el stock queda en <code>0</code>.
+                </p>
+                <p>
+                  <strong className="text-[#15803D]">Se conserva:</strong> productos, precios, categorías, cajas surtidas, usuarios/PINs, datos del local y la impresora ya calibrada.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2 text-[#44403C]">
+                <p>
+                  <strong className="text-[#B91C1C]">Se borra:</strong> todo lo anterior más los productos, categorías, promos y cajas surtidas precargadas. No se volverán a recargar al reiniciar.
+                </p>
+                <p>
+                  <strong className="text-[#15803D]">Se conserva:</strong> usuarios/PINs, datos del local y la configuración de la impresora.
+                </p>
+              </div>
+            )}
+
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Confirmá tu PIN de Dueño</label>
+              <input
+                type="password"
+                required
+                autoFocus
+                maxLength={6}
+                value={resetPin}
+                onChange={(e) => setResetPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="PIN (4–6 dígitos)"
+                className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-semibold tracking-widest focus:outline-none focus:border-[#D95D39]"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => { setResetModal(null); setResetPin(''); }}
+                className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={resetting || resetPin.length < 4}
+                className={`px-4 py-2 rounded-lg text-white font-semibold cursor-pointer disabled:opacity-45 ${
+                  resetModal === 'empty_catalog' ? 'bg-[#B91C1C] hover:bg-[#991B1B]' : 'bg-[#D95D39] hover:bg-[#C24D2B]'
+                }`}
+              >
+                {resetting ? 'Limpiando...' : 'Confirmar reinicio'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   );
 }

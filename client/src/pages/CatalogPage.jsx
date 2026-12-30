@@ -42,6 +42,7 @@ export default function CatalogPage() {
   const [promoForm, setPromoForm] = useState({ name: '', categoryId: '', minQty: '12', discountType: 'percent', discountValue: '10' });
 
   const [tplModal, setTplModal] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
   const importRef = useRef(null);
 
   const load = useCallback(async () => {
@@ -155,6 +156,19 @@ export default function CatalogPage() {
       await load();
     } catch (err) {
       showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function confirmDeleteProduct() {
+    if (!deleteTarget) return;
+    try {
+      await apiFetch(`/api/products/${deleteTarget.id}`, { method: 'DELETE' });
+      showToast(`"${deleteTarget.name}" eliminado`, { type: 'success' });
+      setDeleteTarget(null);
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error', duration: 5000 });
+      setDeleteTarget(null);
     }
   }
 
@@ -521,10 +535,15 @@ export default function CatalogPage() {
                         {p.active ? 'Activo' : 'Oculto'}
                       </button>
                     </td>
-                    <td className="px-3.5 py-2 text-right">
-                      <button type="button" onClick={() => openEditProduct(p)} className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] inline-flex items-center justify-center text-[#57534E] hover:text-[#1C1917] cursor-pointer">
-                        <Edit2 className="w-3.5 h-3.5" />
-                      </button>
+                    <td className="px-3.5 py-2 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
+                        <button type="button" onClick={() => openEditProduct(p)} title="Editar" className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] inline-flex items-center justify-center text-[#57534E] hover:text-[#1C1917] cursor-pointer">
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button type="button" onClick={() => setDeleteTarget(p)} title="Eliminar (solo sin ventas)" className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#B91C1C] inline-flex items-center justify-center text-[#78716C] hover:text-[#B91C1C] cursor-pointer">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -931,6 +950,27 @@ export default function CatalogPage() {
             <button type="button" onClick={applyBulkPrice} className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Aplicar</button>
           </div>
         </div>
+      </Modal>
+
+      {/* Delete Product Modal */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title="Eliminar producto"
+        maxWidth="max-w-sm"
+        borderCls="border-[#FECACA]"
+      >
+        {deleteTarget && (
+          <div className="space-y-3 text-xs">
+            <p className="text-[#44403C]">
+              ¿Querés eliminar definitivamente <strong>{deleteTarget.name}</strong>? Solo es posible si no tiene ventas registradas; si ya se vendió, usá <strong>Ocultar</strong>.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setDeleteTarget(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
+              <button type="button" onClick={confirmDeleteProduct} className="px-4 py-2 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white font-semibold cursor-pointer">Eliminar</button>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );
