@@ -1,0 +1,937 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, ChevronDown, DollarSign, Download, Edit2, Package, Plus, Search, Star, Trash2, Upload } from 'lucide-react';
+import { apiFetch } from '../lib/api.js';
+import { fmtMoney } from '../lib/format.js';
+import { useToast } from '../context/ToastContext.jsx';
+import { Modal, Switch } from '../components/ui.jsx';
+
+const COLOR_PRESETS = [
+  { label: 'Rojo', color_hex: '#DC2626', bg_hex: '#FEF2F2', border_hex: '#FECACA' },
+  { label: 'Ámbar', color_hex: '#D97706', bg_hex: '#FFFBEB', border_hex: '#FDE68A' },
+  { label: 'Verde', color_hex: '#16A34A', bg_hex: '#F0FDF4', border_hex: '#BBF7D0' },
+  { label: 'Violeta', color_hex: '#7C3AED', bg_hex: '#F5F3FF', border_hex: '#DDD6FE' },
+  { label: 'Naranja', color_hex: '#EA580C', bg_hex: '#FFF7ED', border_hex: '#FED7AA' },
+  { label: 'Bordó', color_hex: '#BE123C', bg_hex: '#FFF1F2', border_hex: '#FECDD3' },
+  { label: 'Azul', color_hex: '#0284C7', bg_hex: '#F0F9FF', border_hex: '#BAE6FD' }
+];
+
+export default function CatalogPage() {
+  const { showToast } = useToast();
+  const [tab, setTab] = useState('products');
+  const [products, setProducts] = useState([]);
+  const [categories, setCategories] = useState([]);
+  const [promos, setPromos] = useState([]);
+  const [boxTemplates, setBoxTemplates] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const [search, setSearch] = useState('');
+  const [catFilter, setCatFilter] = useState('');
+
+  const [prodModal, setProdModal] = useState(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkForm, setBulkForm] = useState({ targetField: 'price', categoryId: '', onlyCurrentPrice: '', mode: 'fixed', value: '3000', roundTo: '100' });
+  const [bulkPreview, setBulkPreview] = useState(null);
+
+  const [catName, setCatName] = useState('');
+  const [catUpb, setCatUpb] = useState('48');
+  const [catColorIdx, setCatColorIdx] = useState(6);
+  const [editCat, setEditCat] = useState(null);
+
+  const [promoForm, setPromoForm] = useState({ name: '', categoryId: '', minQty: '12', discountType: 'percent', discountValue: '10' });
+
+  const [tplModal, setTplModal] = useState(null);
+  const importRef = useRef(null);
+
+  const load = useCallback(async () => {
+    try {
+      const [prods, cats, prs, tpls] = await Promise.all([
+        apiFetch('/api/products?includeInactive=true'),
+        apiFetch('/api/categories?includeInactive=true'),
+        apiFetch('/api/promos'),
+        apiFetch('/api/box-templates?includeInactive=true')
+      ]);
+      setProducts(prods);
+      setCategories(cats);
+      setPromos(prs);
+      setBoxTemplates(tpls);
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setLoading(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const filteredProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return products.filter((p) => {
+      if (catFilter && String(p.categoryId) !== catFilter) return false;
+      if (q && !`${p.name} ${p.code} ${p.categoryName} ${p.barcode || ''} ${(p.aliases || []).join(' ')}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [products, search, catFilter]);
+
+  function openNewProduct() {
+    setShowAdvanced(false);
+    setProdModal({
+      mode: 'create',
+      data: {
+        categoryId: categories[0]?.id || '',
+        code: '',
+        name: '',
+        description: '',
+        price: 2800,
+        franchiseCost: 0,
+        targetStock: 0,
+        unitsPerBox: '',
+        isConsignment: true,
+        usesFreezer: true,
+        barcode: '',
+        stock: 0,
+        lowStockThreshold: 5,
+        trackStock: true,
+        isBestSeller: false,
+        aliases: ''
+      }
+    });
+  }
+
+  function openEditProduct(p) {
+    setShowAdvanced(false);
+    setProdModal({
+      mode: 'edit',
+      data: {
+        ...p,
+        unitsPerBox: p.unitsPerBox ?? '',
+        aliases: (p.aliases || []).join(', ')
+      }
+    });
+  }
+
+  async function saveProduct(e) {
+    e.preventDefault();
+    try {
+      const d = prodModal.data;
+      const body = {
+        categoryId: Number(d.categoryId),
+        code: d.code,
+        name: d.name,
+        description: d.description,
+        price: Number(d.price),
+        franchiseCost: Number(d.franchiseCost) || 0,
+        targetStock: Number(d.targetStock) || 0,
+        unitsPerBox: d.unitsPerBox === '' || d.unitsPerBox === null ? null : Number(d.unitsPerBox),
+        isConsignment: Boolean(d.isConsignment),
+        usesFreezer: Boolean(d.usesFreezer),
+        barcode: d.barcode || '',
+        stock: Number(d.stock || 0),
+        lowStockThreshold: Number(d.lowStockThreshold || 5),
+        trackStock: Boolean(d.trackStock),
+        isBestSeller: Boolean(d.isBestSeller),
+        aliases: d.aliases
+      };
+      if (prodModal.mode === 'create') {
+        await apiFetch('/api/products', { method: 'POST', body });
+        showToast(`"${d.name}" creado`, { type: 'success' });
+      } else {
+        await apiFetch(`/api/products/${d.id}`, { method: 'PATCH', body });
+        showToast(`"${d.name}" actualizado`, { type: 'success' });
+      }
+      setProdModal(null);
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function toggleProductActive(p) {
+    try {
+      await apiFetch(`/api/products/${p.id}`, { method: 'PATCH', body: { active: !p.active } });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function moveProduct(id, delta) {
+    const idx = products.findIndex((p) => p.id === id);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= products.length) return;
+    const copy = [...products];
+    const [moved] = copy.splice(idx, 1);
+    copy.splice(nextIdx, 0, moved);
+    setProducts(copy);
+    try {
+      await apiFetch('/api/products/reorder', {
+        method: 'PATCH',
+        body: { orderedIds: copy.map((p) => p.id) }
+      });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+      await load();
+    }
+  }
+
+  async function runBulkPreview() {
+    try {
+      const res = await apiFetch('/api/products/bulk-price', {
+        method: 'POST',
+        body: {
+          targetField: bulkForm.targetField,
+          categoryId: bulkForm.categoryId ? Number(bulkForm.categoryId) : null,
+          onlyCurrentPrice: bulkForm.onlyCurrentPrice !== '' ? Number(bulkForm.onlyCurrentPrice) : null,
+          mode: bulkForm.mode,
+          value: Number(bulkForm.value),
+          roundTo: Number(bulkForm.roundTo) || 100,
+          dryRun: true
+        }
+      });
+      setBulkPreview(res);
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function applyBulkPrice() {
+    try {
+      const res = await apiFetch('/api/products/bulk-price', {
+        method: 'POST',
+        body: {
+          targetField: bulkForm.targetField,
+          categoryId: bulkForm.categoryId ? Number(bulkForm.categoryId) : null,
+          onlyCurrentPrice: bulkForm.onlyCurrentPrice !== '' ? Number(bulkForm.onlyCurrentPrice) : null,
+          mode: bulkForm.mode,
+          value: Number(bulkForm.value),
+          roundTo: Number(bulkForm.roundTo) || 100,
+          dryRun: false
+        }
+      });
+      showToast(`${res.count} ${bulkForm.targetField === 'franchise_cost' ? 'costos' : 'precios'} actualizados`, { type: 'success' });
+      setBulkOpen(false);
+      setBulkPreview(null);
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function handleExportCatalog() {
+    try {
+      const data = await apiFetch('/api/catalog/export');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `stocksys-catalogo-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Catálogo exportado en JSON', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  function handleImportCatalogFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const payload = JSON.parse(String(reader.result || '{}'));
+        const res = await apiFetch('/api/catalog/import', { method: 'POST', body: payload });
+        showToast(`Importado: ${res.productsCreated} nuevos, ${res.productsUpdated} actualizados`, { type: 'success' });
+        await load();
+      } catch (err) {
+        showToast(err.message || 'JSON inválido', { type: 'error' });
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  }
+
+  async function createCategory(e) {
+    e.preventDefault();
+    if (!catName.trim()) return;
+    try {
+      const preset = COLOR_PRESETS[catColorIdx] || COLOR_PRESETS[0];
+      await apiFetch('/api/categories', {
+        method: 'POST',
+        body: { name: catName, defaultUnitsPerBox: Number(catUpb) || 48, ...preset }
+      });
+      setCatName('');
+      setCatUpb('48');
+      showToast('Categoría creada', { type: 'success' });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function saveEditCategory(e) {
+    e.preventDefault();
+    if (!editCat) return;
+    try {
+      await apiFetch(`/api/categories/${editCat.id}`, {
+        method: 'PATCH',
+        body: {
+          name: editCat.name,
+          defaultUnitsPerBox: Math.max(1, Number(editCat.defaultUnitsPerBox) || 48),
+          color_hex: editCat.color_hex,
+          bg_hex: editCat.bg_hex,
+          border_hex: editCat.border_hex
+        }
+      });
+      setEditCat(null);
+      showToast('Categoría actualizada', { type: 'success' });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function createPromo(e) {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/promos', {
+        method: 'POST',
+        body: {
+          name: promoForm.name,
+          categoryId: promoForm.categoryId ? Number(promoForm.categoryId) : null,
+          minQty: Number(promoForm.minQty) || 12,
+          discountType: promoForm.discountType,
+          discountValue: Number(promoForm.discountValue) || 0,
+          active: false
+        }
+      });
+      setPromoForm({ name: '', categoryId: '', minQty: '12', discountType: 'percent', discountValue: '10' });
+      showToast('Promo creada (inactiva)', { type: 'success' });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function togglePromo(pr) {
+    try {
+      await apiFetch(`/api/promos/${pr.id}`, { method: 'PATCH', body: { active: !pr.active } });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function deletePromo(id) {
+    try {
+      await apiFetch(`/api/promos/${id}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  function openNewTemplate() {
+    const first = products.find((p) => p.active);
+    setTplModal({
+      mode: 'create',
+      name: '',
+      code: '',
+      items: first ? [{ productId: first.id, qty: 12 }] : []
+    });
+  }
+
+  function openEditTemplate(t) {
+    setTplModal({
+      mode: 'edit',
+      id: t.id,
+      name: t.name,
+      code: t.code,
+      active: t.active,
+      items: t.items.map((i) => ({ productId: i.productId, qty: i.qty }))
+    });
+  }
+
+  async function saveTemplate(e) {
+    e.preventDefault();
+    try {
+      const body = {
+        name: tplModal.name,
+        code: tplModal.code,
+        items: tplModal.items.map((i) => ({ productId: Number(i.productId), qty: Number(i.qty) }))
+      };
+      if (tplModal.mode === 'create') {
+        await apiFetch('/api/box-templates', { method: 'POST', body });
+        showToast('Caja surtida creada', { type: 'success' });
+      } else {
+        await apiFetch(`/api/box-templates/${tplModal.id}`, { method: 'PATCH', body });
+        showToast('Caja surtida actualizada', { type: 'success' });
+      }
+      setTplModal(null);
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function deleteTemplate(id) {
+    try {
+      await apiFetch(`/api/box-templates/${id}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  if (loading) return <div className="py-12 text-center text-sm text-[#78716C]">Cargando...</div>;
+
+  return (
+    <div className="space-y-3">
+      {/* Bare header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <h1 className="font-semibold text-xl text-[#1C1917]">Catálogo</h1>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <input ref={importRef} type="file" accept=".json" onChange={handleImportCatalogFile} className="hidden" />
+          <button
+            type="button"
+            onClick={handleExportCatalog}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
+            title="Exportar catálogo JSON"
+          >
+            <Download className="w-3.5 h-3.5" /> Exportar
+          </button>
+          <button
+            type="button"
+            onClick={() => importRef.current?.click()}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
+            title="Importar catálogo JSON"
+          >
+            <Upload className="w-3.5 h-3.5" /> Importar
+          </button>
+          <button
+            type="button"
+            onClick={() => { setBulkPreview(null); setBulkOpen(true); }}
+            className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
+          >
+            <DollarSign className="w-3.5 h-3.5" /> Precios / Costos
+          </button>
+          <button
+            type="button"
+            onClick={tab === 'boxes' ? openNewTemplate : openNewProduct}
+            className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-medium cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" /> {tab === 'boxes' ? 'Caja surtida' : 'Producto'}
+          </button>
+        </div>
+      </div>
+
+      {/* Tabs + search */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: 'products', label: `Productos (${products.length})` },
+            { id: 'categories', label: `Categorías (${categories.length})` },
+            { id: 'boxes', label: `Cajas Surtidas (${boxTemplates.length})` },
+            { id: 'promos', label: `Promos (${promos.length})` }
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`px-3 py-1.5 rounded-lg font-medium border cursor-pointer ${
+                tab === t.id ? 'bg-[#292524] text-white border-[#292524]' : 'bg-white text-[#57534E] border-[#E4DDD3]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {tab === 'products' && (
+          <div className="flex items-center gap-2">
+            <select
+              value={catFilter}
+              onChange={(e) => setCatFilter(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white text-[#44403C]"
+            >
+              <option value="">Todas las categorías</option>
+              {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[#A8A29E] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar..."
+                className="w-40 pl-8 pr-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white focus:outline-none focus:border-[#D95D39]"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {tab === 'products' && (
+        <div className="bg-white border border-[#E4DDD3] rounded-2xl shadow-xs overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-[#FAF8F5] border-b border-[#EFEAE2] text-[#78716C] font-medium text-left">
+              <tr>
+                <th className="px-3.5 py-2.5">Orden</th>
+                <th className="px-3 py-2.5">Código</th>
+                <th className="px-3 py-2.5">Nombre</th>
+                <th className="px-3 py-2.5">Categoría</th>
+                <th className="px-3 py-2.5 text-right">u./caja</th>
+                <th className="px-3 py-2.5 text-right">Costo</th>
+                <th className="px-3 py-2.5 text-right">Precio</th>
+                <th className="px-3 py-2.5 text-center">Estado</th>
+                <th className="px-3.5 py-2.5 text-right">Editar</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#F0EBE3]">
+              {filteredProducts.map((p) => {
+                const fullIdx = products.findIndex((x) => x.id === p.id);
+                return (
+                  <tr key={p.id} className={!p.active ? 'opacity-45 bg-[#FAF8F5]' : 'hover:bg-[#FAF8F5]'}>
+                    <td className="px-3.5 py-2 whitespace-nowrap">
+                      <div className="inline-flex items-center gap-0.5">
+                        <button type="button" onClick={() => moveProduct(p.id, -1)} disabled={fullIdx === 0 || Boolean(search || catFilter)} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-25 cursor-pointer"><ArrowUp className="w-3 h-3" /></button>
+                        <button type="button" onClick={() => moveProduct(p.id, 1)} disabled={fullIdx === products.length - 1 || Boolean(search || catFilter)} className="p-1 rounded border border-[#E4DDD3] bg-white disabled:opacity-25 cursor-pointer"><ArrowDown className="w-3 h-3" /></button>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2">
+                      <span className="px-1.5 py-0.5 rounded font-mono font-semibold" style={{ backgroundColor: p.categoryBg, color: p.categoryColor }}>{p.code}</span>
+                    </td>
+                    <td className="px-3 py-2 font-medium text-[#1C1917]">
+                      {p.name} {p.isBestSeller && <Star className="w-3 h-3 inline text-[#D97706] fill-[#D97706]" />}
+                      {!p.isConsignment && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-[#E0F2FE] text-[#0369A1]">Propio</span>}
+                    </td>
+                    <td className="px-3 py-2 text-[#57534E]">{p.categoryName}</td>
+                    <td className="px-3 py-2 text-right tabular-nums text-[#78716C]">{p.effectiveUnitsPerBox}</td>
+                    <td className={`px-3 py-2 text-right tabular-nums ${p.franchiseCost > 0 ? 'text-[#57534E]' : 'text-[#C7BFB4]'}`}>
+                      {p.franchiseCost > 0 ? fmtMoney(p.franchiseCost) : '—'}
+                    </td>
+                    <td className="px-3 py-2 text-right font-semibold tabular-nums">{fmtMoney(p.price)}</td>
+                    <td className="px-3 py-2 text-center">
+                      <button type="button" onClick={() => toggleProductActive(p)} className={`px-2 py-0.5 rounded-full font-medium cursor-pointer ${p.active ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-[#EFEAE2] text-[#57534E]'}`}>
+                        {p.active ? 'Activo' : 'Oculto'}
+                      </button>
+                    </td>
+                    <td className="px-3.5 py-2 text-right">
+                      <button type="button" onClick={() => openEditProduct(p)} className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] inline-flex items-center justify-center text-[#57534E] hover:text-[#1C1917] cursor-pointer">
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === 'categories' && (
+        <div className="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
+          <form onSubmit={createCategory} className="bg-white border border-[#E4DDD3] rounded-2xl p-4 shadow-xs space-y-3 text-xs">
+            <h2 className="font-semibold text-sm text-[#1C1917]">Nueva categoría</h2>
+            <div className="grid grid-cols-3 gap-2">
+              <input type="text" required placeholder="Nombre" value={catName} onChange={(e) => setCatName(e.target.value)} className="col-span-2 px-3 py-2 rounded-lg border border-[#E4DDD3]" />
+              <input type="number" min="1" title="Unidades por caja por defecto" placeholder="u./caja" value={catUpb} onChange={(e) => setCatUpb(e.target.value)} className="px-2 py-2 rounded-lg border border-[#E4DDD3] text-center tabular-nums" />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {COLOR_PRESETS.map((c, i) => (
+                <button
+                  key={c.label}
+                  type="button"
+                  onClick={() => setCatColorIdx(i)}
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border cursor-pointer ${catColorIdx === i ? 'border-[#292524] font-semibold' : 'border-[#E8E2D9]'}`}
+                  style={{ backgroundColor: c.bg_hex }}
+                >
+                  <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: c.color_hex }} />
+                  <span style={{ color: c.color_hex }}>{c.label}</span>
+                </button>
+              ))}
+            </div>
+            <button type="submit" className="w-full py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Crear</button>
+          </form>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {categories.map((c) => (
+              <div key={c.id} className="rounded-2xl p-3 bg-white border border-[#E4DDD3] flex items-center justify-between gap-2" style={{ borderLeftWidth: '4px', borderLeftColor: c.color_hex }}>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: c.color_hex }} />
+                  <div className="min-w-0">
+                    <div className="font-medium text-sm text-[#1C1917] truncate">{c.name}</div>
+                    <div className="text-xs text-[#78716C] tabular-nums">{c.defaultUnitsPerBox || 48} u./caja por defecto</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditCat({ ...c, defaultUnitsPerBox: c.defaultUnitsPerBox || 48 })}
+                  className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] inline-flex items-center justify-center text-[#57534E] cursor-pointer"
+                  title="Editar categoría"
+                >
+                  <Edit2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'boxes' && (
+        <div className="bg-white border border-[#E4DDD3] rounded-2xl divide-y divide-[#F0EBE3] text-xs">
+          {boxTemplates.length === 0 ? (
+            <div className="py-10 text-center text-[#A8A29E] space-y-2">
+              <Package className="w-6 h-6 mx-auto opacity-50" />
+              <p>Sin plantillas de caja surtida</p>
+            </div>
+          ) : boxTemplates.map((t) => (
+            <div key={t.id} className="p-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="px-1.5 py-0.5 rounded bg-[#F5F2EC] font-mono font-semibold text-[#44403C]">{t.code}</span>
+                  <span className="font-semibold text-sm text-[#1C1917]">{t.name}</span>
+                  <span className="text-[#78716C] tabular-nums">({t.totalUnits} u.)</span>
+                </div>
+                <div className="text-[#78716C] mt-1">{t.items.map((i) => `${i.qty}× ${i.name}`).join(' · ')}</div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button type="button" onClick={() => openEditTemplate(t)} className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] inline-flex items-center justify-center text-[#57534E] cursor-pointer">
+                  <Edit2 className="w-3.5 h-3.5" />
+                </button>
+                <button type="button" onClick={() => deleteTemplate(t.id)} className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#B91C1C] inline-flex items-center justify-center text-[#78716C] hover:text-[#B91C1C] cursor-pointer">
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'promos' && (
+        <div className="space-y-3">
+          <form onSubmit={createPromo} className="bg-white border border-[#E4DDD3] rounded-2xl p-3.5 shadow-xs grid grid-cols-1 sm:grid-cols-6 gap-2 text-xs items-end">
+            <div className="sm:col-span-2">
+              <label className="font-medium text-[#57534E] block mb-1">Nombre</label>
+              <input type="text" required placeholder="Ej: Media docena" value={promoForm.name} onChange={(e) => setPromoForm((p) => ({ ...p, name: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+            </div>
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Mín. u.</label>
+              <input type="number" min="2" value={promoForm.minQty} onChange={(e) => setPromoForm((p) => ({ ...p, minQty: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+            </div>
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Tipo</label>
+              <select value={promoForm.discountType} onChange={(e) => setPromoForm((p) => ({ ...p, discountType: e.target.value }))} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
+                <option value="percent">% Desc.</option>
+                <option value="per_unit">$ menos c/u</option>
+                <option value="fixed_total">$ total pack</option>
+              </select>
+            </div>
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Valor</label>
+              <input type="number" min="0" value={promoForm.discountValue} onChange={(e) => setPromoForm((p) => ({ ...p, discountValue: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+            </div>
+            <button type="submit" className="py-1.5 px-3 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Agregar</button>
+          </form>
+
+          <div className="bg-white border border-[#E4DDD3] rounded-2xl divide-y divide-[#F0EBE3] text-xs">
+            {promos.length === 0 ? (
+              <div className="py-8 text-center text-[#A8A29E]">Sin promos</div>
+            ) : promos.map((pr) => (
+              <div key={pr.id} className="p-3 flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-medium text-[#1C1917]">{pr.name}</div>
+                  <div className="text-[#78716C]">
+                    Desde {pr.minQty} u. · {pr.discountType === 'percent' ? `${pr.discountValue}%` : pr.discountType === 'per_unit' ? `−${fmtMoney(pr.discountValue)} c/u` : fmtMoney(pr.discountValue)}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <Switch checked={pr.active} onChange={() => togglePromo(pr)} label={`Activar ${pr.name}`} />
+                  <button type="button" onClick={() => deletePromo(pr.id)} className="text-[#A8A29E] hover:text-[#B91C1C] p-1 cursor-pointer">
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Product Modal */}
+      <Modal
+        open={Boolean(prodModal)}
+        onClose={() => setProdModal(null)}
+        title={prodModal?.mode === 'create' ? 'Nuevo producto' : 'Editar producto'}
+        maxWidth="max-w-lg"
+      >
+        {prodModal && (
+          <form onSubmit={saveProduct} className="space-y-3 text-xs">
+            <div className="grid grid-cols-3 gap-2">
+              <div className="col-span-2">
+                <label className="font-medium text-[#57534E] block mb-1">Nombre</label>
+                <input type="text" required value={prodModal.data.name} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, name: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+              </div>
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Código</label>
+                <input type="text" required maxLength={6} placeholder="MZ" value={prodModal.data.code} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, code: e.target.value.toUpperCase() } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-mono uppercase" />
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Categoría</label>
+                <select value={prodModal.data.categoryId} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, categoryId: e.target.value } }))} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
+                  {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Precio venta ($)</label>
+                <input type="number" min="0" required value={prodModal.data.price} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, price: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-semibold tabular-nums" />
+              </div>
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Costo franq. ($)</label>
+                <input type="number" min="0" value={prodModal.data.franchiseCost} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, franchiseCost: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">u./caja (opc.)</label>
+                <input type="number" min="1" placeholder="Por cat." value={prodModal.data.unitsPerBox} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, unitsPerBox: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
+              </div>
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Stock objetivo</label>
+                <input type="number" min="0" value={prodModal.data.targetStock} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, targetStock: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
+              </div>
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Alerta bajo (≤)</label>
+                <input type="number" min="0" value={prodModal.data.lowStockThreshold} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, lowStockThreshold: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums" />
+              </div>
+            </div>
+
+            {prodModal.mode === 'create' && (
+              <div className="w-1/3">
+                <label className="font-medium text-[#57534E] block mb-1">Stock inicial</label>
+                <input type="number" min="0" value={prodModal.data.stock} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, stock: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2.5 py-1.5 px-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+              <div className="flex items-center justify-between gap-2">
+                <span>Consignación</span>
+                <Switch checked={Boolean(prodModal.data.isConsignment)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, isConsignment: v } }))} label="Consignación" />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>Ocupa freezer</span>
+                <Switch checked={Boolean(prodModal.data.usesFreezer)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, usesFreezer: v } }))} label="Ocupa freezer" />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>Controla stock</span>
+                <Switch checked={Boolean(prodModal.data.trackStock)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, trackStock: v } }))} label="Controla stock" />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>Top ★</span>
+                <Switch checked={Boolean(prodModal.data.isBestSeller)} onChange={(v) => setProdModal((m) => ({ ...m, data: { ...m.data, isBestSeller: v } }))} label="Más vendido" />
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="flex items-center gap-1 text-[#78716C] hover:text-[#1C1917] font-medium cursor-pointer"
+            >
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
+              Avanzado (código de barras, alias, descripción)
+            </button>
+
+            {showAdvanced && (
+              <div className="space-y-2 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+                <div>
+                  <label className="font-medium text-[#57534E] block mb-1">Código de barras (USB)</label>
+                  <input type="text" placeholder="Ej: 7791234567890" value={prodModal.data.barcode || ''} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, barcode: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white font-mono" />
+                </div>
+                <div>
+                  <label className="font-medium text-[#57534E] block mb-1">Alias (coma)</label>
+                  <input type="text" placeholder="Ej: muzza, pizza" value={prodModal.data.aliases} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, aliases: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white" />
+                </div>
+                <div>
+                  <label className="font-medium text-[#57534E] block mb-1">Descripción</label>
+                  <input type="text" value={prodModal.data.description} onChange={(e) => setProdModal((m) => ({ ...m, data: { ...m.data, description: e.target.value } }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white" />
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setProdModal(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Guardar</button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Edit Category Modal */}
+      <Modal open={Boolean(editCat)} onClose={() => setEditCat(null)} title="Editar categoría" maxWidth="max-w-sm">
+        {editCat && (
+          <form onSubmit={saveEditCategory} className="space-y-3 text-xs">
+            <div className="grid grid-cols-3 gap-2">
+              <input type="text" required value={editCat.name} onChange={(e) => setEditCat((c) => ({ ...c, name: e.target.value }))} className="col-span-2 px-3 py-2 rounded-lg border border-[#E4DDD3]" />
+              <input type="number" min="1" title="Unidades por caja por defecto" value={editCat.defaultUnitsPerBox} onChange={(e) => setEditCat((c) => ({ ...c, defaultUnitsPerBox: e.target.value }))} className="px-2 py-2 rounded-lg border border-[#E4DDD3] text-center tabular-nums" />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {COLOR_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setEditCat((c) => ({ ...c, color_hex: preset.color_hex, bg_hex: preset.bg_hex, border_hex: preset.border_hex }))}
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border cursor-pointer ${editCat.color_hex === preset.color_hex ? 'border-[#292524] font-semibold' : 'border-[#E8E2D9]'}`}
+                  style={{ backgroundColor: preset.bg_hex }}
+                >
+                  <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: preset.color_hex }} />
+                  <span style={{ color: preset.color_hex }}>{preset.label}</span>
+                </button>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditCat(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Guardar</button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Box Template Modal */}
+      <Modal open={Boolean(tplModal)} onClose={() => setTplModal(null)} title={tplModal?.mode === 'create' ? 'Nueva caja surtida' : 'Editar caja surtida'} maxWidth="max-w-lg">
+        {tplModal && (
+          <form onSubmit={saveTemplate} className="space-y-3 text-xs">
+            <div className="grid grid-cols-3 gap-2">
+              <div className="col-span-2">
+                <label className="font-medium text-[#57534E] block mb-1">Nombre</label>
+                <input type="text" required placeholder="Ej: Caja Surtida Clásica" value={tplModal.name} onChange={(e) => setTplModal((t) => ({ ...t, name: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+              </div>
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Código</label>
+                <input type="text" required placeholder="SURTIDA" value={tplModal.code} onChange={(e) => setTplModal((t) => ({ ...t, code: e.target.value.toUpperCase() }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-mono uppercase" />
+              </div>
+            </div>
+            <div className="space-y-1.5 max-h-[240px] overflow-y-auto">
+              {tplModal.items.map((it, idx) => (
+                <div key={idx} className="flex items-center gap-2">
+                  <select
+                    value={it.productId}
+                    onChange={(e) => setTplModal((t) => ({
+                      ...t,
+                      items: t.items.map((x, i) => (i === idx ? { ...x, productId: Number(e.target.value) } : x))
+                    }))}
+                    className="flex-1 px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]"
+                  >
+                    {products.map((p) => <option key={p.id} value={p.id}>{p.code} · {p.name}</option>)}
+                  </select>
+                  <input
+                    type="number"
+                    min="1"
+                    value={it.qty}
+                    onChange={(e) => setTplModal((t) => ({
+                      ...t,
+                      items: t.items.map((x, i) => (i === idx ? { ...x, qty: Number(e.target.value) } : x))
+                    }))}
+                    className="w-20 text-center px-2 py-1.5 rounded-lg border border-[#E4DDD3] tabular-nums"
+                  />
+                  <button type="button" onClick={() => setTplModal((t) => ({ ...t, items: t.items.filter((_, i) => i !== idx) }))} className="p-1 text-[#A8A29E] hover:text-[#B91C1C] cursor-pointer">
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const first = products[0];
+                if (first) setTplModal((t) => ({ ...t, items: [...t.items, { productId: first.id, qty: 12 }] }));
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] font-medium cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Agregar variedad
+            </button>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setTplModal(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Guardar</button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Bulk Price / Cost Modal */}
+      <Modal open={bulkOpen} onClose={() => setBulkOpen(false)} title="Actualizar precios o costos">
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] p-0.5 rounded-xl">
+            <button
+              type="button"
+              onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'price' })); setBulkPreview(null); }}
+              className={`py-1.5 rounded-lg font-medium cursor-pointer ${bulkForm.targetField === 'price' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'}`}
+            >
+              Precio de venta
+            </button>
+            <button
+              type="button"
+              onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'franchise_cost' })); setBulkPreview(null); }}
+              className={`py-1.5 rounded-lg font-medium cursor-pointer ${bulkForm.targetField === 'franchise_cost' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'}`}
+            >
+              Costo franquicia
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Categoría</label>
+              <select value={bulkForm.categoryId} onChange={(e) => setBulkForm((f) => ({ ...f, categoryId: e.target.value }))} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
+                <option value="">Todas</option>
+                {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Solo si vale ($)</label>
+              <input type="number" placeholder="Ej: 2800" value={bulkForm.onlyCurrentPrice} onChange={(e) => setBulkForm((f) => ({ ...f, onlyCurrentPrice: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Modo</label>
+              <select value={bulkForm.mode} onChange={(e) => setBulkForm((f) => ({ ...f, mode: e.target.value }))} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
+                <option value="fixed">Fijo ($)</option>
+                <option value="percent">%</option>
+                <option value="delta">Sumar ($)</option>
+              </select>
+            </div>
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Valor</label>
+              <input type="number" value={bulkForm.value} onChange={(e) => setBulkForm((f) => ({ ...f, value: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-semibold" />
+            </div>
+            <div>
+              <label className="font-medium text-[#57534E] block mb-1">Redondear</label>
+              <input type="number" value={bulkForm.roundTo} onChange={(e) => setBulkForm((f) => ({ ...f, roundTo: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+            </div>
+          </div>
+          <button type="button" onClick={runBulkPreview} className="w-full py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] font-medium cursor-pointer">
+            Vista previa
+          </button>
+          {bulkPreview && (
+            <div className="max-h-[180px] overflow-y-auto border border-[#E4DDD3] rounded-xl divide-y divide-[#F0EBE3]">
+              {bulkPreview.items.map((i) => (
+                <div key={i.id} className="flex justify-between px-2.5 py-1.5">
+                  <span className="font-medium">{i.name}</span>
+                  <span className="tabular-nums">{fmtMoney(i.oldPrice)} → <strong className="text-[#15803D]">{fmtMoney(i.newPrice)}</strong></span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setBulkOpen(false)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
+            <button type="button" onClick={applyBulkPrice} className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Aplicar</button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

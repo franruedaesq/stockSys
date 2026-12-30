@@ -1,0 +1,255 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Copy, Sparkles } from 'lucide-react';
+import { apiFetch } from '../lib/api.js';
+import { useToast } from '../context/ToastContext.jsx';
+import { Modal } from './ui.jsx';
+
+export default function FreezerAuditModal({ open, onClose, items = [], onSaved }) {
+  const { showToast } = useToast();
+  const [counts, setCounts] = useState({}); // { [productId]: { boxes: '', loose: '' } }
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const [parsing, setParsing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [note, setNote] = useState('');
+
+  const freezerItems = useMemo(() => items.filter((i) => i.trackStock), [items]);
+
+  useEffect(() => {
+    if (!open) return;
+    setCounts({});
+    setPasteOpen(false);
+    setPasteText('');
+    setNote('');
+  }, [open]);
+
+  const rows = useMemo(() => {
+    return freezerItems.map((it) => {
+      const upb = Math.max(1, Number(it.effectiveUnitsPerBox) || 48);
+      const entry = counts[it.id];
+      const hasInput = entry && (entry.boxes !== '' || entry.loose !== '');
+      const boxes = hasInput ? Math.max(0, Math.floor(Number(entry.boxes) || 0)) : 0;
+      const loose = hasInput ? Math.max(0, Math.floor(Number(entry.loose) || 0)) : 0;
+      const countedTotal = hasInput ? boxes * upb + loose : null;
+      const diff = countedTotal !== null ? countedTotal - it.stock : 0;
+      return { ...it, upb, hasInput, boxes: entry?.boxes ?? '', loose: entry?.loose ?? '', countedTotal, diff };
+    });
+  }, [freezerItems, counts]);
+
+  const editedRows = useMemo(() => rows.filter((r) => r.hasInput), [rows]);
+  const diffRows = useMemo(() => editedRows.filter((r) => r.diff !== 0), [editedRows]);
+
+  async function handleCopyAiPrompt() {
+    try {
+      const res = await apiFetch('/api/stock/ai-prompt?mode=audit');
+      await navigator.clipboard.writeText(res.prompt);
+      showToast('Prompt de conteo copiado', { type: 'success' });
+    } catch (err) {
+      showToast(err.message || 'No se pudo copiar', { type: 'error' });
+    }
+  }
+
+  async function handleApplyAiPaste() {
+    if (!pasteText.trim()) return;
+    setParsing(true);
+    try {
+      const res = await apiFetch('/api/stock/parse-remito', {
+        method: 'POST',
+        body: { text: pasteText, format: 'auto', defaultUnitMode: 'box' }
+      });
+      const next = { ...counts };
+      let applied = 0;
+      for (const l of res.lines || []) {
+        if (!l.productId) continue;
+        if (l.boxes !== undefined || l.loose !== undefined) {
+          next[l.productId] = { boxes: String(l.boxes || 0), loose: String(l.loose || 0) };
+        } else if (l.unitMode === 'box') {
+          next[l.productId] = { boxes: String(l.qty || 0), loose: '0' };
+        } else {
+          next[l.productId] = { boxes: '0', loose: String(l.totalUnits || l.qty || 0) };
+        }
+        applied += 1;
+      }
+      setCounts(next);
+      setPasteText('');
+      setPasteOpen(false);
+      showToast(`${applied} variedades cargadas desde borrador`, { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  async function handleSave() {
+    if (editedRows.length === 0) {
+      showToast('Ingresá al menos un conteo en cajas o sueltas.', { type: 'warning' });
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await apiFetch('/api/stock/audit', {
+        method: 'POST',
+        body: {
+          reason: 'Conteo físico freezer',
+          note,
+          items: editedRows.map((r) => ({
+            productId: r.id,
+            boxes: Math.max(0, Math.floor(Number(r.boxes) || 0)),
+            loose: Math.max(0, Math.floor(Number(r.loose) || 0)),
+            unitsPerBox: r.upb
+          }))
+        }
+      });
+      showToast(`Conteo guardado · ${res.changedCount} ajustes aplicados`, { type: 'success' });
+      onSaved?.();
+      onClose?.();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Conteo físico de freezer"
+      subtitle="Cargá Cajas + Sueltas y revisá las diferencias antes de guardar"
+      maxWidth="max-w-3xl"
+    >
+      <div className="space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleCopyAiPrompt}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" /> Prompt IA
+            </button>
+            <button
+              type="button"
+              onClick={() => setPasteOpen((v) => !v)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> Pegar borrador IA
+            </button>
+          </div>
+          <span className="text-[#78716C] tabular-nums">
+            {editedRows.length} contadas · <strong className={diffRows.length > 0 ? 'text-[#B45309]' : ''}>{diffRows.length} con diferencia</strong>
+          </span>
+        </div>
+
+        {pasteOpen && (
+          <div className="p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2">
+            <textarea
+              rows={3}
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              placeholder='Ej: {"items":[{"code":"CR","boxes":2,"loose":10}]}'
+              className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white font-mono text-xs"
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={parsing || !pasteText.trim()}
+                onClick={handleApplyAiPaste}
+                className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer disabled:opacity-45"
+              >
+                {parsing ? 'Leyendo...' : 'Aplicar al conteo'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="border border-[#E4DDD3] rounded-xl overflow-x-auto max-h-[340px] overflow-y-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-[#FAF8F5] border-b border-[#EFEAE2] text-[#78716C] font-medium text-left sticky top-0">
+              <tr>
+                <th className="px-3 py-2">Variedad</th>
+                <th className="px-2 py-2 text-right">u./caja</th>
+                <th className="px-2 py-2 text-right">Sistema</th>
+                <th className="px-2 py-2 text-center">Cajas</th>
+                <th className="px-2 py-2 text-center">Sueltas</th>
+                <th className="px-2 py-2 text-right">Total</th>
+                <th className="px-3 py-2 text-right">Diferencia</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#F0EBE3]">
+              {rows.map((r) => (
+                <tr key={r.id} className={r.diff !== 0 ? 'bg-[#FFFBEB]' : 'bg-white'}>
+                  <td className="px-3 py-1.5 font-medium text-[#1C1917] whitespace-nowrap">
+                    <span className="font-mono text-[#A8A29E] mr-1.5">{r.code}</span>
+                    {r.name}
+                  </td>
+                  <td className="px-2 py-1.5 text-right tabular-nums text-[#78716C]">{r.upb}</td>
+                  <td className="px-2 py-1.5 text-right tabular-nums font-medium">{r.stock}</td>
+                  <td className="px-2 py-1.5 text-center">
+                    <input
+                      type="number"
+                      min="0"
+                      placeholder="0"
+                      value={r.boxes}
+                      onChange={(e) => setCounts((p) => ({
+                        ...p,
+                        [r.id]: { boxes: e.target.value, loose: p[r.id]?.loose ?? '' }
+                      }))}
+                      className="w-16 text-center px-1.5 py-1 rounded-lg border border-[#E4DDD3] bg-white tabular-nums"
+                    />
+                  </td>
+                  <td className="px-2 py-1.5 text-center">
+                    <input
+                      type="number"
+                      min="0"
+                      placeholder="0"
+                      value={r.loose}
+                      onChange={(e) => setCounts((p) => ({
+                        ...p,
+                        [r.id]: { boxes: p[r.id]?.boxes ?? '', loose: e.target.value }
+                      }))}
+                      className="w-16 text-center px-1.5 py-1 rounded-lg border border-[#E4DDD3] bg-white tabular-nums"
+                    />
+                  </td>
+                  <td className="px-2 py-1.5 text-right tabular-nums font-semibold">
+                    {r.countedTotal !== null ? r.countedTotal : '—'}
+                  </td>
+                  <td className={`px-3 py-1.5 text-right tabular-nums font-semibold ${
+                    !r.hasInput ? 'text-[#C7BFB4]' :
+                    r.diff === 0 ? 'text-[#15803D]' :
+                    r.diff < 0 ? 'text-[#B91C1C]' : 'text-[#0369A1]'
+                  }`}>
+                    {!r.hasInput ? '—' : r.diff === 0 ? '0' : r.diff > 0 ? `+${r.diff}` : r.diff}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <input
+          type="text"
+          placeholder="Nota de auditoría (opcional, ej: Día 0 / cierre de mes)"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD3]"
+        />
+
+        <div className="flex justify-end gap-2 pt-1 border-t border-[#EFEAE2]">
+          <button type="button" onClick={onClose} className="px-3.5 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">
+            Cancelar
+          </button>
+          <button
+            type="button"
+            disabled={saving || editedRows.length === 0}
+            onClick={handleSave}
+            className="px-4 py-2 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer disabled:opacity-45"
+          >
+            {saving ? 'Aplicando...' : `Guardar conteo (${editedRows.length})`}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}

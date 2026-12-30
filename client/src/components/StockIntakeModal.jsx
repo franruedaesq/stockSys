@@ -1,0 +1,555 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Barcode, Copy, FileText, Package, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
+import { apiFetch } from '../lib/api.js';
+import { getCmdMatches, normalizeStr } from '../lib/smartMatch.js';
+import { useToast } from '../context/ToastContext.jsx';
+import { Modal } from './ui.jsx';
+
+const UNIT_MAP = { c: 'box', caja: 'box', cajas: 'box', d: 'dozen', doc: 'dozen', u: 'unit', un: 'unit' };
+
+function parseQuickIntake(raw) {
+  const txt = normalizeStr(raw);
+  if (!txt) return null;
+  // "2c cri", "1c po", "3d hu", "10u ar", "2 cajas criolla"
+  let m = txt.match(/^(\d+)\s*(cajas?|doc|c|d|u)\s+(.+)$/);
+  if (m) {
+    return { qty: parseInt(m[1], 10), unitMode: UNIT_MAP[m[2]] || 'box', query: m[3].trim() };
+  }
+  // "2c" / "2 cri" -> defaults to box
+  m = txt.match(/^(\d+)\s+([a-z].*)$/);
+  if (m) {
+    return { qty: parseInt(m[1], 10), unitMode: 'box', query: m[2].trim() };
+  }
+  return null;
+}
+
+function calcUnits(row) {
+  const q = Math.max(0, Math.floor(Number(row.qty) || 0));
+  if (row.unitMode === 'box') return q * Math.max(1, Math.floor(Number(row.unitsPerBox) || 48));
+  if (row.unitMode === 'dozen') return q * 12;
+  return q;
+}
+
+export default function StockIntakeModal({ open, onClose, products = [], boxTemplates = [], preselectProduct = null, onSaved }) {
+  const { showToast } = useToast();
+  const [sourceTab, setSourceTab] = useState('quick'); // 'quick' | 'templates' | 'import' | 'ai'
+  const [barcodeMode, setBarcodeMode] = useState(false);
+  const [quickText, setQuickText] = useState('');
+  const [defaultUnitMode, setDefaultUnitMode] = useState('box');
+  const [draft, setDraft] = useState([]);
+  const [pasteText, setPasteText] = useState('');
+  const [parsing, setParsing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [reason, setReason] = useState('Remito / Ingreso');
+  const [note, setNote] = useState('');
+  const quickRef = useRef(null);
+  const fileRef = useRef(null);
+  const uidRef = useRef(1);
+
+  const trackableProducts = useMemo(() => products.filter((p) => p.trackStock), [products]);
+  const prodById = useMemo(() => Object.fromEntries(products.map((p) => [p.id, p])), [products]);
+
+  useEffect(() => {
+    if (!open) return;
+    setDraft(
+      preselectProduct
+        ? [{
+            uid: uidRef.current++,
+            productId: preselectProduct.id,
+            qty: 1,
+            unitMode: 'box',
+            unitsPerBox: preselectProduct.effectiveUnitsPerBox || 48,
+            confidence: 'high',
+            rawLine: ''
+          }]
+        : []
+    );
+    setQuickText('');
+    setPasteText('');
+    setReason('Remito / Ingreso');
+    setNote('');
+    setSourceTab('quick');
+    setTimeout(() => quickRef.current?.focus(), 60);
+  }, [open, preselectProduct]);
+
+  const addOrBumpDraft = (product, qty, unitMode, unitsPerBox, meta = {}) => {
+    const upb = Math.max(1, Number(unitsPerBox || product?.effectiveUnitsPerBox) || 48);
+    setDraft((prev) => {
+      if (meta.mergeIfSame && product) {
+        const idx = prev.findIndex((r) => r.productId === product.id && r.unitMode === unitMode && r.unitsPerBox === upb);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], qty: Number(copy[idx].qty) + Number(qty) };
+          return copy;
+        }
+      }
+      return [
+        ...prev,
+        {
+          uid: uidRef.current++,
+          productId: product ? product.id : null,
+          qty: Math.max(0, Math.floor(Number(qty) || 0)),
+          unitMode: unitMode || 'box',
+          unitsPerBox: upb,
+          confidence: meta.confidence || (product ? 'high' : 'unmatched'),
+          rawLine: meta.rawLine || '',
+          query: meta.query || ''
+        }
+      ];
+    });
+  };
+
+  function handleQuickKeyDown(e) {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const raw = quickText.trim();
+    if (!raw) return;
+
+    // Barcode mode: match exact barcode first
+    if (barcodeMode) {
+      const found = products.find((p) => p.barcode && p.barcode.trim() === raw);
+      if (found) {
+        addOrBumpDraft(found, 1, defaultUnitMode, found.effectiveUnitsPerBox, { mergeIfSame: true });
+        setQuickText('');
+        showToast(`+1 ${defaultUnitMode === 'box' ? 'caja' : defaultUnitMode === 'dozen' ? 'doc' : 'u.'} ${found.name}`, { type: 'success', duration: 1500 });
+        return;
+      }
+      showToast(`Código de barras no encontrado: ${raw}`, { type: 'warning' });
+      setQuickText('');
+      return;
+    }
+
+    // Quick keyboard syntax: "2c cri", "1c po", "3d hu"
+    const parsed = parseQuickIntake(raw);
+    if (!parsed) {
+      // Try exact barcode even if toggle is off
+      const byBc = products.find((p) => p.barcode && p.barcode.trim() === raw);
+      if (byBc) {
+        addOrBumpDraft(byBc, 1, defaultUnitMode, byBc.effectiveUnitsPerBox, { mergeIfSame: true });
+        setQuickText('');
+        return;
+      }
+      showToast('Usá ej: 2c cri · 3d hu · 10u po', { type: 'warning' });
+      return;
+    }
+
+    const { items } = getCmdMatches(parsed.query, products);
+    if (items.length === 0) {
+      showToast(`Sin coincidencias para "${parsed.query}"`, { type: 'warning' });
+      return;
+    }
+    const target = items[0].p;
+    addOrBumpDraft(target, parsed.qty, parsed.unitMode, target.effectiveUnitsPerBox, { mergeIfSame: true });
+    setQuickText('');
+  }
+
+  function applyTemplate(tpl) {
+    if (!tpl?.items?.length) return;
+    for (const it of tpl.items) {
+      const prod = prodById[it.productId];
+      if (!prod) continue;
+      addOrBumpDraft(prod, it.qty, 'unit', prod.effectiveUnitsPerBox, { mergeIfSame: true });
+    }
+    showToast(`Agregada "${tpl.name}"`, { type: 'success', duration: 1800 });
+  }
+
+  async function runParse({ text = '', pdfBase64 = '', format = 'auto' }) {
+    setParsing(true);
+    try {
+      const res = await apiFetch('/api/stock/parse-remito', {
+        method: 'POST',
+        body: { text, pdfBase64, format, defaultUnitMode }
+      });
+      if (!res.lines || res.lines.length === 0) {
+        showToast('No se detectaron líneas de productos.', { type: 'warning' });
+        return;
+      }
+      const nextRows = res.lines.map((l) => ({
+        uid: uidRef.current++,
+        productId: l.productId,
+        qty: l.qty || 1,
+        unitMode: l.unitMode || defaultUnitMode,
+        unitsPerBox: l.unitsPerBox || 48,
+        confidence: l.confidence || (l.productId ? 'review' : 'unmatched'),
+        rawLine: l.rawLine || '',
+        query: l.query || ''
+      }));
+      setDraft((prev) => [...prev, ...nextRows]);
+      showToast(`${nextRows.length} líneas cargadas al borrador`, { type: 'success' });
+      setPasteText('');
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  function handleFileChange(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    const isPdf = file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf';
+    if (isPdf) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        runParse({ pdfBase64: b64, format: 'text' });
+      };
+      reader.readAsDataURL(file);
+    } else {
+      const reader = new FileReader();
+      reader.onload = () => runParse({ text: String(reader.result || ''), format: 'auto' });
+      reader.readAsText(file, 'utf-8');
+    }
+  }
+
+  async function handleCopyAiPrompt() {
+    try {
+      const res = await apiFetch('/api/stock/ai-prompt?mode=intake');
+      await navigator.clipboard.writeText(res.prompt);
+      showToast('Prompt copiado · Pegalo en Gemini, ChatGPT o Claude', { type: 'success' });
+    } catch (err) {
+      showToast(err.message || 'No se pudo copiar el prompt', { type: 'error' });
+    }
+  }
+
+  function updateRow(uid, patch) {
+    setDraft((prev) => prev.map((r) => {
+      if (r.uid !== uid) return r;
+      const next = { ...r, ...patch };
+      if (patch.productId !== undefined) {
+        const p = prodById[Number(patch.productId)];
+        if (p) {
+          next.productId = p.id;
+          next.unitsPerBox = p.effectiveUnitsPerBox || 48;
+          next.confidence = 'high';
+        }
+      }
+      return next;
+    }));
+  }
+
+  const totalUnits = useMemo(() => draft.reduce((acc, r) => acc + (r.productId ? calcUnits(r) : 0), 0), [draft]);
+  const reviewCount = useMemo(() => draft.filter((r) => r.confidence !== 'high' || !r.productId).length, [draft]);
+  const validRows = useMemo(() => draft.filter((r) => Number(r.productId) > 0 && Number(r.qty) > 0), [draft]);
+
+  async function handleConfirm() {
+    if (validRows.length === 0) {
+      showToast('Agregá al menos un producto con cantidad > 0.', { type: 'warning' });
+      return;
+    }
+    setSaving(true);
+    try {
+      await apiFetch('/api/stock/in', {
+        method: 'POST',
+        body: {
+          reason,
+          note,
+          items: validRows.map((r) => ({
+            productId: Number(r.productId),
+            qty: Math.floor(Number(r.qty)),
+            unitMode: r.unitMode,
+            unitsPerBox: r.unitMode === 'box' ? Math.max(1, Math.floor(Number(r.unitsPerBox) || 48)) : undefined
+          }))
+        }
+      });
+      showToast(`Ingreso confirmado (+${totalUnits} u.)`, { type: 'success' });
+      onSaved?.();
+      onClose?.();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Ingreso de stock / Remitos"
+      subtitle="Todo pasa por borrador editable antes de confirmar"
+      maxWidth="max-w-3xl"
+    >
+      <div className="space-y-3.5 text-xs">
+        {/* Source Tabs */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1 bg-[#F5F2EC] p-0.5 rounded-xl">
+            {[
+              { id: 'quick', label: 'Teclado / Escáner', icon: Barcode },
+              { id: 'templates', label: `Cajas surtidas (${boxTemplates.length})`, icon: Package },
+              { id: 'import', label: 'PDF / CSV', icon: Upload },
+              { id: 'ai', label: 'Borrador IA', icon: Sparkles }
+            ].map((t) => {
+              const Icon = t.icon;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setSourceTab(t.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium cursor-pointer transition ${
+                    sourceTab === t.id ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C] hover:text-[#1C1917]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" /> {t.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <select
+            value={defaultUnitMode}
+            onChange={(e) => setDefaultUnitMode(e.target.value)}
+            className="px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]"
+            title="Unidad por defecto al importar o escanear"
+          >
+            <option value="box">Por defecto: Cajas</option>
+            <option value="dozen">Por defecto: Docenas</option>
+            <option value="unit">Por defecto: Unidades</option>
+          </select>
+        </div>
+
+        {/* Tab body */}
+        {sourceTab === 'quick' && (
+          <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+            <input
+              ref={quickRef}
+              type="text"
+              value={quickText}
+              onChange={(e) => setQuickText(e.target.value)}
+              onKeyDown={handleQuickKeyDown}
+              placeholder={barcodeMode ? 'Escaneá código de barras + Enter...' : 'Ej: 2c cri · 1c po · 3d hu · Enter'}
+              className="flex-1 min-w-[200px] h-9 px-3 rounded-lg border border-[#D6CFC5] bg-white font-medium focus:outline-none focus:border-[#D95D39]"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setBarcodeMode((v) => !v);
+                quickRef.current?.focus();
+              }}
+              className={`h-9 px-3 rounded-lg border inline-flex items-center gap-1.5 font-medium cursor-pointer ${
+                barcodeMode ? 'bg-[#292524] text-white border-[#292524]' : 'bg-white border-[#E4DDD3] text-[#57534E]'
+              }`}
+            >
+              <Barcode className="w-3.5 h-3.5" /> Lector USB
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const first = trackableProducts[0] || products[0];
+                if (first) addOrBumpDraft(first, 1, defaultUnitMode, first.effectiveUnitsPerBox);
+              }}
+              className="h-9 px-3 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] inline-flex items-center gap-1 font-medium cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Fila
+            </button>
+          </div>
+        )}
+
+        {sourceTab === 'templates' && (
+          <div className="p-2.5 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+            {boxTemplates.length === 0 ? (
+              <p className="text-[#78716C] py-2 text-center">Creá plantillas de Caja Surtida en Catálogo → Cajas Surtidas.</p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {boxTemplates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => applyTemplate(tpl)}
+                    className="px-3 py-2 rounded-xl bg-white border border-[#E4DDD3] hover:border-[#D95D39] text-left cursor-pointer transition"
+                  >
+                    <div className="font-semibold text-[#1C1917]">{tpl.name}</div>
+                    <div className="text-[#78716C] mt-0.5">{tpl.items.map((i) => `${i.qty}×${i.code}`).join(' · ')}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {sourceTab === 'import' && (
+          <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[#57534E]">
+              <FileText className="w-4 h-4 shrink-0" />
+              <span>Importá un remito PDF digital o archivo CSV / TXT (100% offline).</span>
+            </div>
+            <input ref={fileRef} type="file" accept=".pdf,.csv,.txt,.json" onChange={handleFileChange} className="hidden" />
+            <button
+              type="button"
+              disabled={parsing}
+              onClick={() => fileRef.current?.click()}
+              className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer disabled:opacity-50"
+            >
+              {parsing ? 'Leyendo...' : 'Elegir archivo'}
+            </button>
+          </div>
+        )}
+
+        {sourceTab === 'ai' && (
+          <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[#57534E]">Usá tu propio ChatGPT, Gemini o Claude ($0 API).</span>
+              <button
+                type="button"
+                onClick={handleCopyAiPrompt}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" /> Copiar Skill / Prompt
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              placeholder='Pegá acá el JSON o CSV que devolvió la IA (ej: [{"code":"CR","qty":2,"unitMode":"box"}])'
+              className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white font-mono text-xs focus:outline-none focus:border-[#D95D39]"
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={parsing || !pasteText.trim()}
+                onClick={() => runParse({ text: pasteText, format: 'auto' })}
+                className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer disabled:opacity-45"
+              >
+                {parsing ? 'Procesando...' : 'Cargar al borrador'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Editable Draft Table */}
+        <div className="border border-[#E4DDD3] rounded-xl overflow-hidden">
+          <div className="px-3 py-2 bg-[#FAF8F5] border-b border-[#EFEAE2] flex items-center justify-between gap-2">
+            <span className="font-semibold text-[#1C1917]">
+              Borrador ({draft.length})
+              {reviewCount > 0 && <span className="ml-2 text-[#B45309] font-medium">{reviewCount} a revisar</span>}
+            </span>
+            <span className="font-semibold text-[#15803D] tabular-nums">+{totalUnits} u.</span>
+          </div>
+
+          {draft.length === 0 ? (
+            <div className="py-8 text-center text-[#A8A29E]">
+              Sin líneas todavía. Usá el teclado rápido, una caja surtida o importá un PDF/CSV/IA.
+            </div>
+          ) : (
+            <div className="max-h-[260px] overflow-y-auto divide-y divide-[#F0EBE3]">
+              {draft.map((row) => {
+                const isOk = row.confidence === 'high' && row.productId;
+                return (
+                  <div
+                    key={row.uid}
+                    className={`px-3 py-2 flex flex-wrap items-center gap-2 ${
+                      !row.productId ? 'bg-[#FEF2F2]' : !isOk ? 'bg-[#FFFBEB]' : 'bg-white'
+                    }`}
+                  >
+                    <select
+                      value={row.productId || ''}
+                      onChange={(e) => updateRow(row.uid, { productId: e.target.value })}
+                      className="flex-1 min-w-[160px] px-2 py-1 rounded-lg border border-[#E4DDD3] bg-white font-medium"
+                    >
+                      <option value="">— Elegir variedad —</option>
+                      {products.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.code} · {p.name} ({p.stock})
+                        </option>
+                      ))}
+                    </select>
+
+                    <input
+                      type="number"
+                      min="1"
+                      value={row.qty}
+                      onChange={(e) => updateRow(row.uid, { qty: e.target.value })}
+                      className="w-16 text-center px-1.5 py-1 rounded-lg border border-[#D6CFC5] font-semibold tabular-nums"
+                    />
+
+                    <select
+                      value={row.unitMode}
+                      onChange={(e) => updateRow(row.uid, { unitMode: e.target.value })}
+                      className="px-2 py-1 rounded-lg border border-[#E4DDD3] bg-white"
+                    >
+                      <option value="box">Cajas</option>
+                      <option value="dozen">Docenas</option>
+                      <option value="unit">Unid.</option>
+                    </select>
+
+                    {row.unitMode === 'box' && (
+                      <div className="inline-flex items-center gap-1 text-[#78716C]">
+                        <span>×</span>
+                        <input
+                          type="number"
+                          min="1"
+                          value={row.unitsPerBox}
+                          onChange={(e) => updateRow(row.uid, { unitsPerBox: e.target.value })}
+                          title="Unidades por caja para este remito"
+                          className="w-14 text-center px-1 py-1 rounded-lg border border-[#E4DDD3] bg-white tabular-nums"
+                        />
+                      </div>
+                    )}
+
+                    <span className="w-16 text-right font-semibold text-[#15803D] tabular-nums">
+                      +{calcUnits(row)} u.
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={() => setDraft((prev) => prev.filter((x) => x.uid !== row.uid))}
+                      className="p-1 text-[#A8A29E] hover:text-[#B91C1C] cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Reason & Note */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <input
+            type="text"
+            placeholder="Motivo (ej: Remito #452)"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
+          />
+          <input
+            type="text"
+            placeholder="Nota (opcional)"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]"
+          />
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#EFEAE2]">
+          <button
+            type="button"
+            disabled={draft.length === 0}
+            onClick={() => setDraft([])}
+            className="text-[#78716C] hover:text-[#B91C1C] disabled:opacity-35 cursor-pointer"
+          >
+            Limpiar borrador
+          </button>
+          <div className="flex gap-2">
+            <button type="button" onClick={onClose} className="px-3.5 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={saving || validRows.length === 0}
+              onClick={handleConfirm}
+              className="px-4 py-2 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer disabled:opacity-45"
+            >
+              {saving ? 'Guardando...' : `Confirmar ingreso (+${totalUnits} u.)`}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}

@@ -1,0 +1,1162 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HelpCircle, Plus, RotateCcw, Settings, Trash2, Wallet } from 'lucide-react';
+import { apiFetch } from '../lib/api.js';
+import { fmtMoney } from '../lib/format.js';
+import {
+  getCmdMatches,
+  needsHighQtyConfirm,
+  parseCommand
+} from '../lib/smartMatch.js';
+import { useAuth } from '../context/AuthContext.jsx';
+import { useSettings } from '../context/SettingsContext.jsx';
+import { useToast } from '../context/ToastContext.jsx';
+import HighQtyConfirmModal from '../components/HighQtyConfirmModal.jsx';
+import ReceiptPreviewModal from '../components/ReceiptPreviewModal.jsx';
+
+const PAYMENTS = ['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'];
+
+function getDynamicBills(total) {
+  if (total <= 0) return [];
+  const denoms = [5000, 10000, 15000, 20000, 30000, 40000, 50000, 100000];
+  const bills = denoms.filter((d) => d > total).slice(0, 3);
+  if (bills.length < 3) {
+    const step = 10000;
+    let next = Math.ceil((total + 1) / step) * step;
+    while (bills.length < 3) {
+      if (!bills.includes(next)) bills.push(next);
+      next += step;
+    }
+  }
+  return bills;
+}
+
+export default function PosPage({ onRefreshOven, onNavigate }) {
+  const { user } = useAuth();
+  const { settings } = useSettings();
+  const { showToast } = useToast();
+  const posCfg = settings.pos || {};
+  const canConfig = user?.role === 'owner' || Boolean(user?.canConfigurePos);
+
+  const [products, setProducts] = useState([]);
+  const [categories, setCategories] = useState([]);
+  const [cashSession, setCashSession] = useState(null);
+  const [promos, setPromos] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const [cart, setCart] = useState({});
+  const [lastChangedId, setLastChangedId] = useState(null);
+  const [cooking, setCooking] = useState('Horneadas');
+  const [showMeta, setShowMeta] = useState(false);
+  const [customerName, setCustomerName] = useState('');
+  const [note, setNote] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState('Efectivo');
+  const [cashPaid, setCashPaid] = useState('');
+  const [mixedPay, setMixedPay] = useState({ Efectivo: '', 'Transferencia / QR': '', Tarjeta: '' });
+  const [submitting, setSubmitting] = useState(false);
+
+  // Command input (Block 1)
+  const [cmdText, setCmdText] = useState('');
+  const [cmdSelectedIdx, setCmdSelectedIdx] = useState(0);
+  const [cmdFocused, setCmdFocused] = useState(false);
+  const [cmdHistory, setCmdHistory] = useState([]); // [{ uid, id, name, delta }]
+  const [guideOpen, setGuideOpen] = useState(false);
+  const cmdInputRef = useRef(null);
+  const guideRef = useRef(null);
+  const cmdUidRef = useRef(1);
+
+  // Cards state (Block 2)
+  const [cardFilter, setCardFilter] = useState('Todas');
+  const [editingQtyId, setEditingQtyId] = useState(null);
+  const [editingQtyVal, setEditingQtyVal] = useState('');
+  const cardInputRefs = useRef({});
+
+  // Modals
+  const [pendingHighQty, setPendingHighQty] = useState(null);
+  const [receiptData, setReceiptData] = useState(null);
+  const flashTimer = useRef(null);
+
+  const loadPosData = useCallback(async () => {
+    try {
+      const [prods, cats, cash, promoList] = await Promise.all([
+        apiFetch('/api/products'),
+        apiFetch('/api/categories'),
+        apiFetch('/api/cash/current'),
+        apiFetch('/api/promos')
+      ]);
+      setProducts(prods);
+      setCategories(cats);
+      setCashSession(cash.session);
+      setPromos(promoList.filter((p) => p.active));
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setLoading(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    loadPosData();
+  }, [loadPosData]);
+
+  useEffect(() => {
+    if (!loading && posCfg.showKeyboardBlock !== false) {
+      const t = setTimeout(() => cmdInputRef.current?.focus(), 60);
+      return () => clearTimeout(t);
+    }
+  }, [loading, posCfg.showKeyboardBlock]);
+
+  useEffect(() => {
+    if (!guideOpen) return;
+    const onOutside = (e) => {
+      if (guideRef.current && !guideRef.current.contains(e.target)) {
+        setGuideOpen(false);
+      }
+    };
+    const onEsc = (e) => {
+      if (e.key === 'Escape') setGuideOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [guideOpen]);
+
+  const productMap = useMemo(
+    () => Object.fromEntries(products.map((p) => [p.id, p])),
+    [products]
+  );
+
+  const cartItems = useMemo(() => {
+    return Object.entries(cart)
+      .map(([idStr, qty]) => {
+        const p = productMap[Number(idStr)];
+        if (!p || !qty || qty <= 0) return null;
+        return { product: p, qty, subtotal: p.price * qty };
+      })
+      .filter(Boolean);
+  }, [cart, productMap]);
+
+  const { units, varieties, subtotal, discount, total } = useMemo(() => {
+    const u = cartItems.reduce((a, i) => a + i.qty, 0);
+    const sub = cartItems.reduce((a, i) => a + i.subtotal, 0);
+    let bestDisc = 0;
+    for (const rule of promos) {
+      const elig = rule.categoryId
+        ? cartItems.filter((i) => i.product.categoryId === rule.categoryId)
+        : cartItems;
+      const eq = elig.reduce((a, i) => a + i.qty, 0);
+      const es = elig.reduce((a, i) => a + i.subtotal, 0);
+      if (eq < rule.minQty) continue;
+      let d = 0;
+      if (rule.discountType === 'percent') d = Math.round((es * rule.discountValue) / 100);
+      else if (rule.discountType === 'per_unit') d = Math.floor(eq / rule.minQty) * rule.minQty * rule.discountValue;
+      else if (rule.discountType === 'fixed_total') {
+        const avg = es / eq;
+        d = Math.max(0, Math.round(Math.floor(eq / rule.minQty) * (avg * rule.minQty - rule.discountValue)));
+      }
+      if (d > bestDisc) bestDisc = d;
+    }
+    return {
+      units: u,
+      varieties: cartItems.length,
+      subtotal: sub,
+      discount: Math.min(sub, bestDisc),
+      total: Math.max(0, sub - Math.min(sub, bestDisc))
+    };
+  }, [cartItems, promos]);
+
+  const triggerFlash = useCallback((id) => {
+    setLastChangedId(id);
+    clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setLastChangedId(null), 500);
+  }, []);
+
+  const allowNeg = Boolean(posCfg.allowNegativeStock);
+
+  const applyQtyChange = useCallback((id, qty, { forceDelta = false, source = 'cards', refocusCmd = false } = {}) => {
+    const p = productMap[id];
+    if (!p) return { ok: false, applied: 0 };
+    if (p.trackStock && !allowNeg && p.stock <= 0) {
+      showToast(`${p.name} está sin stock`, { type: 'warning' });
+      return { ok: false, applied: 0 };
+    }
+
+    const current = cart[id] || 0;
+    let next = forceDelta ? current + qty : qty;
+    if (next <= 0) next = 0;
+    if (p.trackStock && !allowNeg && next > p.stock) {
+      next = p.stock;
+      showToast(`Solo hay ${p.stock} u. de ${p.name}`, { type: 'warning' });
+    } else if (p.trackStock && allowNeg && next > p.stock) {
+      showToast(`${p.name} quedará con stock negativo (${p.stock - next})`, { type: 'warning', duration: 2400 });
+    }
+    const delta = next - current;
+
+    setCart((prev) => {
+      const copy = { ...prev };
+      if (next <= 0) delete copy[id];
+      else copy[id] = next;
+      return copy;
+    });
+
+    if (delta !== 0) {
+      triggerFlash(id);
+      if (source === 'keyboard') {
+        setCmdHistory((prev) => [{ uid: cmdUidRef.current++, id: p.id, name: p.name, delta }, ...prev].slice(0, 5));
+      }
+    }
+
+    if (source === 'keyboard') {
+      setCmdText('');
+      setCmdSelectedIdx(0);
+      if (refocusCmd) setTimeout(() => cmdInputRef.current?.focus(), 20);
+    }
+
+    return { ok: true, applied: delta };
+  }, [productMap, cart, allowNeg, showToast, triggerFlash]);
+
+  const requestOrApplyQty = useCallback((req) => {
+    const p = productMap[req.id];
+    if (!p) return;
+    if (p.trackStock && !allowNeg && p.stock <= 0) {
+      showToast(`${p.name} está sin stock`, { type: 'warning' });
+      return;
+    }
+    if (req.qty > 0 && needsHighQtyConfirm(req.qty, posCfg)) {
+      setPendingHighQty(req);
+      return;
+    }
+    applyQtyChange(req.id, req.qty, req);
+  }, [productMap, posCfg, allowNeg, applyQtyChange, showToast]);
+
+  const undoLastCmd = useCallback(() => {
+    if (cmdHistory.length === 0) return false;
+    const latest = cmdHistory[0];
+    setCart((prev) => {
+      const next = (prev[latest.id] || 0) - latest.delta;
+      const copy = { ...prev };
+      if (next <= 0) delete copy[latest.id];
+      else copy[latest.id] = next;
+      return copy;
+    });
+    setCmdHistory((prev) => prev.slice(1));
+    showToast(`Deshecho: ${latest.delta > 0 ? '+' : ''}${latest.delta}× ${latest.name}`);
+    return true;
+  }, [cmdHistory, showToast]);
+
+  // Parsed keyboard command + matches
+  const parsedCmd = useMemo(() => parseCommand(cmdText), [cmdText]);
+  const cmdMatches = useMemo(() => getCmdMatches(parsedCmd.query, products), [parsedCmd.query, products]);
+  const showDropdown = cmdFocused && (parsedCmd.pendingQty || Boolean(parsedCmd.valid && parsedCmd.query));
+
+  function handleCmdKeydown(e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !cmdText.trim()) {
+      if (undoLastCmd()) e.preventDefault();
+      return;
+    }
+    if (e.key === 'Backspace' && !cmdText && cmdHistory.length > 0) {
+      e.preventDefault();
+      undoLastCmd();
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (cmdMatches.items.length > 0) {
+        setCmdSelectedIdx((prev) => (prev + 1) % cmdMatches.items.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (cmdMatches.items.length > 0) {
+        setCmdSelectedIdx((prev) => (prev - 1 + cmdMatches.items.length) % cmdMatches.items.length);
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (parsedCmd.pendingQty) {
+        return;
+      }
+      if (!parsedCmd.valid || !parsedCmd.query) return;
+      if (cmdMatches.items.length === 0) {
+        showToast(`Sin coincidencias para "${parsedCmd.query}"`, { type: 'warning' });
+        return;
+      }
+      const target = (cmdMatches.items[cmdSelectedIdx] || cmdMatches.items[0]).p;
+      requestOrApplyQty({ id: target.id, qty: parsedCmd.qty, forceDelta: true, source: 'keyboard', refocusCmd: true });
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setCmdText('');
+      setCmdSelectedIdx(0);
+    }
+  }
+
+  function submitCardInput(productId) {
+    const el = cardInputRefs.current[productId];
+    if (!el) return;
+    const raw = el.value.trim();
+    if (!raw) return;
+    const parsed = Math.floor(Number(raw));
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      el.value = '';
+      return;
+    }
+    requestOrApplyQty({
+      id: productId,
+      qty: parsed,
+      forceDelta: posCfg.qtyRepeatMode === 'sum',
+      source: 'cards'
+    });
+    el.value = '';
+  }
+
+  function commitInlineQty(productId) {
+    const raw = editingQtyVal.trim();
+    setEditingQtyId(null);
+    setEditingQtyVal('');
+    if (raw === '') return;
+    const parsed = Math.floor(Number(raw));
+    if (!Number.isFinite(parsed) || parsed < 0) return;
+    requestOrApplyQty({ id: productId, qty: parsed, forceDelta: false, source: 'cards' });
+  }
+
+  const clearCart = useCallback(() => {
+    setCart({});
+    setCooking('Horneadas');
+    setCustomerName('');
+    setNote('');
+    setShowMeta(false);
+    setPaymentMethod('Efectivo');
+    setCashPaid('');
+    setMixedPay({ Efectivo: '', 'Transferencia / QR': '', Tarjeta: '' });
+    setCmdHistory([]);
+    if (cardFilter === 'Seleccionados') setCardFilter('Todas');
+  }, [cardFilter]);
+
+  const cashNum = Number(cashPaid) || 0;
+  const hasCashShortfall = paymentMethod === 'Efectivo' && cashPaid !== '' && cashNum > 0 && cashNum < total;
+  const change = cashNum - total;
+  const mixedSum = (Number(mixedPay.Efectivo) || 0) + (Number(mixedPay['Transferencia / QR']) || 0) + (Number(mixedPay.Tarjeta) || 0);
+  const mixedInvalid = paymentMethod === 'Mixto' && mixedSum !== total;
+
+  const handleConfirmOrder = useCallback(async () => {
+    if (units === 0 || submitting || pendingHighQty || receiptData) return;
+    if (hasCashShortfall) {
+      showToast(`Faltan ${fmtMoney(total - cashNum)} para cubrir el total`, { type: 'warning' });
+      return;
+    }
+    if (mixedInvalid) {
+      showToast(`El pago mixto (${fmtMoney(mixedSum)}) debe sumar ${fmtMoney(total)}`, { type: 'warning' });
+      return;
+    }
+
+    const payloadItems = cartItems.map((i) => ({ productId: i.product.id, qty: i.qty }));
+    const breakdown = {
+      Efectivo: Number(mixedPay.Efectivo) || 0,
+      'Transferencia / QR': Number(mixedPay['Transferencia / QR']) || 0,
+      Tarjeta: Number(mixedPay.Tarjeta) || 0
+    };
+
+    setSubmitting(true);
+    try {
+      const res = await apiFetch('/api/orders', {
+        method: 'POST',
+        body: {
+          items: payloadItems,
+          cooking,
+          customerName,
+          note,
+          paymentMethod,
+          paymentBreakdown: paymentMethod === 'Mixto' ? breakdown : {},
+          cashPaid: paymentMethod === 'Efectivo' ? (cashNum || total) : 0
+        }
+      });
+
+      const warnings = res.printResult?.warnings || [];
+      const printedPhysically = settings.printer?.mode && settings.printer.mode !== 'preview' && warnings.length === 0;
+      const savedOrder = res.order;
+
+      clearCart();
+      await Promise.all([loadPosData(), onRefreshOven()]);
+
+      if (printedPhysically) {
+        const vueltoTxt = savedOrder.payment_method === 'Efectivo' && savedOrder.change_amount > 0
+          ? ` · Vuelto ${fmtMoney(savedOrder.change_amount)}`
+          : '';
+        showToast(`Pedido #${savedOrder.order_number} impreso${vueltoTxt}`, {
+          type: 'success',
+          duration: 5000,
+          action: {
+            label: 'Ver ticket',
+            onClick: () => setReceiptData({ order: savedOrder, warnings: [] })
+          }
+        });
+        if (posCfg.showKeyboardBlock !== false) {
+          setTimeout(() => cmdInputRef.current?.focus(), 40);
+        }
+      } else {
+        setReceiptData({ order: savedOrder, warnings });
+      }
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setSubmitting(false);
+    }
+  }, [units, submitting, pendingHighQty, receiptData, hasCashShortfall, mixedInvalid, mixedSum, total, cashNum, cartItems, mixedPay, cooking, customerName, note, paymentMethod, settings.printer, clearCart, loadPosData, onRefreshOven, showToast, posCfg.showKeyboardBlock]);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e) => {
+      if (pendingHighQty || receiptData) return;
+      if (e.key === 'F2') {
+        e.preventDefault();
+        if (posCfg.showKeyboardBlock !== false) cmdInputRef.current?.focus();
+      } else if (e.key === 'F12') {
+        e.preventDefault();
+        handleConfirmOrder();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && posCfg.showKeyboardBlock !== false) {
+        const isOtherInput = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) && document.activeElement !== cmdInputRef.current;
+        if (!isOtherInput && !cmdText.trim() && undoLastCmd()) {
+          e.preventDefault();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pendingHighQty, receiptData, posCfg.showKeyboardBlock, handleConfirmOrder, cmdText, undoLastCmd]);
+
+  // Filter chips for cards block (hide Seleccionados when cart empty)
+  const cardFilterOptions = useMemo(() => {
+    const catNames = categories
+      .filter((c) => products.some((p) => p.categoryId === c.id))
+      .map((c) => c.name);
+    const base = ['Todas'];
+    if (varieties > 0) base.push('Seleccionados');
+    base.push('★ Top');
+    return [...base, ...catNames];
+  }, [categories, products, varieties]);
+
+  const filteredCards = useMemo(() => {
+    return products.filter((p) => {
+      if (cardFilter === 'Seleccionados' && !(cart[p.id] > 0)) return false;
+      if (cardFilter === '★ Top' && !p.isBestSeller) return false;
+      if (
+        cardFilter !== 'Todas' &&
+        cardFilter !== 'Seleccionados' &&
+        cardFilter !== '★ Top' &&
+        p.categoryName !== cardFilter
+      ) return false;
+      return true;
+    });
+  }, [products, cardFilter, cart]);
+
+  const groupedCategories = useMemo(() => {
+    return categories
+      .map((cat) => ({
+        cat,
+        items: filteredCards.filter((p) => p.categoryId === cat.id)
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [categories, filteredCards]);
+
+  if (loading) {
+    return <div className="py-16 text-center text-sm text-[#78716C]">Cargando...</div>;
+  }
+
+  const showKeyboard = posCfg.showKeyboardBlock !== false;
+  const showCards = posCfg.showCardsBlock !== false;
+  const cardMode = posCfg.cardInputMode === 'input' ? 'input' : 'click';
+  const showInlineGuide = posCfg.showCodeGuideBlock !== false || (!showCards && !showKeyboard);
+  const dynamicBills = getDynamicBills(total);
+  const hasMeta = Boolean(customerName.trim() || note.trim());
+
+  return (
+    <div className="grid grid-cols-1 min-[740px]:grid-cols-[minmax(0,1fr)_310px] xl:grid-cols-[minmax(0,1fr)_340px] gap-4 items-start">
+      {/* LEFT COLUMN */}
+      <section className="min-w-0 space-y-3">
+        {/* BLOCK 1: Single-line Keyboard Bar + Floating Dropdown */}
+        {showKeyboard && (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <input
+                  ref={cmdInputRef}
+                  type="text"
+                  value={cmdText}
+                  autoComplete="off"
+                  onFocus={() => setCmdFocused(true)}
+                  onBlur={() => setTimeout(() => setCmdFocused(false), 150)}
+                  onChange={(e) => {
+                    setCmdText(e.target.value);
+                    setCmdSelectedIdx(0);
+                  }}
+                  onKeyDown={handleCmdKeydown}
+                  placeholder="4 cri · Enter"
+                  className="w-full h-11 pl-3.5 pr-12 text-sm font-medium rounded-xl border border-[#D6CFC5] bg-white text-[#1C1917] placeholder:text-[#A8A29E] shadow-xs focus:outline-none focus:border-[#D95D39] focus:ring-2 focus:ring-[#D95D39]/20"
+                />
+                <kbd className="hidden sm:inline-flex items-center absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-0.5 rounded bg-[#F5F2EC] border border-[#E4DDD3] text-xs font-mono text-[#78716C] pointer-events-none">
+                  F2
+                </kbd>
+
+                {/* Floating Dropdown (never shifts grid below!) */}
+                {showDropdown && (
+                  <div className="absolute left-0 right-0 top-full mt-1.5 z-30 bg-white border border-[#E4DDD3] rounded-xl shadow-lg overflow-hidden">
+                    {parsedCmd.pendingQty ? (
+                      <div className="px-3.5 py-2.5 text-xs text-[#78716C]">
+                        <span className="font-semibold text-[#1C1917] tabular-nums">{parsedCmd.qty}×</span> — escribí el gusto
+                      </div>
+                    ) : cmdMatches.items.length === 0 ? (
+                      <div className="px-3.5 py-2.5 text-xs text-[#B91C1C]">
+                        Sin coincidencias para "{parsedCmd.query}"
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[#F0EBE3]">
+                        {cmdMatches.ambiguous && (
+                          <div className="px-3 py-1.5 bg-[#FEF3C7] text-[#92400E] text-xs font-medium">
+                            ¿{cmdMatches.items.filter((m) => m.tier === cmdMatches.items[0].tier).slice(0, 2).map((m) => m.p.name).join(' o ')}? Usá ↓ y Enter
+                          </div>
+                        )}
+                        {cmdMatches.items.map((m, idx) => {
+                          const p = m.p;
+                          const isSel = idx === cmdSelectedIdx;
+                          const isTied = cmdMatches.ambiguous && m.tier === cmdMatches.items[0].tier;
+                          const isZero = p.trackStock && p.stock <= 0;
+                          const isOut = isZero && !allowNeg;
+                          const qty = parsedCmd.qty;
+                          const isHigh = !isOut && needsHighQtyConfirm(qty, posCfg);
+
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              disabled={isOut}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                requestOrApplyQty({ id: p.id, qty, forceDelta: true, source: 'keyboard', refocusCmd: true });
+                              }}
+                              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition ${
+                                isOut
+                                  ? 'opacity-45 cursor-not-allowed bg-[#FAF8F5]'
+                                  : isSel && isTied
+                                    ? 'bg-[#FEF3C7] cursor-pointer'
+                                    : isSel
+                                      ? 'bg-[#FFF3EC] cursor-pointer'
+                                      : 'hover:bg-[#FAF8F5] cursor-pointer'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className="px-1.5 py-0.5 rounded font-mono font-semibold text-xs shrink-0"
+                                  style={{ backgroundColor: p.categoryBg, color: p.categoryColor }}
+                                >
+                                  {p.code}
+                                </span>
+                                <span className="font-medium text-sm text-[#1C1917] truncate">{p.name}</span>
+                                {isZero && allowNeg && (
+                                  <span className="text-xs font-medium px-1.5 py-0.5 rounded bg-[#FEE2E2] text-[#B91C1C] shrink-0">
+                                    Stock {p.stock}
+                                  </span>
+                                )}
+                                {isHigh && (
+                                  <span className="text-xs font-medium px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] shrink-0">
+                                    &gt;{posCfg.confirmHighQtyThreshold} u.
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                                <span className={`font-semibold ${isOut ? 'text-[#B91C1C]' : isSel ? 'text-[#B84323]' : 'text-[#44403C]'}`}>
+                                  {isOut ? 'Agotada' : `${qty >= 0 ? '+' : ''}${qty} · ${fmtMoney(Math.abs(qty) * p.price)}`}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Popover Guide button */}
+              <div className="relative shrink-0" ref={guideRef}>
+                <button
+                  type="button"
+                  onClick={() => setGuideOpen((v) => !v)}
+                  title="Guía de códigos"
+                  className={`h-11 w-11 rounded-xl border flex items-center justify-center transition cursor-pointer ${
+                    guideOpen
+                      ? 'bg-[#292524] text-white border-[#292524]'
+                      : 'bg-white border-[#D6CFC5] text-[#57534E] hover:border-[#A8A29E] hover:text-[#1C1917]'
+                  }`}
+                >
+                  <HelpCircle className="w-4 h-4" />
+                </button>
+                {guideOpen && (
+                  <div className="absolute right-0 mt-1.5 w-80 max-w-[90vw] bg-white border border-[#E4DDD3] rounded-xl shadow-xl z-40 p-3 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[#1C1917]">Códigos rápidos</span>
+                      <span className="text-[#78716C]">Click suma +1</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 max-h-72 overflow-y-auto">
+                      {products.map((p) => {
+                        const isOut = p.trackStock && !allowNeg && p.stock <= 0;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            disabled={isOut}
+                            onClick={() => {
+                              requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' });
+                              setGuideOpen(false);
+                            }}
+                            className="flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-[#FAF8F5] text-left text-xs disabled:opacity-40 cursor-pointer"
+                          >
+                            <span className="font-mono font-semibold w-6 shrink-0" style={{ color: p.categoryColor }}>{p.code}</span>
+                            <span className="truncate text-[#1C1917]">{p.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {!cashSession && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('cash')}
+                  className="hidden sm:inline-flex items-center gap-1.5 h-11 px-3 rounded-xl border border-[#FCD34D] bg-[#FEF3C7] text-[#92400E] hover:bg-[#FDE68A] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Wallet className="w-3.5 h-3.5" /> Caja cerrada · Abrir
+                </button>
+              )}
+
+              {canConfig && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('settings', 'pos')}
+                  title="Configurar Mostrador"
+                  className="h-11 w-11 rounded-xl border border-[#D6CFC5] bg-white text-[#78716C] hover:text-[#1C1917] hover:border-[#A8A29E] flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {/* Subtle 1-line last command undo */}
+            {cmdHistory.length > 0 && (
+              <div className="flex items-center gap-1.5 px-1 text-xs text-[#78716C]">
+                <span>
+                  Último: <span className="font-medium text-[#44403C]">{cmdHistory[0].delta > 0 ? '+' : ''}{cmdHistory[0].delta} {cmdHistory[0].name}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    undoLastCmd();
+                    cmdInputRef.current?.focus();
+                  }}
+                  title="Deshacer (Ctrl+Z)"
+                  className="inline-flex items-center gap-0.5 text-[#57534E] hover:text-[#B91C1C] cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" /> Deshacer
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Mobile/narrow closed cash chip */}
+        {(!showKeyboard || true) && !cashSession && (
+          <div className={showKeyboard ? 'sm:hidden' : ''}>
+            <button
+              type="button"
+              onClick={() => onNavigate('cash')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#FCD34D] bg-[#FEF3C7] text-[#92400E] text-xs font-medium cursor-pointer"
+            >
+              <Wallet className="w-3.5 h-3.5" /> Caja cerrada · Abrir
+            </button>
+          </div>
+        )}
+
+        {/* BLOCK 2: CALM UI CARDS */}
+        {showCards && (
+          <div className="space-y-3">
+            {/* Minimal filter pills */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {cardFilterOptions.map((f) => {
+                const active = cardFilter === f;
+                const label = f === 'Seleccionados' ? `Seleccionados (${varieties})` : f;
+                return (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setCardFilter(f)}
+                    className={`px-2.5 py-1 rounded-full text-xs whitespace-nowrap transition cursor-pointer ${
+                      active
+                        ? 'bg-[#292524] text-white font-medium'
+                        : 'bg-white/70 text-[#57534E] border border-[#E8E2D9] hover:bg-white hover:text-[#1C1917]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {groupedCategories.length === 0 ? (
+              <div className="py-8 text-center text-xs text-[#78716C]">Sin productos</div>
+            ) : (
+              groupedCategories.map(({ cat, items }) => (
+                <div key={cat.id} className="space-y-1.5">
+                  {/* Borderless category label */}
+                  <div className="flex items-center gap-1.5 px-0.5 pt-0.5">
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: cat.color_hex }} />
+                    <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
+                      {cat.name}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2">
+                    {items.map((p) => {
+                      const qty = cart[p.id] || 0;
+                      const isZero = p.trackStock && p.stock <= 0;
+                      const isOut = isZero && !allowNeg;
+                      const isLow = p.trackStock && !isZero && p.stock <= p.lowStockThreshold;
+                      const isEditing = editingQtyId === p.id;
+
+                      return (
+                        <div
+                          key={p.id}
+                          onClick={() => {
+                            if (isOut || cardMode !== 'click' || isEditing) return;
+                            requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' });
+                          }}
+                          onContextMenu={(e) => {
+                            if (cardMode !== 'click' || qty <= 0) return;
+                            e.preventDefault();
+                            applyQtyChange(p.id, -1, { forceDelta: true, source: 'cards' });
+                          }}
+                          className={`relative rounded-xl bg-white overflow-hidden pl-3 pr-2.5 py-2.5 flex flex-col justify-between gap-2 transition select-none ${
+                            isOut
+                              ? 'opacity-50 border border-[#EAE5DD] cursor-not-allowed'
+                              : qty > 0
+                                ? 'bg-[#FFF7F2] border-[1.5px] border-[#D95D39] shadow-xs cursor-pointer'
+                                : 'border border-[#EAE5DD] hover:border-[#C9C1B6] hover:shadow-xs cursor-pointer'
+                          }`}
+                          style={{
+                            borderLeftWidth: '4px',
+                            borderLeftColor: isOut ? '#D6CFC5' : p.categoryColor
+                          }}
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <div className="min-w-0">
+                              <div className="font-medium text-sm text-[#1C1917] leading-snug truncate">
+                                {p.name}
+                                {p.isBestSeller && <span className="text-[#D97706] text-xs ml-1">★</span>}
+                              </div>
+                              <div className="flex items-center gap-2 mt-0.5 text-xs tabular-nums">
+                                <span className="text-[#57534E]">{fmtMoney(p.price)}</span>
+                                {p.trackStock && (
+                                  <span className={
+                                    isZero
+                                      ? 'text-[#B91C1C] font-medium'
+                                      : isLow
+                                        ? 'text-[#B45309] font-medium'
+                                        : 'text-[#A8A29E]'
+                                  }>
+                                    {isZero ? (allowNeg ? `${p.stock}` : 'Sin stock') : p.stock}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {qty > 0 && cardMode === 'input' && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-[#D95D39] text-white text-xs font-semibold tabular-nums shrink-0">
+                                {qty}
+                              </span>
+                            )}
+                            {qty === 0 && cardMode === 'click' && (
+                              <span className="text-xs font-mono text-[#C7BFB4] shrink-0">{p.code}</span>
+                            )}
+                          </div>
+
+                          {/* Card Mode A: Click quick (+1) + compact stepper when qty > 0 */}
+                          {cardMode === 'click' && qty > 0 && (
+                            <div
+                              className="flex items-center justify-between gap-1 rounded-lg bg-white border border-[#F3D7CA] p-0.5"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => applyQtyChange(p.id, -1, { forceDelta: true, source: 'cards' })}
+                                className="w-7 h-6 rounded-md hover:bg-[#FAF8F5] text-[#44403C] font-medium text-sm leading-none cursor-pointer"
+                              >
+                                −
+                              </button>
+                              {isEditing ? (
+                                <input
+                                  type="number"
+                                  min="0"
+                                  autoFocus
+                                  value={editingQtyVal}
+                                  onChange={(e) => setEditingQtyVal(e.target.value)}
+                                  onBlur={() => commitInlineQty(p.id)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      commitInlineQty(p.id);
+                                    } else if (e.key === 'Escape') {
+                                      setEditingQtyId(null);
+                                    }
+                                  }}
+                                  className="w-12 h-6 text-center text-xs font-semibold tabular-nums rounded border border-[#D95D39] focus:outline-none"
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  title="Click para escribir cantidad"
+                                  onClick={() => {
+                                    setEditingQtyId(p.id);
+                                    setEditingQtyVal(String(qty));
+                                  }}
+                                  className="flex-1 h-6 text-xs font-semibold text-[#B84323] tabular-nums cursor-text"
+                                >
+                                  {qty}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' })}
+                                className="w-7 h-6 rounded-md hover:bg-[#FAF8F5] text-[#44403C] font-medium text-sm leading-none cursor-pointer"
+                              >
+                                +
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Card Mode B: Direct Input (optional from Config) */}
+                          {cardMode === 'input' && (
+                            <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                              <input
+                                ref={(el) => { cardInputRefs.current[p.id] = el; }}
+                                type="number"
+                                min="1"
+                                disabled={isOut}
+                                placeholder={isOut ? '—' : 'Cant.'}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    submitCardInput(p.id);
+                                  }
+                                }}
+                                className="w-full h-7 px-2 text-xs font-medium tabular-nums rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
+                              />
+                              <button
+                                type="button"
+                                disabled={isOut}
+                                onClick={() => submitCardInput(p.id)}
+                                className="h-7 px-2 rounded-lg bg-[#292524] hover:bg-[#1C1917] text-white text-xs font-medium shrink-0 cursor-pointer disabled:opacity-35"
+                              >
+                                ↵
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* BLOCK 3: Compact Guide (no focus hijack!) */}
+        {showInlineGuide && (
+          <div className="pt-2 border-t border-[#E8E2D9] flex flex-wrap gap-1 min-w-0 max-w-full">
+            {products.map((p) => {
+              const qty = cart[p.id] || 0;
+              const isOut = p.trackStock && !allowNeg && p.stock <= 0;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  disabled={isOut}
+                  onClick={() => requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' })}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-xs shrink-0 transition ${
+                    isOut
+                      ? 'opacity-40 bg-transparent border-[#E8E2D9] cursor-not-allowed'
+                      : qty > 0
+                        ? 'bg-[#FFF3EC] border-[#D95D39] font-medium cursor-pointer'
+                        : 'bg-white border-[#EAE5DD] hover:border-[#C9C1B6] cursor-pointer'
+                  }`}
+                >
+                  <span className="font-mono font-semibold" style={{ color: p.categoryColor }}>{p.code}</span>
+                  <span className="text-[#44403C] max-w-[92px] truncate">{p.name}</span>
+                  {qty > 0 && <span className="text-[#B84323] font-semibold tabular-nums">{qty}</span>}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* RIGHT COLUMN: Fixed-height ticket so Cobrar never clips */}
+      <aside className="bg-white border border-[#E4DDD3] rounded-2xl shadow-sm overflow-hidden flex flex-col min-[740px]:sticky min-[740px]:top-[66px] min-[740px]:h-[calc(100vh-80px)]">
+        {/* Header */}
+        <div className="bg-[#292524] text-white px-3.5 py-2.5 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="font-semibold text-sm truncate">Pedido</h2>
+            {units > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-[#D95D39] text-white text-xs font-semibold tabular-nums">
+                {units} u.
+              </span>
+            )}
+          </div>
+          {units > 0 && (
+            <button
+              type="button"
+              onClick={clearCart}
+              className="flex items-center gap-1 text-xs px-2 py-1 rounded-md text-white/80 hover:text-white hover:bg-white/10 cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" /> Vaciar
+            </button>
+          )}
+        </div>
+
+        {/* Scrollable items */}
+        <div className="flex-1 overflow-y-auto p-3 space-y-1.5 min-h-[120px]">
+          {cartItems.length === 0 ? (
+            <div className="h-full min-h-[110px] flex items-center justify-center text-xs text-[#A8A29E]">
+              Pedido vacío
+            </div>
+          ) : (
+            cartItems.map(({ product: p, qty, subtotal: sub }) => (
+              <div
+                key={p.id}
+                className={`flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg bg-[#FAF8F5] border border-[#EFEAE2] ${
+                  lastChangedId === p.id ? 'flash-item' : ''
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-1.5 h-5 rounded-full shrink-0" style={{ backgroundColor: p.categoryColor }} />
+                  <div className="min-w-0">
+                    <div className="font-medium text-[#1C1917] truncate">{p.name}</div>
+                    <div className="text-[#78716C] tabular-nums">{fmtMoney(sub)}</div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => applyQtyChange(p.id, -1, { forceDelta: true, source: 'cards' })}
+                    className="w-6 h-6 rounded border border-[#E4DDD3] bg-white hover:border-[#D95D39] text-xs leading-none cursor-pointer"
+                  >
+                    −
+                  </button>
+                  <span className="w-6 text-center font-semibold tabular-nums">{qty}</span>
+                  <button
+                    type="button"
+                    onClick={() => requestOrApplyQty({ id: p.id, qty: 1, forceDelta: true, source: 'cards' })}
+                    className="w-6 h-6 rounded border border-[#E4DDD3] bg-white hover:border-[#D95D39] text-xs leading-none cursor-pointer"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* Pinned checkout footer */}
+        <div className="p-3 border-t border-[#EFEAE2] bg-white space-y-2 shrink-0">
+          {/* Cooking */}
+          <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] rounded-lg p-0.5 text-xs">
+            {['Horneadas', 'Crudas'].map((c) => (
+              <button
+                key={c}
+                type="button"
+                onClick={() => setCooking(c)}
+                className={`py-1 rounded-md transition cursor-pointer ${
+                  cooking === c ? 'bg-white text-[#1C1917] font-semibold shadow-xs' : 'text-[#78716C] hover:text-[#1C1917]'
+                }`}
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+
+          {/* Collapsible Cliente / Nota */}
+          {!showMeta ? (
+            <button
+              type="button"
+              onClick={() => setShowMeta(true)}
+              className="w-full py-1 px-2 rounded-lg border border-dashed border-[#D6CFC5] text-xs text-[#78716C] hover:text-[#1C1917] hover:border-[#A8A29E] flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+              {hasMeta ? [customerName.trim(), note.trim()].filter(Boolean).join(' · ') : 'Cliente / Nota'}
+            </button>
+          ) : (
+            <div className="space-y-1.5">
+              <input
+                type="text"
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                placeholder="Cliente (opcional)"
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
+              />
+              <input
+                type="text"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="Nota horno (ej: picantes aparte)"
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
+              />
+            </div>
+          )}
+
+          {/* Promo line only if discount applies */}
+          {discount > 0 && (
+            <div className="flex justify-between text-xs text-[#15803D] px-0.5 tabular-nums">
+              <span>Subtotal {fmtMoney(subtotal)}</span>
+              <span className="font-medium">Promo −{fmtMoney(discount)}</span>
+            </div>
+          )}
+
+          {/* Payment selector */}
+          <div className="grid grid-cols-2 gap-1 text-xs">
+            {PAYMENTS.map((pm) => (
+              <button
+                key={pm}
+                type="button"
+                onClick={() => setPaymentMethod(pm)}
+                className={`py-1.5 px-2 rounded-lg border transition cursor-pointer ${
+                  paymentMethod === pm
+                    ? 'bg-[#292524] text-white border-[#292524] font-medium'
+                    : 'bg-[#FAF8F5] text-[#57534E] border-[#E8E2D9] hover:border-[#C9C1B6]'
+                }`}
+              >
+                {pm === 'Transferencia / QR' ? 'Transf. / QR' : pm}
+              </button>
+            ))}
+          </div>
+
+          {/* Dynamic Cash Calculator — ONLY when total > 0 */}
+          {paymentMethod === 'Efectivo' && total > 0 && (
+            <div className="space-y-1.5 p-2 rounded-lg bg-[#FAF8F5] border border-[#EFEAE2]">
+              <div className="grid grid-cols-4 gap-1 text-xs">
+                {dynamicBills.map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setCashPaid(String(v))}
+                    className="py-1 rounded border border-[#E4DDD3] bg-white hover:border-[#D95D39] font-medium tabular-nums cursor-pointer"
+                  >
+                    ${v / 1000}k
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setCashPaid(String(total))}
+                  className="py-1 rounded border border-[#E4DDD3] bg-white hover:border-[#D95D39] font-medium cursor-pointer"
+                >
+                  Exacto
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <input
+                  type="number"
+                  min="0"
+                  step="100"
+                  value={cashPaid}
+                  onChange={(e) => setCashPaid(e.target.value)}
+                  placeholder={`Paga ${fmtMoney(total)}`}
+                  className="w-28 px-2 py-1 rounded border border-[#E4DDD3] bg-white font-medium tabular-nums focus:outline-none focus:border-[#D95D39]"
+                />
+                <span className={`font-semibold tabular-nums ${
+                  !cashPaid ? 'text-[#A8A29E]' : change < 0 ? 'text-[#B91C1C]' : 'text-[#15803D]'
+                }`}>
+                  {!cashPaid ? 'Vuelto $0' : change < 0 ? `Faltan ${fmtMoney(Math.abs(change))}` : `Vuelto ${fmtMoney(change)}`}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Mixed Payment */}
+          {paymentMethod === 'Mixto' && total > 0 && (
+            <div className="space-y-1 p-2 rounded-lg bg-[#FAF8F5] border border-[#EFEAE2] text-xs">
+              {['Efectivo', 'Transferencia / QR', 'Tarjeta'].map((m) => (
+                <div key={m} className="flex items-center justify-between gap-2">
+                  <span className="text-[#57534E]">{m === 'Transferencia / QR' ? 'Transf./QR' : m}</span>
+                  <input
+                    type="number"
+                    min="0"
+                    value={mixedPay[m]}
+                    onChange={(e) => setMixedPay((prev) => ({ ...prev, [m]: e.target.value }))}
+                    placeholder="0"
+                    className="w-24 text-right px-2 py-0.5 rounded border border-[#E4DDD3] bg-white font-medium tabular-nums focus:outline-none focus:border-[#D95D39]"
+                  />
+                </div>
+              ))}
+              <div className={`flex justify-between pt-1 border-t border-[#E4DDD3] font-medium tabular-nums ${mixedInvalid ? 'text-[#B91C1C]' : 'text-[#15803D]'}`}>
+                <span>Suma</span>
+                <span>{fmtMoney(mixedSum)} / {fmtMoney(total)}</span>
+              </div>
+            </div>
+          )}
+
+          {/* Unified CTA with total */}
+          <button
+            type="button"
+            onClick={handleConfirmOrder}
+            disabled={units === 0 || submitting || hasCashShortfall || (total > 0 && mixedInvalid)}
+            className="w-full py-2.5 px-3 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm flex items-center justify-between gap-2 cursor-pointer transition shadow-xs"
+          >
+            <span>{submitting ? 'Guardando...' : total > 0 ? `Cobrar ${fmtMoney(total)}` : 'Cobrar'}</span>
+            <kbd className="px-1.5 py-0.5 rounded bg-white/20 text-xs font-mono font-normal">F12</kbd>
+          </button>
+        </div>
+      </aside>
+
+      {/* High quantity confirmation modal */}
+      <HighQtyConfirmModal
+        pending={pendingHighQty}
+        product={pendingHighQty ? productMap[pendingHighQty.id] : null}
+        threshold={posCfg.confirmHighQtyThreshold || 12}
+        onCancel={() => {
+          setPendingHighQty(null);
+          if (posCfg.showKeyboardBlock !== false) {
+            setTimeout(() => {
+              cmdInputRef.current?.focus();
+              cmdInputRef.current?.select();
+            }, 20);
+          }
+        }}
+        onConfirm={() => {
+          const req = pendingHighQty;
+          setPendingHighQty(null);
+          if (req) applyQtyChange(req.id, req.qty, { ...req, refocusCmd: req.source === 'keyboard' });
+        }}
+        onApplyFix={(fixedQty) => {
+          const req = pendingHighQty;
+          setPendingHighQty(null);
+          if (req) applyQtyChange(req.id, fixedQty, { ...req, refocusCmd: req.source === 'keyboard' });
+        }}
+      />
+
+      {/* Receipt preview */}
+      {receiptData && (
+        <ReceiptPreviewModal
+          order={receiptData.order}
+          printWarnings={receiptData.warnings}
+          shopConfig={settings.shop}
+          printerConfig={settings.printer}
+          onClose={() => {
+            setReceiptData(null);
+            if (posCfg.showKeyboardBlock !== false) {
+              setTimeout(() => cmdInputRef.current?.focus(), 40);
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}
