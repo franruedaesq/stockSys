@@ -36,7 +36,7 @@ function getDynamicBills(total) {
 
 export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], onDeliverOven }) {
   const { user } = useAuth();
-  const { settings } = useSettings();
+  const { settings, refreshSettings } = useSettings();
   const { showToast } = useToast();
   const posCfg = settings.pos || {};
 
@@ -60,10 +60,9 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   const [rightTab, setRightTab] = useState('auto'); // 'auto' | 'cart' | 'oven'
   const [lastChangedId, setLastChangedId] = useState(null);
   const [cooking, setCooking] = useState('Horneadas');
-  const [showMeta, setShowMeta] = useState(false);
+  const [showCartOptions, setShowCartOptions] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [note, setNote] = useState('');
-  const [showDiscount, setShowDiscount] = useState(false);
   const [manualDiscountType, setManualDiscountType] = useState('percent'); // 'percent' | 'fixed'
   const [manualDiscountValue, setManualDiscountValue] = useState('');
   const [manualDiscountReason, setManualDiscountReason] = useState('');
@@ -93,6 +92,9 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   // Modals
   const [pendingHighQty, setPendingHighQty] = useState(null);
   const [receiptData, setReceiptData] = useState(null);
+  const [catalogOutdated, setCatalogOutdated] = useState(false);
+  const lastCatalogVersionRef = useRef(null);
+  const cartLenRef = useRef(0);
   const flashTimer = useRef(null);
 
   const multiAccountsEnabled = Boolean(posCfg.enableMultiAccounts);
@@ -144,6 +146,55 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   useEffect(() => {
     loadPosData();
   }, [loadPosData]);
+
+  useEffect(() => {
+    cartLenRef.current = Object.keys(cart).length;
+  }, [cart]);
+
+  // Auto-refresh prices/promos when modified remotely or in another tab
+  useEffect(() => {
+    let cancelled = false;
+    const pollMeta = async () => {
+      try {
+        const meta = await apiFetch('/api/pos/meta');
+        if (cancelled) return;
+        const ver = Number(meta?.catalogVersion) || 1;
+        if (lastCatalogVersionRef.current === null) {
+          lastCatalogVersionRef.current = ver;
+          return;
+        }
+        if (ver > lastCatalogVersionRef.current) {
+          lastCatalogVersionRef.current = ver;
+          if (cartLenRef.current === 0) {
+            await Promise.all([loadPosData(), refreshSettings?.()]);
+            setCatalogOutdated(false);
+            showToast('Catálogo y precios actualizados', { type: 'info', duration: 2500 });
+          } else {
+            setCatalogOutdated(true);
+          }
+        }
+      } catch {
+        // Ignore transient offline polls
+      }
+    };
+    pollMeta();
+    const timer = setInterval(pollMeta, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [loadPosData, refreshSettings, showToast]);
+
+  useEffect(() => {
+    if (catalogOutdated && Object.keys(cart).length === 0) {
+      Promise.all([loadPosData(), refreshSettings?.()])
+        .then(() => {
+          setCatalogOutdated(false);
+          showToast('Catálogo y precios actualizados', { type: 'info', duration: 2500 });
+        })
+        .catch(() => {});
+    }
+  }, [catalogOutdated, cart, loadPosData, refreshSettings, showToast]);
 
   useEffect(() => {
     if (!loading && posCfg.showKeyboardBlock !== false) {
@@ -282,6 +333,18 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
 
   const allowNeg = Boolean(posCfg.allowNegativeStock);
   const showCooking = posCfg.showCookingToggle !== false;
+  const visiblePayments = useMemo(() => {
+    const cfg = posCfg.visiblePaymentMethods;
+    if (!Array.isArray(cfg) || cfg.length === 0) return PAYMENTS;
+    const valid = PAYMENTS.filter((p) => cfg.includes(p));
+    return valid.length > 0 ? valid : PAYMENTS;
+  }, [posCfg.visiblePaymentMethods]);
+
+  useEffect(() => {
+    if (!visiblePayments.includes(paymentMethod)) {
+      setPaymentMethod(visiblePayments[0]);
+    }
+  }, [visiblePayments, paymentMethod]);
 
   const applyQtyChange = useCallback((id, qty, { forceDelta = false, source = 'cards', refocusCmd = false } = {}) => {
     const p = productMap[id];
@@ -459,12 +522,11 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     setCustomerName('');
     setSelectedCustomerId(null);
     setNote('');
-    setShowMeta(false);
-    setShowDiscount(false);
+    setShowCartOptions(false);
     setManualDiscountType('percent');
     setManualDiscountValue('');
     setManualDiscountReason('');
-    setPaymentMethod('Efectivo');
+    setPaymentMethod(visiblePayments[0] || 'Efectivo');
     setCashPaid('');
     setMixedPay({ Efectivo: '', 'Transferencia / QR': '', Tarjeta: '' });
     setSelectedAccountId(null);
@@ -473,7 +535,64 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     setRightTab('auto');
     setCmdHistory([]);
     if (cardFilter === 'Seleccionados') setCardFilter('Todas');
-  }, [cardFilter]);
+  }, [cardFilter, visiblePayments]);
+
+  const handleClearCartWithUndo = useCallback(() => {
+    const snapshot = {
+      cart: { ...cart },
+      cooking,
+      customerName,
+      selectedCustomerId,
+      note,
+      manualDiscountType,
+      manualDiscountValue,
+      manualDiscountReason,
+      paymentMethod,
+      selectedChannelId,
+      selectedAccountId,
+      appliedCombos: appliedCombos.map((c) => ({ ...c }))
+    };
+    const hadItems = Object.values(snapshot.cart).some((q) => Number(q) > 0);
+    clearCart();
+    if (!hadItems) return;
+    showToast('Pedido vaciado', {
+      type: 'info',
+      duration: 5000,
+      action: {
+        label: 'Deshacer',
+        onClick: () => {
+          setCart(snapshot.cart);
+          setCooking(snapshot.cooking);
+          setCustomerName(snapshot.customerName);
+          setSelectedCustomerId(snapshot.selectedCustomerId);
+          setNote(snapshot.note);
+          setManualDiscountType(snapshot.manualDiscountType);
+          setManualDiscountValue(snapshot.manualDiscountValue);
+          setManualDiscountReason(snapshot.manualDiscountReason);
+          setPaymentMethod(visiblePayments.includes(snapshot.paymentMethod) ? snapshot.paymentMethod : (visiblePayments[0] || 'Efectivo'));
+          setSelectedChannelId(snapshot.selectedChannelId);
+          setSelectedAccountId(snapshot.selectedAccountId);
+          setAppliedCombos(snapshot.appliedCombos);
+        }
+      }
+    });
+  }, [
+    cart,
+    cooking,
+    customerName,
+    selectedCustomerId,
+    note,
+    manualDiscountType,
+    manualDiscountValue,
+    manualDiscountReason,
+    paymentMethod,
+    selectedChannelId,
+    selectedAccountId,
+    appliedCombos,
+    clearCart,
+    showToast,
+    visiblePayments
+  ]);
 
   function applyCombo(combo) {
     if (!combo?.items?.length) return;
@@ -751,6 +870,22 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     <div className="grid grid-cols-1 min-[740px]:grid-cols-[minmax(0,1fr)_310px] xl:grid-cols-[minmax(0,1fr)_340px] gap-4 items-start">
       {/* LEFT COLUMN */}
       <section className="min-w-0 space-y-3">
+        {catalogOutdated && (
+          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] text-xs font-medium">
+            <span>Se actualizaron los precios o promos del catálogo.</span>
+            <button
+              type="button"
+              onClick={async () => {
+                await Promise.all([loadPosData(), refreshSettings?.()]);
+                setCatalogOutdated(false);
+                showToast('Catálogo actualizado', { type: 'success' });
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[#92400E] text-white font-semibold cursor-pointer hover:opacity-90 whitespace-nowrap"
+            >
+              Actualizar ahora
+            </button>
+          </div>
+        )}
         {/* BLOCK 1: Single-line Keyboard Bar + Floating Dropdown */}
         {showKeyboard && (
           <div className="space-y-1.5">
@@ -1405,7 +1540,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             {!showingOvenInAside && units > 0 && (
               <button
                 type="button"
-                onClick={clearCart}
+                onClick={handleClearCartWithUndo}
                 className="flex items-center gap-1 text-xs px-2 py-1 rounded-md text-white/80 hover:text-white hover:bg-white/10 cursor-pointer"
               >
                 <Trash2 className="w-3 h-3" /> Vaciar
@@ -1537,52 +1672,39 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
-          {/* Collapsible Cliente / Nota + optional Descuento */}
-          {!showMeta && !showDiscount ? (
-            <div className={`grid gap-1 ${canApplyDiscounts ? 'grid-cols-2' : 'grid-cols-1'}`}>
-              <button
-                type="button"
-                onClick={() => setShowMeta(true)}
-                className="w-full py-1 px-2 rounded-lg border border-dashed border-[#D6CFC5] text-xs text-[#78716C] hover:text-[#1C1917] hover:border-[#A8A29E] flex items-center justify-center gap-1 cursor-pointer truncate"
-              >
-                <Plus className="w-3 h-3 shrink-0" />
-                <span className="truncate">{hasMeta ? [customerName.trim(), note.trim()].filter(Boolean).join(' · ') : 'Cliente / Nota'}</span>
-              </button>
-              {canApplyDiscounts && (
-                <button
-                  type="button"
-                  onClick={() => setShowDiscount(true)}
-                  className={`w-full py-1 px-2 rounded-lg border border-dashed text-xs flex items-center justify-center gap-1 cursor-pointer truncate ${
-                    manualDiscountAmount > 0
-                      ? 'border-[#15803D] bg-[#F0FDF4] text-[#15803D] font-medium'
-                      : 'border-[#D6CFC5] text-[#78716C] hover:text-[#1C1917] hover:border-[#A8A29E]'
-                  }`}
-                >
-                  <Percent className="w-3 h-3 shrink-0" />
-                  <span className="truncate">
-                    {manualDiscountAmount > 0
-                      ? `Desc. −${fmtMoney(manualDiscountAmount)}`
-                      : '+ Descuento'}
-                  </span>
-                </button>
-              )}
-            </div>
-          ) : null}
-
-          {showMeta && (
-            <div className="space-y-1.5">
+          {/* Unified collapsible + Más opciones (Cliente, Nota, Descuento y Salida sin venta) */}
+          {!showCartOptions ? (
+            <button
+              type="button"
+              onClick={() => setShowCartOptions(true)}
+              title={canApplyDiscounts ? 'Cliente, nota, descuento o salida sin venta' : 'Cliente o nota para el horno'}
+              className={`w-full py-1 px-2 rounded-lg border border-dashed text-xs flex items-center justify-center gap-1 cursor-pointer truncate ${
+                hasMeta || manualDiscountAmount > 0
+                  ? 'border-[#15803D] bg-[#F0FDF4] text-[#15803D] font-medium'
+                  : 'border-[#D6CFC5] text-[#78716C] hover:text-[#1C1917] hover:border-[#A8A29E]'
+              }`}
+            >
+              <Plus className="w-3 h-3 shrink-0" />
+              <span className="truncate">
+                {hasMeta || manualDiscountAmount > 0
+                  ? [
+                      customerName.trim(),
+                      note.trim(),
+                      manualDiscountAmount > 0 ? `Desc. −${fmtMoney(manualDiscountAmount)}` : ''
+                    ].filter(Boolean).join(' · ')
+                  : 'Más opciones'}
+              </span>
+            </button>
+          ) : (
+            <div className="p-2.5 rounded-xl bg-[#FAF8F5] border border-[#E4DDD3] space-y-2.5 text-xs">
               <div className="flex items-center justify-between text-[11px] text-[#78716C]">
-                <span>Cliente / Nota</span>
-                <div className="flex items-center gap-2">
-                  {canApplyDiscounts && !showDiscount && (
-                    <button type="button" onClick={() => setShowDiscount(true)} className="text-[#D95D39] hover:underline cursor-pointer">
-                      + Descuento
-                    </button>
-                  )}
-                  <button type="button" onClick={() => setShowMeta(false)} className="hover:text-[#1C1917] cursor-pointer">Ocultar</button>
-                </div>
+                <span className="font-medium text-[#44403C]">Opciones del pedido</span>
+                <button type="button" onClick={() => setShowCartOptions(false)} className="hover:text-[#1C1917] cursor-pointer">
+                  Ocultar
+                </button>
               </div>
-              <div className="space-y-1">
+
+              <div className="space-y-1.5">
                 <input
                   type="text"
                   list={customersEnabled ? 'stocksys-customers-list' : undefined}
@@ -1596,7 +1718,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                     }
                   }}
                   placeholder="Cliente (opcional)"
-                  className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
+                  className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-white focus:outline-none focus:border-[#D95D39]"
                 />
                 {customersEnabled && customers.length > 0 && (
                   <datalist id="stocksys-customers-list">
@@ -1619,117 +1741,119 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                     </div>
                   );
                 })()}
+                <input
+                  type="text"
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder="Nota horno (ej: picantes aparte)"
+                  className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-white focus:outline-none focus:border-[#D95D39]"
+                />
+                {quickNotesEnabled && quickNoteChips.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {quickNoteChips.map((chip) => (
+                      <button
+                        key={chip}
+                        type="button"
+                        onClick={() => {
+                          setNote((prev) => {
+                            const trimmed = prev.trim();
+                            if (!trimmed) return chip;
+                            if (trimmed.includes(chip)) return trimmed;
+                            return `${trimmed} · ${chip}`;
+                          });
+                        }}
+                        className="px-2 py-0.5 rounded-full border border-[#E4DDD3] bg-white hover:border-[#D95D39] text-[10px] text-[#57534E] cursor-pointer"
+                      >
+                        + {chip}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-              <input
-                type="text"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder="Nota horno (ej: picantes aparte)"
-                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] focus:bg-white focus:outline-none focus:border-[#D95D39]"
-              />
-              {quickNotesEnabled && quickNoteChips.length > 0 && (
-                <div className="flex flex-wrap gap-1 pt-0.5">
-                  {quickNoteChips.map((chip) => (
-                    <button
-                      key={chip}
-                      type="button"
-                      onClick={() => {
-                        setNote((prev) => {
-                          const trimmed = prev.trim();
-                          if (!trimmed) return chip;
-                          if (trimmed.includes(chip)) return trimmed;
-                          return `${trimmed} · ${chip}`;
-                        });
-                      }}
-                      className="px-2 py-0.5 rounded-full border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#D95D39] text-[10px] text-[#57534E] cursor-pointer"
-                    >
-                      + {chip}
-                    </button>
-                  ))}
+
+              {canApplyDiscounts && (
+                <div className="space-y-1.5 pt-2 border-t border-[#EFEAE2]">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-[#44403C] inline-flex items-center gap-1">
+                      <Percent className="w-3 h-3" /> Descuento manual / Cupón
+                    </span>
+                    {manualDiscountValue !== '' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualDiscountValue('');
+                          setManualDiscountReason('');
+                        }}
+                        className="text-[11px] text-[#B91C1C] hover:underline cursor-pointer"
+                      >
+                        Quitar
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {[10, 15, 20].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => {
+                          setManualDiscountType('percent');
+                          setManualDiscountValue(String(pct));
+                        }}
+                        className={`px-2 py-1 rounded-md border font-medium tabular-nums cursor-pointer ${
+                          manualDiscountType === 'percent' && Number(manualDiscountValue) === pct
+                            ? 'bg-[#292524] text-white border-[#292524]'
+                            : 'bg-white border-[#E4DDD3] text-[#44403C] hover:border-[#292524]'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    ))}
+                    <div className="inline-flex bg-white border border-[#E4DDD3] rounded-md p-0.5 ml-auto">
+                      <button
+                        type="button"
+                        onClick={() => setManualDiscountType('percent')}
+                        className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${manualDiscountType === 'percent' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
+                      >
+                        %
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setManualDiscountType('fixed')}
+                        className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${manualDiscountType === 'fixed' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
+                      >
+                        $
+                      </button>
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      max={manualDiscountType === 'percent' ? 100 : undefined}
+                      placeholder={manualDiscountType === 'percent' ? '%' : '$'}
+                      value={manualDiscountValue}
+                      onChange={(e) => setManualDiscountValue(e.target.value)}
+                      className="w-16 text-right px-1.5 py-1 rounded-md border border-[#D6CFC5] bg-white font-semibold tabular-nums focus:outline-none focus:border-[#D95D39]"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={80}
+                    placeholder="Motivo (ej: Cupón IG, 1 de yapa)"
+                    value={manualDiscountReason}
+                    onChange={(e) => setManualDiscountReason(e.target.value)}
+                    className="w-full px-2 py-1 rounded-md border border-[#E4DDD3] bg-white focus:outline-none focus:border-[#D95D39]"
+                  />
                 </div>
               )}
-            </div>
-          )}
 
-          {canApplyDiscounts && showDiscount && (
-            <div className="p-2 rounded-xl bg-[#FAF8F5] border border-[#E4DDD3] space-y-1.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-[#44403C]">Descuento manual / Cupón</span>
-                <div className="flex items-center gap-2 text-[11px]">
-                  {!showMeta && (
-                    <button type="button" onClick={() => setShowMeta(true)} className="text-[#57534E] hover:text-[#1C1917] hover:underline cursor-pointer">
-                      + Cliente / Nota
-                    </button>
-                  )}
-                  {manualDiscountValue !== '' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setManualDiscountValue('');
-                        setManualDiscountReason('');
-                      }}
-                      className="text-[#B91C1C] hover:underline cursor-pointer"
-                    >
-                      Quitar
-                    </button>
-                  )}
-                  <button type="button" onClick={() => setShowDiscount(false)} className="text-[#78716C] hover:text-[#1C1917] cursor-pointer">
-                    Ocultar
-                  </button>
-                </div>
-              </div>
-              <div className="flex items-center gap-1">
-                {[10, 15, 20].map((pct) => (
-                  <button
-                    key={pct}
-                    type="button"
-                    onClick={() => {
-                      setManualDiscountType('percent');
-                      setManualDiscountValue(String(pct));
-                    }}
-                    className={`px-2 py-1 rounded-md border font-medium tabular-nums cursor-pointer ${
-                      manualDiscountType === 'percent' && Number(manualDiscountValue) === pct
-                        ? 'bg-[#292524] text-white border-[#292524]'
-                        : 'bg-white border-[#E4DDD3] text-[#44403C] hover:border-[#292524]'
-                    }`}
-                  >
-                    {pct}%
-                  </button>
-                ))}
-                <div className="inline-flex bg-white border border-[#E4DDD3] rounded-md p-0.5 ml-auto">
-                  <button
-                    type="button"
-                    onClick={() => setManualDiscountType('percent')}
-                    className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${manualDiscountType === 'percent' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
-                  >
-                    %
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setManualDiscountType('fixed')}
-                    className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${manualDiscountType === 'fixed' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
-                  >
-                    $
-                  </button>
-                </div>
-                <input
-                  type="number"
-                  min="0"
-                  max={manualDiscountType === 'percent' ? 100 : undefined}
-                  placeholder={manualDiscountType === 'percent' ? '%' : '$'}
-                  value={manualDiscountValue}
-                  onChange={(e) => setManualDiscountValue(e.target.value)}
-                  className="w-16 text-right px-1.5 py-1 rounded-md border border-[#D6CFC5] bg-white font-semibold tabular-nums focus:outline-none focus:border-[#D95D39]"
-                />
-              </div>
-              <input
-                type="text"
-                maxLength={80}
-                placeholder="Motivo (ej: Cupón IG, 1 de yapa)"
-                value={manualDiscountReason}
-                onChange={(e) => setManualDiscountReason(e.target.value)}
-                className="w-full px-2 py-1 rounded-md border border-[#E4DDD3] bg-white focus:outline-none focus:border-[#D95D39]"
-              />
+              {canApplyDiscounts && units > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOutflowOpen(true)}
+                  className="w-full py-1.5 px-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-xs font-medium text-[#B91C1C] inline-flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  Salida sin venta ($0)
+                </button>
+              )}
             </div>
           )}
 
@@ -1783,9 +1907,15 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
-          {/* Payment selector */}
-          <div className="grid grid-cols-2 gap-1 text-xs">
-            {PAYMENTS.map((pm) => (
+          {/* Payment selector (filtered by Config > Mostrador > Medios de pago visibles) */}
+          <div className={`grid gap-1 text-xs ${
+            visiblePayments.length === 1
+              ? 'grid-cols-1'
+              : visiblePayments.length === 3
+                ? 'grid-cols-3'
+                : 'grid-cols-2'
+          }`}>
+            {visiblePayments.map((pm) => (
               <button
                 key={pm}
                 type="button"
@@ -1900,31 +2030,18 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
-          {/* Optional Save as Scheduled Order + compact red Salida sin venta */}
-          {units > 0 && (scheduledEnabled || canApplyDiscounts) && (
-            <div className={`grid gap-1.5 ${scheduledEnabled && canApplyDiscounts ? 'grid-cols-2' : 'grid-cols-1'}`}>
-              {scheduledEnabled && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSchForm((f) => ({ ...f, pickupDate: todayISO() }));
-                    setScheduledModalOpen(true);
-                  }}
-                  className="w-full py-1.5 px-2 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] text-xs font-medium text-[#44403C] inline-flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  <Clock className="w-3.5 h-3.5 shrink-0" /> Encargo
-                </button>
-              )}
-              {canApplyDiscounts && (
-                <button
-                  type="button"
-                  onClick={() => setOutflowOpen(true)}
-                  className="w-full py-1.5 px-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-xs font-medium text-[#B91C1C] inline-flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  Salida sin venta
-                </button>
-              )}
-            </div>
+          {/* Optional Save as Scheduled Order */}
+          {units > 0 && scheduledEnabled && (
+            <button
+              type="button"
+              onClick={() => {
+                setSchForm((f) => ({ ...f, pickupDate: todayISO() }));
+                setScheduledModalOpen(true);
+              }}
+              className="w-full py-1.5 px-2 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] text-xs font-medium text-[#44403C] inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <Clock className="w-3.5 h-3.5 shrink-0" /> Encargo
+            </button>
           )}
 
           {/* Unified CTA with total */}

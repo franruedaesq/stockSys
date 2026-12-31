@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { roundQty, runInTransaction } from '../db/database.js';
 import { requireAuth, requireOwner } from '../middleware/auth.js';
+import { bumpCatalogVersion, recordAudit } from '../services/audit.js';
 
 function csvCell(val) {
   const s = String(val ?? '');
@@ -174,6 +175,15 @@ export function createProductsRouter(db) {
         VALUES (?, ?, ?, ?, ?, ?, ?, 1)
       `).run(String(name).trim(), slug, color_hex, bg_hex, border_hex, sort_order ?? maxOrder + 1, upb);
       const created = db.prepare('SELECT * FROM categories WHERE id = ?').get(Number(result.lastInsertRowid));
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'category',
+        entityId: created.id,
+        entityLabel: created.name,
+        action: 'create',
+        summary: `Categoría creada (${upb} u./caja)`
+      });
       res.status(201).json(mapCategory(created));
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) {
@@ -208,7 +218,19 @@ export function createProductsRouter(db) {
       active !== undefined ? (active ? 1 : 0) : existing.active,
       id
     );
-    res.json(mapCategory(db.prepare('SELECT * FROM categories WHERE id = ?').get(id)));
+    const updated = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'category',
+      entityId: id,
+      entityLabel: updated.name,
+      action: 'update',
+      before: { name: existing.name, defaultUnitsPerBox: existing.default_units_per_box, active: Boolean(existing.active) },
+      after: { name: updated.name, defaultUnitsPerBox: updated.default_units_per_box, active: Boolean(updated.active) },
+      fieldLabels: { name: 'Nombre', defaultUnitsPerBox: 'U. por caja', active: 'Activa' }
+    });
+    res.json(mapCategory(updated));
   });
 
   // Products
@@ -318,7 +340,17 @@ export function createProductsRouter(db) {
         FROM products p JOIN categories c ON c.id = p.category_id
         WHERE p.id = ?
       `).get(createdId);
-      res.status(201).json(mapProduct(row));
+      const mapped = mapProduct(row);
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'product',
+        entityId: mapped.id,
+        entityLabel: `${mapped.name} (${mapped.code})`,
+        action: 'create',
+        summary: `Alta de producto · Precio: $${mapped.price}`
+      });
+      res.status(201).json(mapped);
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) {
         return res.status(409).json({ error: `Ya existe un producto con el código ${cleanCode}.` });
@@ -347,6 +379,7 @@ export function createProductsRouter(db) {
     const {
       categoryId = null,
       onlyCurrentPrice = null,
+      productIds = null,
       targetField = 'price', // 'price' | 'franchise_cost'
       mode = 'fixed', // 'fixed' | 'percent' | 'delta'
       value,
@@ -362,6 +395,14 @@ export function createProductsRouter(db) {
     const col = targetField === 'franchise_cost' ? 'franchise_cost' : 'price';
     const clauses = ['active = 1'];
     const params = [];
+    if (Array.isArray(productIds)) {
+      const cleanIds = Array.from(new Set(productIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)));
+      if (cleanIds.length === 0) {
+        return res.json({ count: 0, targetField: col, dryRun: Boolean(dryRun), items: [] });
+      }
+      clauses.push(`id IN (${cleanIds.map(() => '?').join(', ')})`);
+      params.push(...cleanIds);
+    }
     if (categoryId) {
       clauses.push('category_id = ?');
       params.push(Number(categoryId));
@@ -393,6 +434,21 @@ export function createProductsRouter(db) {
         for (const item of preview) {
           stmt.run(item.newPrice, item.id);
         }
+      });
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'bulk_price',
+        entityId: col,
+        entityLabel: `${preview.length} producto(s) (${col === 'franchise_cost' ? 'Costo franquicia' : 'Precio'})`,
+        action: 'bulk_update',
+        changes: preview.slice(0, 25).map((item) => ({
+          field: item.code,
+          label: item.name,
+          before: `$${item.oldPrice}`,
+          after: `$${item.newPrice}`
+        })),
+        summary: `Actualización masiva (${mode} ${numVal}) en ${preview.length} producto(s)`
       });
     }
 
@@ -620,6 +676,15 @@ export function createProductsRouter(db) {
       return { categoriesUpserted, productsCreated, productsUpdated, templatesUpserted };
     });
 
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'catalog_import',
+      entityId: 'json',
+      entityLabel: 'Importación JSON de catálogo',
+      action: 'import',
+      summary: `${stats.productsCreated} creados, ${stats.productsUpdated} actualizados, ${stats.categoriesUpserted} categorías`
+    });
     res.json({ ok: true, ...stats });
   });
 
@@ -781,6 +846,15 @@ export function createProductsRouter(db) {
       return { created, updated, skipped };
     });
 
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'catalog_import',
+      entityId: 'csv',
+      entityLabel: 'Importación CSV de catálogo',
+      action: 'import',
+      summary: `${result.created} creados, ${result.updated} actualizados, ${result.skipped} omitidos`
+    });
     res.json({ ok: true, ...result });
   });
 
@@ -955,7 +1029,55 @@ export function createProductsRouter(db) {
         FROM products p JOIN categories c ON c.id = p.category_id
         WHERE p.id = ?
       `).get(id);
-      res.json(mapProduct(row));
+      const updated = mapProduct(row);
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'product',
+        entityId: id,
+        entityLabel: `${updated.name} (${updated.code})`,
+        action: 'update',
+        before: {
+          name: existing.name,
+          code: existing.code,
+          price: existing.price,
+          franchiseCost: existing.franchise_cost || 0,
+          targetStock: existing.target_stock || 0,
+          unitsPerBox: existing.units_per_box,
+          isConsignment: Boolean(existing.is_consignment),
+          usesFreezer: Boolean(existing.uses_freezer),
+          trackStock: Boolean(existing.track_stock),
+          active: Boolean(existing.active),
+          barcode: existing.barcode || ''
+        },
+        after: {
+          name: updated.name,
+          code: updated.code,
+          price: updated.price,
+          franchiseCost: updated.franchiseCost,
+          targetStock: updated.targetStock,
+          unitsPerBox: updated.unitsPerBox,
+          isConsignment: updated.isConsignment,
+          usesFreezer: updated.usesFreezer,
+          trackStock: updated.trackStock,
+          active: updated.active,
+          barcode: updated.barcode
+        },
+        fieldLabels: {
+          name: 'Nombre',
+          code: 'Código',
+          price: 'Precio',
+          franchiseCost: 'Costo franquicia',
+          targetStock: 'Stock objetivo',
+          unitsPerBox: 'U. por caja',
+          isConsignment: 'Consignación',
+          usesFreezer: 'Ocupa freezer',
+          trackStock: 'Controla stock',
+          active: 'Activo',
+          barcode: 'Código barras'
+        }
+      });
+      res.json(updated);
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) {
         return res.status(409).json({ error: `Ya existe otro producto con el código ${cleanCode}.` });
@@ -980,6 +1102,15 @@ export function createProductsRouter(db) {
       db.prepare('DELETE FROM stock_movements WHERE product_id = ?').run(id);
       db.prepare('DELETE FROM box_template_items WHERE product_id = ?').run(id);
       db.prepare('DELETE FROM products WHERE id = ?').run(id);
+    });
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'product',
+      entityId: id,
+      entityLabel: existing.name,
+      action: 'delete',
+      summary: 'Producto eliminado del catálogo'
     });
     res.json({ ok: true });
   });
@@ -1169,7 +1300,17 @@ export function createProductsRouter(db) {
       FROM promo_rules pr LEFT JOIN categories c ON c.id = pr.category_id
       WHERE pr.id = ?
     `).get(Number(result.lastInsertRowid));
-    res.status(201).json(mapPromoRow(created));
+    const mappedPromo = mapPromoRow(created);
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'promo',
+      entityId: mappedPromo.id,
+      entityLabel: mappedPromo.name,
+      action: 'create',
+      summary: `Promo creada (${mappedPromo.promoKind} · ${mappedPromo.active ? 'Activa' : 'Inactiva'})`
+    });
+    res.status(201).json(mappedPromo);
   });
 
   router.patch('/promos/:id', auth, requireOwner, (req, res) => {
@@ -1218,11 +1359,67 @@ export function createProductsRouter(db) {
       FROM promo_rules pr LEFT JOIN categories c ON c.id = pr.category_id
       WHERE pr.id = ?
     `).get(id);
-    res.json(mapPromoRow(updated));
+    const updatedPromo = mapPromoRow(updated);
+    const prevPromo = mapPromoRow(existing);
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'promo',
+      entityId: id,
+      entityLabel: updatedPromo.name,
+      action: 'update',
+      before: {
+        name: prevPromo.name,
+        promoKind: prevPromo.promoKind,
+        active: prevPromo.active,
+        discountType: prevPromo.discountType,
+        discountValue: prevPromo.discountValue,
+        paymentMethod: prevPromo.paymentMethod,
+        tiers: prevPromo.tiers,
+        productIds: prevPromo.productIds,
+        bundleItems: prevPromo.bundleItems
+      },
+      after: {
+        name: updatedPromo.name,
+        promoKind: updatedPromo.promoKind,
+        active: updatedPromo.active,
+        discountType: updatedPromo.discountType,
+        discountValue: updatedPromo.discountValue,
+        paymentMethod: updatedPromo.paymentMethod,
+        tiers: updatedPromo.tiers,
+        productIds: updatedPromo.productIds,
+        bundleItems: updatedPromo.bundleItems
+      },
+      fieldLabels: {
+        name: 'Nombre',
+        promoKind: 'Tipo',
+        active: 'Activa',
+        discountType: 'Tipo desc.',
+        discountValue: 'Valor',
+        paymentMethod: 'Medio de pago',
+        tiers: 'Escalas',
+        productIds: 'Productos',
+        bundleItems: 'Combo X+Y'
+      }
+    });
+    res.json(updatedPromo);
   });
 
   router.delete('/promos/:id', auth, requireOwner, (req, res) => {
-    db.prepare('DELETE FROM promo_rules WHERE id = ?').run(Number(req.params.id));
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT id, name FROM promo_rules WHERE id = ?').get(id);
+    db.prepare('DELETE FROM promo_rules WHERE id = ?').run(id);
+    if (existing) {
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'promo',
+        entityId: id,
+        entityLabel: existing.name,
+        action: 'delete',
+        summary: 'Promo eliminada'
+      });
+    }
     res.json({ ok: true });
   });
 

@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { ROOT_DIR } from './db/database.js';
-import { resolveUserFromRequest } from './middleware/auth.js';
+import { requireAuth, resolveUserFromRequest } from './middleware/auth.js';
+import { getCatalogVersion } from './services/audit.js';
 import { createLogger, sanitizeString } from './services/logger.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createProductsRouter } from './routes/products.js';
@@ -21,7 +23,10 @@ import { createAiRouter } from './routes/ai.js';
 
 export function createApp(db, runtime = {}) {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '45mb' }));
+
+  const internalProxySecret = runtime.internalProxySecret || crypto.randomBytes(24).toString('hex');
+  app.locals.internalProxySecret = internalProxySecret;
 
   const resolvedLogsDir = runtime.logsDir !== undefined
     ? runtime.logsDir
@@ -29,8 +34,44 @@ export function createApp(db, runtime = {}) {
       ? path.join(path.dirname(runtime.dbPath), 'logs')
       : null);
   const logger = runtime.logger || createLogger({ logsDir: resolvedLogsDir });
-  const appRuntime = { ...runtime, logger, logsDir: logger.logsDir };
+  const appRuntime = { ...runtime, internalProxySecret, logger, logsDir: logger.logsDir };
   app.locals.logger = logger;
+
+  // Verify trusted remote proxy headers (anti-spoofing in LAN)
+  const expectedSecretBuf = Buffer.from(internalProxySecret, 'utf8');
+  app.use((req, res, next) => {
+    const provided = String(req.headers['x-stocksys-proxy-secret'] || '');
+    if (provided) {
+      const providedBuf = Buffer.from(provided, 'utf8');
+      if (providedBuf.length === expectedSecretBuf.length && crypto.timingSafeEqual(providedBuf, expectedSecretBuf)) {
+        const mode = req.headers['x-stocksys-remote-mode'] === 'support' ? 'support' : 'owner';
+        const readOnly = req.headers['x-stocksys-remote-readonly'] === '1';
+        const actorName = String(req.headers['x-stocksys-remote-actor'] || '').trim().slice(0, 80);
+        const shopLabel = String(req.headers['x-stocksys-remote-shop-label'] || '').trim().slice(0, 120);
+        req.remoteContext = {
+          isRemote: true,
+          mode,
+          readOnly,
+          actorName: actorName || (mode === 'support' ? 'Soporte Técnico' : 'Dueño (Web)'),
+          shopLabel,
+          origin: mode === 'support' ? 'remote_support' : 'remote_owner'
+        };
+        if (
+          readOnly
+          && req.method !== 'GET'
+          && req.method !== 'HEAD'
+          && req.method !== 'OPTIONS'
+          && req.path !== '/api/auth/logout'
+          && req.path !== '/api/system/client-log'
+        ) {
+          return res.status(403).json({
+            error: 'Modo solo lectura activo: no se pueden realizar cambios desde esta sesión web.'
+          });
+        }
+      }
+    }
+    return next();
+  });
 
   // Measure slow API requests (> 1500ms)
   app.use('/api', (req, res, next) => {
@@ -56,6 +97,13 @@ export function createApp(db, runtime = {}) {
       node: process.version,
       desktop: Boolean(appRuntime.isDesktop),
       version: appRuntime.appVersion || '1.0.0'
+    });
+  });
+
+  app.get('/api/pos/meta', requireAuth(db), (req, res) => {
+    res.json({
+      catalogVersion: getCatalogVersion(db),
+      serverTimeMs: Date.now()
     });
   });
 

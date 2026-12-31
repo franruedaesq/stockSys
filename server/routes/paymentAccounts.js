@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { localDateString, runInTransaction } from '../db/database.js';
 import { requireAuth, requireOwner } from '../middleware/auth.js';
+import { bumpCatalogVersion, recordAudit } from '../services/audit.js';
 
 function monthBounds() {
   const today = localDateString();
@@ -92,6 +93,15 @@ export function createPaymentAccountsRouter(db) {
     );
 
     const created = hydrateAccounts(db, true).find((a) => a.id === Number(result.lastInsertRowid));
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'payment_account',
+      entityId: created.id,
+      entityLabel: created.name,
+      action: 'create',
+      summary: `Cuenta creada (Alias: ${created.alias || '—'})`
+    });
     res.status(201).json(created);
   });
 
@@ -131,6 +141,17 @@ export function createPaymentAccountsRouter(db) {
     );
 
     const updated = hydrateAccounts(db, true).find((a) => a.id === id);
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'payment_account',
+      entityId: id,
+      entityLabel: updated.name,
+      action: 'update',
+      before: { name: existing.name, alias: existing.alias || '', cbu: existing.cbu || '', monthlyLimit: existing.monthly_limit || 0, active: Boolean(existing.active) },
+      after: { name: updated.name, alias: updated.alias, cbu: updated.cbu, monthlyLimit: updated.monthlyLimit, active: updated.active },
+      fieldLabels: { name: 'Nombre', alias: 'Alias', cbu: 'CBU/CVU', monthlyLimit: 'Tope mensual', active: 'Activa' }
+    });
     res.json(updated);
   });
 
@@ -142,10 +163,28 @@ export function createPaymentAccountsRouter(db) {
     const usedCount = db.prepare('SELECT COUNT(*) AS c FROM orders WHERE payment_account_id = ?').get(id).c;
     if (usedCount > 0) {
       db.prepare('UPDATE payment_accounts SET active = 0 WHERE id = ?').run(id);
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'payment_account',
+        entityId: id,
+        entityLabel: existing.name,
+        action: 'update',
+        summary: 'Cuenta desactivada (conserva historial)'
+      });
       return res.json({ ok: true, deactivated: true, message: 'Tiene ventas registradas: se desactivó para conservar el historial.' });
     }
 
     db.prepare('DELETE FROM payment_accounts WHERE id = ?').run(id);
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'payment_account',
+      entityId: id,
+      entityLabel: existing.name,
+      action: 'delete',
+      summary: 'Cuenta eliminada'
+    });
     res.json({ ok: true, deleted: true });
   });
 

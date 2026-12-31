@@ -137,12 +137,42 @@ async function run() {
   const db = openDatabase(dbPath);
   seedDatabase(db);
 
+  const mockRemote = {
+    enabled: true,
+    connected: true,
+    installId: 'e2e-install-0001-0002',
+    clockDriftWarning: false,
+    supportSessionActive: false,
+    supportActorName: '',
+    lastCloudBackupAt: null,
+    chat: {
+      open: false,
+      sessionId: null,
+      adminName: 'Soporte Técnico',
+      unreadCount: 0,
+      messages: []
+    }
+  };
   const expressApp = createApp(db, {
     isDesktop: true,
-    appVersion: '1.0.4',
+    appVersion: '1.3.0',
     dbPath,
     backupsDir,
-    printHtmlSilent: async () => ({ sent: true, mode: 'electron_silent', target: 'MockPOS80' })
+    printHtmlSilent: async () => ({ sent: true, mode: 'electron_silent', target: 'MockPOS80' }),
+    getRemoteStatus: () => ({ ...mockRemote, chat: { ...mockRemote.chat, messages: [...mockRemote.chat.messages] } }),
+    uploadCloudBackup: async () => {
+      mockRemote.lastCloudBackupAt = new Date().toISOString();
+      return { ok: true, bytes: 20480, uploadedAt: mockRemote.lastCloudBackupAt };
+    },
+    markSupportChatRead: () => {
+      mockRemote.chat.unreadCount = 0;
+      return { ...mockRemote.chat };
+    },
+    sendSupportChatMessage: (text, user) => {
+      const m = { id: `cli-${Date.now()}`, sender: 'client', senderName: user?.name || 'Local', text, ts: Date.now() };
+      mockRemote.chat.messages.push(m);
+      return { ok: true, message: m, chat: { ...mockRemote.chat } };
+    }
   });
   const server = http.createServer(expressApp);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -186,8 +216,7 @@ async function run() {
     // 2. Verify OFF isolation across Mostrador, Catálogo, and Stock
     assert.equal(await hasText(win, 'PedidosYa'), false, 'PedidosYa must be hidden when OFF');
     assert.equal(await hasText(win, 'WhatsApp'), false, 'WhatsApp must be hidden when OFF');
-    assert.equal(await hasText(win, 'Horneadas'), true, 'Horneadas should show by default');
-    assert.equal(await hasText(win, 'Crudas'), true, 'Crudas should show by default');
+    assert.equal(await hasText(win, 'Crudas'), false, 'Horneadas/Crudas toggle must start hidden by default');
 
     await clickBtn(win, 'Catálogo');
     await waitForText(win, 'Carne Criolla');
@@ -258,10 +287,22 @@ async function run() {
     assert.equal(await evalJs(win, `document.querySelector('table')?.innerText.includes('Tarjeta')`), true);
     step('4. Caja: adjuntar huérfano y cambiar medio de pago OK');
 
-    // 5. Config: show oven in empty cart + hide cooking toggle + enable modules in Funciones
+    // 5. Config: show oven in empty cart + toggle visible payment methods + enable modules in Funciones
     await clickBtn(win, 'Config');
     await waitForText(win, 'Bloques visibles');
-    await toggleSwitchByLabel(win, 'Selector Horneadas / Crudas');
+    await waitForText(win, 'Medios de pago visibles en Mostrador');
+    await clickBtn(win, 'Tarjeta', { exact: true });
+    await clickBtn(win, 'Mixto', { exact: true });
+    await delay(150);
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Efectivo');
+    assert.equal(await evalJs(win, `Boolean(document.querySelector('aside')?.innerText.includes('Tarjeta'))`), false, 'Tarjeta must be hidden when unchecked');
+    assert.equal(await evalJs(win, `Boolean(document.querySelector('aside')?.innerText.includes('Mixto'))`), false, 'Mixto must be hidden when unchecked');
+    await clickBtn(win, 'Config');
+    await waitForText(win, 'Medios de pago visibles en Mostrador');
+    await clickBtn(win, 'Tarjeta', { exact: true });
+    await clickBtn(win, 'Mixto', { exact: true });
+    await delay(150);
     await toggleSwitchByLabel(win, 'Mostrar "En Horno" en ticket vacío');
 
     await clickBtn(win, 'Funciones');
@@ -546,7 +587,14 @@ async function run() {
     await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '3 cl');
     await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
     await waitForText(win, '$26.700');
+    // Verify Vaciar + Deshacer (5s toast action) restores the order
     await clickBtn(win, 'Vaciar');
+    await waitForText(win, 'Pedido vaciado');
+    await waitForText(win, 'Deshacer');
+    await clickBtn(win, 'Deshacer');
+    await waitForText(win, '$26.700');
+    await clickBtn(win, 'Vaciar');
+    await waitForText(win, 'Pedido vaciado');
 
     // 10 cri ($22.000 -> pack 6 $12.000 + 4*$2.200 = $20.800) + 2 cl (Calamar $5.400) = $26.200
     await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '10 cri');
@@ -561,8 +609,8 @@ async function run() {
     await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
     await waitForText(win, '$28.400');
 
-    // Manual discount 10% + reason "Cupón IG" -> $28.400 - $2.840 = $25.560
-    await clickBtn(win, '+ Descuento', { scope: 'aside' });
+    // Manual discount 10% + reason "Cupón IG" inside unified "+ Más opciones" -> $28.400 - $2.840 = $25.560
+    await clickBtn(win, 'Más opciones', { scope: 'aside' });
     await waitForText(win, 'Descuento manual / Cupón');
     await clickBtn(win, '10%', { exact: true, scope: 'aside' });
     await setInputValue(win, 'aside input[placeholder*="Cupón IG"]', 'Cupón IG');
@@ -572,11 +620,12 @@ async function run() {
     assert.equal(await hasText(win, '$25.560'), true);
     await clickBtn(win, 'Listo');
 
-    // Salida sin venta ($0) from Mostrador with ticket $0 preview
+    // Salida sin venta ($0) from Mostrador inside "+ Más opciones" with ticket $0 preview
     await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '2 cri');
     await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
-    await waitForText(win, 'Salida sin venta');
-    await clickBtn(win, 'Salida sin venta', { scope: 'aside' });
+    await clickBtn(win, 'Más opciones', { scope: 'aside' });
+    await waitForText(win, 'Salida sin venta ($0)');
+    await clickBtn(win, 'Salida sin venta ($0)', { scope: 'aside' });
     await waitForText(win, 'Salida sin venta ($0)');
     await evalJs(win, `(() => {
       const cb = Array.from(document.querySelectorAll('div.fixed label')).find((l) => l.innerText.includes('Imprimir ticket $0'))?.querySelector('input[type="checkbox"]');
@@ -609,7 +658,9 @@ async function run() {
     await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '1 cri');
     await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
     await delay(200);
-    assert.equal(await hasText(win, '+ Descuento'), false, 'Employee without permission must NOT see + Descuento');
+    await clickBtn(win, 'Más opciones', { scope: 'aside' });
+    await waitForText(win, 'Opciones del pedido');
+    assert.equal(await hasText(win, 'Descuento manual / Cupón'), false, 'Employee without permission must NOT see Descuento manual');
     assert.equal(
       await evalJs(win, `Array.from(document.querySelectorAll('button')).some((b) => (b.innerText || '').includes('Salida sin venta'))`),
       false,
@@ -641,7 +692,18 @@ async function run() {
     await waitForText(win, 'Leer carta (IA)');
     await clickBtn(win, 'Caja');
     await waitForText(win, 'Foto ticket');
-    step('10. v1.2.0 Permisos Empleado (oculto) + IA OFF/ON en Mostrador, Catálogo y Caja OK');
+    await clickBtn(win, 'Stock');
+    await clickBtn(win, '+ Remito / Ingreso');
+    await waitForText(win, 'Subir fotos del remito');
+    await waitForText(win, 'Usar sin API (copiar y pegar prompt)');
+    assert.equal(await hasText(win, '1. Copiar instrucciones'), false, 'Manual prompt must be collapsed when AI is ON');
+    await clickBtn(win, 'Cancelar', { scope: 'div.fixed' });
+    await clickBtn(win, 'Conteo freezer');
+    await waitForText(win, 'Subir foto de la hoja (IA)');
+    await waitForText(win, 'Sin API: copiar/pegar prompt');
+    assert.equal(await hasText(win, '1. Copiar instrucciones'), false, 'Audit manual prompt must be collapsed when AI is ON');
+    await clickBtn(win, 'Cancelar', { scope: 'div.fixed' });
+    step('10. v1.2.0 Permisos Empleado (oculto) + IA primero en Mostrador, Catálogo, Caja y Stock OK');
 
     // 11. v1.2.1 2-step PromoEditorModal full E2E: validation, pack selection, bundle X+Y, edit conditions, live Mostrador & payment promo
     await evalJs(win, `((async () => {
@@ -798,7 +860,177 @@ async function run() {
     await waitForText(win, 'ahorra $1.000');
     await clickBtn(win, 'Crear promo', { scope: 'div.fixed' });
     await waitForText(win, '5% Tarjeta UI');
-    step('11. v1.2.1 PromoEditorModal 2 pasos: validación, Combo X+Y, edición Efectivo/Tarjeta y pago UI OK');
+
+    // 11e. Selective Bulk Price Update modal (chips by price, category, individual grid, uncheck exception in preview)
+    await clickBtn(win, 'Precios / Costos');
+    await waitForText(win, '1. Productos a actualizar');
+    await waitForText(win, '0 elegidos');
+    await clickBtn(win, 'Todos los de $2.200', { scope: 'div.fixed' });
+    await clickBtn(win, 'Elegir gustos uno por uno', { scope: 'div.fixed' });
+    await waitForText(win, 'Carne Criolla');
+    await evalJs(win, `(() => {
+      const sel = document.querySelector('div.fixed select');
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(sel, 'delta');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await setInputValue(win, 'div.fixed input[type="number"]:not([disabled])', '100');
+    await clickBtn(win, 'Vista previa', { scope: 'div.fixed' });
+    await waitForText(win, '$2.300');
+    // Uncheck first preview item as an exception
+    await evalJs(win, `(() => {
+      const cb = document.querySelector('div.fixed div.divide-y label input[type="checkbox"]');
+      if (cb && cb.checked) cb.click();
+    })()`);
+    await delay(120);
+    await evalJs(win, `(() => {
+      const btn = Array.from(document.querySelectorAll('div.fixed button')).find((b) => /^Aplicar a \\d+/.test((b.innerText || '').trim()));
+      btn?.click();
+    })()`);
+    await delay(300);
+    await waitForText(win, 'precios actualizados');
+
+    // 11f. Inline click-to-edit price in Catalog table + auto-include new product in matching Pack
+    await clickBtn(win, 'Productos');
+    await waitForText(win, 'Carne Criolla');
+    await evalJs(win, `(() => {
+      const btn = Array.from(document.querySelectorAll('table button[title="Click para editar precio"]'))[0];
+      btn?.click();
+    })()`);
+    await delay(120);
+    await setInputValue(win, 'table input[type="number"]', '2450');
+    await pressKey(win, 'Enter', 'table input[type="number"]');
+    await waitForText(win, '$2.450');
+
+    // Create dedicated single-price pack promo so auto-include check is 100% deterministic
+    await evalJs(win, `((async () => {
+      const token = localStorage.getItem('stocksys_token');
+      const hdr = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token };
+      const prods = await (await fetch('/api/products', { headers: hdr })).json();
+      const target = prods.find((p) => p.price === 2450);
+      if (target) {
+        await fetch('/api/promos', {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({
+            name: 'Pack Test 2450',
+            promoKind: 'pack',
+            productIds: [target.id],
+            tiers: [{ qty: 6, price: 13500 }],
+            active: true
+          })
+        });
+      }
+    })())`);
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Carne Criolla');
+    await clickBtn(win, 'Catálogo');
+    await waitForText(win, 'Carne Criolla');
+    await clickBtn(win, 'Producto', { exact: true });
+    await waitForText(win, 'Nuevo producto');
+    await setInputValue(win, 'div.fixed input[type="text"]', 'Empanada Auto', { index: 0 });
+    await setInputValue(win, 'div.fixed input[placeholder="MZ"]', 'EA');
+    await setInputValue(win, 'div.fixed input[type="number"]', '2450', { index: 0 });
+    await waitForText(win, 'Incluir automáticamente en "Pack Test 2450"');
+    await clickBtn(win, 'Guardar', { scope: 'div.fixed' });
+    await waitForText(win, 'Empanada Auto');
+    const joinedPack = await evalJs(win, `((async () => {
+      const token = localStorage.getItem('stocksys_token');
+      const hdr = { Authorization: 'Bearer ' + token };
+      const [prods, prs] = await Promise.all([
+        fetch('/api/products', { headers: hdr }).then((r) => r.json()),
+        fetch('/api/promos', { headers: hdr }).then((r) => r.json())
+      ]);
+      const ea = prods.find((p) => p.code === 'EA');
+      const pk = prs.find((p) => p.name === 'Pack Test 2450');
+      return Boolean(ea && pk && pk.productIds.includes(ea.id));
+    })())`);
+    assert.equal(joinedPack, true, 'New product must be auto-included in matching pack promo');
+    step('11. v1.2.1 PromoEditorModal 2 pasos + Precios/Costos selectivo + Inline price + Auto-pack OK');
+
+    // 12. Audit logs (Antes -> Después) visible & filterable in Config -> Sistema
+    await clickBtn(win, 'Config');
+    await waitForText(win, 'Sistema');
+    await clickBtn(win, 'Sistema');
+    await waitForText(win, 'Historial de cambios (Auditoría)');
+    await waitForText(win, 'Carne Criolla');
+    await waitForText(win, '2450');
+    await evalJs(win, `(() => {
+      const sel = document.querySelector('select');
+      if (sel) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(sel, 'product');
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    })()`);
+    await delay(250);
+    assert.equal(await hasText(win, 'Historial de cambios (Auditoría)'), true);
+    step('12. Auditoría Antes → Después en Config → Sistema OK');
+
+    // 13. Non-invasive support chat circle (hidden by default -> open -> reply -> close)
+    const hiddenChatBtn = await evalJs(win, `Boolean(document.querySelector('button[aria-label="Abrir chat de soporte"]'))`);
+    assert.equal(hiddenChatBtn, false, 'Support chat bubble must be invisible by default');
+
+    mockRemote.supportSessionActive = true;
+    mockRemote.chat.open = true;
+    mockRemote.chat.sessionId = 'e2e-chat-1';
+    mockRemote.chat.unreadCount = 1;
+    mockRemote.chat.messages = [{ id: 'adm-1', sender: 'admin', senderName: 'Fran', text: 'Hola! Te ayudo con la impresora?', ts: Date.now() }];
+    await evalJs(win, `fetch('/api/remote/status', { headers: { Authorization: 'Bearer ' + localStorage.getItem('stocksys_token') } })`);
+    // Wait up to 7s for Layout's 5s remote status poll to reveal the circle
+    const chatWaitStart = Date.now();
+    let chatBtnVisible = false;
+    while (Date.now() - chatWaitStart < 7500) {
+      chatBtnVisible = await evalJs(win, `Boolean(document.querySelector('button[aria-label="Abrir chat de soporte"]'))`);
+      if (chatBtnVisible) break;
+      await delay(250);
+    }
+    assert.equal(chatBtnVisible, true, 'Support chat circle must appear when support opens chat');
+    await waitForText(win, 'Soporte conectado');
+
+    await evalJs(win, `document.querySelector('button[aria-label="Abrir chat de soporte"]')?.click()`);
+    await waitForText(win, 'Hola! Te ayudo con la impresora?');
+    await setInputValue(win, 'input[placeholder="Escribí tu respuesta..."]', 'Sí, todo listo!');
+    await evalJs(win, `document.querySelector('button[aria-label="Enviar mensaje"]')?.click()`);
+    await waitForText(win, 'Sí, todo listo!');
+
+    mockRemote.supportSessionActive = false;
+    mockRemote.chat.open = false;
+    mockRemote.chat.messages = [];
+    mockRemote.chat.unreadCount = 0;
+    const chatCloseStart = Date.now();
+    let chatGone = false;
+    while (Date.now() - chatCloseStart < 7500) {
+      chatGone = !(await evalJs(win, `Boolean(document.querySelector('button[aria-label="Abrir chat de soporte"]'))`));
+      if (chatGone) break;
+      await delay(250);
+    }
+    assert.equal(chatGone, true, 'Support chat bubble must disappear completely when closed by support');
+    step('13. Burbuja de chat no invasiva + indicador Soporte conectado OK');
+
+    // 14. Remote support card & manual cloud backup button + remoteSupport toggle
+    await waitForText(win, 'Soporte remoto y backup en la nube');
+    await clickBtn(win, 'Subir copia a la nube ahora');
+    await waitForText(win, 'Copia subida a la nube');
+    await toggleSwitchByLabel(win, 'Soporte técnico remoto');
+    await waitForText(win, 'Configuración de soporte actualizada');
+    await toggleSwitchByLabel(win, 'Soporte técnico remoto');
+    await waitForText(win, 'Configuración de soporte actualizada');
+    step('14. Tarjeta Soporte Remoto, backup nube y toggle OK');
+
+    // 15. Restore backup API invalid payload leaves UI intact without errors
+    const restoreCheck = await evalJs(win, `((async () => {
+      const token = localStorage.getItem('stocksys_token');
+      const r = await fetch('/api/system/restore-backup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ fileName: 'corrupt.db', base64: btoa('not-sqlite-data'.repeat(100)), pin: '1234' })
+      });
+      return r.status;
+    })())`);
+    assert.equal(restoreCheck, 400);
+    assert.equal(await hasText(win, 'Restaurar copia (.db)'), true);
+    step('15. Validación de Restaurar copia (.db) en Sistema OK');
 
     const runtimeErrors = await evalJs(win, 'window.__e2eErrors || []');
     const allErrors = [...pageErrors, ...runtimeErrors];
@@ -806,7 +1038,7 @@ async function run() {
       throw new Error(`Browser errors detected:\n${allErrors.join('\n')}`);
     }
 
-    console.log('\nE2E_ALL_PASS (11/11 scenarios, 0 browser errors)');
+    console.log('\nE2E_ALL_PASS (15/15 scenarios, 0 browser errors)');
   } finally {
     clearTimeout(watchdog);
     if (!win.isDestroyed()) win.destroy();

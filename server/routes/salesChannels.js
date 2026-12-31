@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { runInTransaction } from '../db/database.js';
 import { requireAuth, requireOwner } from '../middleware/auth.js';
+import { bumpCatalogVersion, recordAudit } from '../services/audit.js';
 
 function mapChannel(r) {
   return {
@@ -43,6 +44,15 @@ export function createSalesChannelsRouter(db) {
         VALUES (?, ?, ?, ?)
       `).run(cleanName, adj, nextOrder, active ? 1 : 0);
       const created = db.prepare('SELECT * FROM sales_channels WHERE id = ?').get(Number(result.lastInsertRowid));
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'sales_channel',
+        entityId: created.id,
+        entityLabel: created.name,
+        action: 'create',
+        summary: `Canal creado (ajuste ${adj}%)`
+      });
       res.status(201).json(mapChannel(created));
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) {
@@ -95,6 +105,17 @@ export function createSalesChannelsRouter(db) {
         id
       );
       const updated = db.prepare('SELECT * FROM sales_channels WHERE id = ?').get(id);
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'sales_channel',
+        entityId: id,
+        entityLabel: updated.name,
+        action: 'update',
+        before: { name: existing.name, adjustmentPercent: existing.adjustment_percent, active: Boolean(existing.active) },
+        after: { name: updated.name, adjustmentPercent: updated.adjustment_percent, active: Boolean(updated.active) },
+        fieldLabels: { name: 'Nombre', adjustmentPercent: 'Ajuste %', active: 'Activo' }
+      });
       res.json(mapChannel(updated));
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) {
@@ -120,10 +141,28 @@ export function createSalesChannelsRouter(db) {
     const usedCount = db.prepare('SELECT COUNT(*) AS c FROM orders WHERE channel_id = ?').get(id).c;
     if (usedCount > 0) {
       db.prepare('UPDATE sales_channels SET active = 0 WHERE id = ?').run(id);
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'sales_channel',
+        entityId: id,
+        entityLabel: existing.name,
+        action: 'update',
+        summary: 'Canal desactivado (conserva historial)'
+      });
       return res.json({ ok: true, deactivated: true, message: 'Tiene ventas registradas: se desactivó para conservar el historial.' });
     }
 
     db.prepare('DELETE FROM sales_channels WHERE id = ?').run(id);
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'sales_channel',
+      entityId: id,
+      entityLabel: existing.name,
+      action: 'delete',
+      summary: 'Canal eliminado'
+    });
     res.json({ ok: true, deleted: true });
   });
 

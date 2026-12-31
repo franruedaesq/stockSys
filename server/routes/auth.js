@@ -8,6 +8,7 @@ import {
   sanitizeUser,
   verifyPin
 } from '../middleware/auth.js';
+import { recordAudit } from '../services/audit.js';
 
 export function createAuthRouter(db) {
   const router = Router();
@@ -94,6 +95,14 @@ export function createAuthRouter(db) {
         role === 'owner' || canApplyDiscounts ? 1 : 0
       );
       const created = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid));
+      recordAudit(db, {
+        req,
+        entityType: 'user',
+        entityId: created.id,
+        entityLabel: created.name,
+        action: 'create',
+        summary: `Usuario creado (${created.role === 'owner' ? 'Dueño' : 'Empleado'})`
+      });
       return res.status(201).json(sanitizeUser(created));
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) {
@@ -147,6 +156,47 @@ export function createAuthRouter(db) {
     );
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+    const changesBefore = {
+      name: existing.name,
+      role: existing.role,
+      canManageStock: Boolean(existing.can_manage_stock),
+      canCancelOrders: Boolean(existing.can_cancel_orders),
+      canConfigurePos: Boolean(existing.can_configure_pos),
+      canApplyDiscounts: Boolean(existing.can_apply_discounts),
+      active: Boolean(existing.active)
+    };
+    const changesAfter = {
+      name: updated.name,
+      role: updated.role,
+      canManageStock: Boolean(updated.can_manage_stock),
+      canCancelOrders: Boolean(updated.can_cancel_orders),
+      canConfigurePos: Boolean(updated.can_configure_pos),
+      canApplyDiscounts: Boolean(updated.can_apply_discounts),
+      active: Boolean(updated.active)
+    };
+    if (pin !== undefined && pin !== '') {
+      changesBefore.pin = '••••';
+      changesAfter.pin = '(cambiado)';
+    }
+    recordAudit(db, {
+      req,
+      entityType: 'user',
+      entityId: id,
+      entityLabel: updated.name,
+      action: 'update',
+      before: changesBefore,
+      after: changesAfter,
+      fieldLabels: {
+        name: 'Nombre',
+        role: 'Rol',
+        pin: 'PIN',
+        canManageStock: 'Stock',
+        canCancelOrders: 'Anular/Corregir pagos',
+        canConfigurePos: 'Config Mostrador',
+        canApplyDiscounts: 'Descuentos/Salidas',
+        active: 'Activo'
+      }
+    });
     res.json(sanitizeUser(updated));
   });
 

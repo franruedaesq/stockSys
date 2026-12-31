@@ -282,6 +282,10 @@ export function createCashRouter(db, runtime = {}) {
       meta: { sessionId: closedSummary.id, expectedCash: closedSummary.expectedCash, countedCash: closedSummary.countedCash, difference: closedSummary.difference }
     });
 
+    if (typeof runtime.onCashClosed === 'function') {
+      Promise.resolve().then(() => runtime.onCashClosed(closedSummary)).catch(() => {});
+    }
+
     res.json({ session: maskForBlindClose(db, req.user, closedSummary) });
   });
 

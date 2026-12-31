@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { Clock, ShoppingBag, Sparkles, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Camera, Clock, ShoppingBag, Sparkles, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { fmtMoney, todayISO } from '../lib/format.js';
+import { compressImageFiles } from '../lib/imageCompress.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal } from './ui.jsx';
 
@@ -16,23 +17,62 @@ export default function WhatsappOrderAiModal({
 }) {
   const { showToast } = useToast();
   const [rawText, setRawText] = useState('');
+  const [photos, setPhotos] = useState([]);
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [draft, setDraft] = useState(null);
+  const photoRef = useRef(null);
 
   useEffect(() => {
     if (!open) return;
     setRawText('');
+    setPhotos([]);
     setDraft(null);
   }, [open]);
 
+  async function addImageFiles(files) {
+    if (!files || files.length === 0) return;
+    const remaining = Math.max(0, 4 - photos.length);
+    if (remaining === 0) {
+      showToast('Máximo 4 capturas por pedido', { type: 'warning' });
+      return;
+    }
+    try {
+      const compressed = await compressImageFiles(files, { maxFiles: remaining });
+      setPhotos((prev) => [...prev, ...compressed].slice(0, 4));
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function handlePhotoSelect(e) {
+    const files = e.target.files;
+    e.target.value = '';
+    await addImageFiles(files);
+  }
+
+  function handlePasteImage(e) {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgFiles = items
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      addImageFiles(imgFiles);
+    }
+  }
+
   async function handleParse() {
-    if (!rawText.trim()) return;
+    if (!rawText.trim() && photos.length === 0) return;
     setParsing(true);
     try {
       const res = await apiFetch('/api/ai/parse-whatsapp-order', {
         method: 'POST',
-        body: { text: rawText }
+        body: {
+          text: rawText,
+          images: photos.map((p) => ({ mimeType: p.mimeType, base64: p.base64 }))
+        }
       });
       setDraft({
         customerName: res.customerName || '',
@@ -119,17 +159,44 @@ export default function WhatsappOrderAiModal({
             rows={4}
             value={rawText}
             onChange={(e) => setRawText(e.target.value)}
-            placeholder={'Pegá el mensaje del cliente, ej:\n"Hola! Soy Marcos, quiero 6 criollas, 4 de pollo y 2 de humita horneadas para retirar a las 21:30. Separar las picantes porfa"'}
+            onPaste={handlePasteImage}
+            placeholder={'Pegá el texto o una captura (Ctrl+V) del chat de WhatsApp, ej:\n"Hola! Soy Marcos, quiero 6 criollas, 4 de pollo y 2 de humita para las 21:30"'}
             className="w-full p-2.5 rounded-xl border border-[#D6CFC5] bg-white focus:outline-none focus:border-[#D95D39]"
           />
-          <div className="flex justify-end">
+          {photos.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {photos.map((ph, idx) => (
+                <div key={idx} className="relative w-14 h-14 rounded-lg overflow-hidden border border-[#E4DDD3] bg-white">
+                  <img src={ph.previewUrl} alt={ph.name} className="w-full h-full object-cover" />
+                  <button
+                    type="button"
+                    onClick={() => setPhotos((prev) => prev.filter((_, i) => i !== idx))}
+                    className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/70 text-white inline-flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <input ref={photoRef} type="file" accept="image/*" multiple onChange={handlePhotoSelect} className="hidden" />
+              <button
+                type="button"
+                onClick={() => photoRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] text-[#44403C] font-medium cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5" /> {photos.length > 0 ? `Capturas (${photos.length}/4)` : 'Subir captura'}
+              </button>
+            </div>
             <button
               type="button"
-              disabled={parsing || !rawText.trim()}
+              disabled={parsing || (!rawText.trim() && photos.length === 0)}
               onClick={handleParse}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#292524] text-white font-semibold cursor-pointer disabled:opacity-45"
             >
-              <Sparkles className="w-3.5 h-3.5" /> {parsing ? 'Interpretando...' : 'Interpretar mensaje'}
+              <Sparkles className="w-3.5 h-3.5" /> {parsing ? 'Interpretando...' : 'Interpretar'}
             </button>
           </div>
         </div>

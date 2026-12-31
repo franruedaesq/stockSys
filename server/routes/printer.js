@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { getSetting, setSetting } from '../db/database.js';
 import { DEFAULT_POS_SETTINGS, DEFAULT_PRINTER_SETTINGS } from '../db/seed.js';
 import { requireAuth, requireOwner } from '../middleware/auth.js';
+import { recordAudit } from '../services/audit.js';
 import { computeSessionSummary } from './cash.js';
 import {
   buildCalibrationHtml,
@@ -80,6 +81,46 @@ export function createPrinterRouter(db, runtime = {}) {
     const current = getSetting(db, 'printer', DEFAULT_PRINTER_SETTINGS);
     const next = normalizePrinterConfig(current, req.body || {});
     setSetting(db, 'printer', next);
+    recordAudit(db, {
+      req,
+      entityType: 'printer',
+      entityId: 'printer',
+      entityLabel: 'Impresora térmica',
+      action: 'update',
+      before: {
+        mode: current.mode,
+        lanIp: current.lanIp,
+        lanPort: current.lanPort,
+        usbPrinterName: current.usbPrinterName,
+        columns: current.columns,
+        codePage: current.codePage,
+        cutMode: current.cutMode,
+        autoPrintCustomer: Boolean(current.autoPrintCustomer),
+        autoPrintKitchen: Boolean(current.autoPrintKitchen)
+      },
+      after: {
+        mode: next.mode,
+        lanIp: next.lanIp,
+        lanPort: next.lanPort,
+        usbPrinterName: next.usbPrinterName,
+        columns: next.columns,
+        codePage: next.codePage,
+        cutMode: next.cutMode,
+        autoPrintCustomer: Boolean(next.autoPrintCustomer),
+        autoPrintKitchen: Boolean(next.autoPrintKitchen)
+      },
+      fieldLabels: {
+        mode: 'Modo',
+        lanIp: 'IP LAN',
+        lanPort: 'Puerto LAN',
+        usbPrinterName: 'Impresora USB',
+        columns: 'Columnas',
+        codePage: 'CodePage',
+        cutMode: 'Corte',
+        autoPrintCustomer: 'Auto ticket cliente',
+        autoPrintKitchen: 'Auto comanda horno'
+      }
+    });
     res.json({
       ...next,
       platform: process.platform,

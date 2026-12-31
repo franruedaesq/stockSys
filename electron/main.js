@@ -1,13 +1,15 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, Menu, shell } from 'electron';
+import { app, BrowserWindow, dialog, Menu, powerMonitor, shell } from 'electron';
 import updaterPkg from 'electron-updater';
-import { createBackupSnapshot, getSchemaVersion, getSetting, localDateString, openDatabase, setDbLogger, setSetting } from '../server/db/database.js';
+import { applyPendingRestoreIfPresent, createBackupSnapshot, getSchemaVersion, getSetting, localDateString, openDatabase, setDbLogger, setSetting } from '../server/db/database.js';
 import { applyOwnerPinRescue } from '../server/middleware/auth.js';
 import { seedDatabase } from '../server/db/seed.js';
 import { createLogger } from '../server/services/logger.js';
+import { createRemoteSupportClient } from '../server/services/remoteSupport.js';
 import { createApp } from '../server/app.js';
 
 const { autoUpdater } = updaterPkg;
@@ -24,6 +26,8 @@ let dbPath = '';
 let backupsDir = '';
 let logsDir = '';
 let logger = null;
+let remoteSupport = null;
+let localServerPort = 0;
 let resourcesClosed = false;
 let updateCheckInterval = null;
 
@@ -41,6 +45,10 @@ function closeResources() {
   if (resourcesClosed) return;
   resourcesClosed = true;
   logger?.info('electron', `StockSys v${app.getVersion()} cerrándose`);
+  if (remoteSupport) {
+    try { remoteSupport.stop(); } catch { /* ignore */ }
+    remoteSupport = null;
+  }
   if (updateCheckInterval) {
     clearInterval(updateCheckInterval);
     updateCheckInterval = null;
@@ -138,13 +146,13 @@ function configureAutoUpdater() {
     });
   });
 
-  // Check quietly 15s after launch so startup stays instant even offline, then every 4 hours
+  // Check quietly 15s after launch so startup stays instant even offline, then every 30 minutes
   setTimeout(() => {
     autoUpdater.checkForUpdates().catch(() => {});
   }, 15000);
   updateCheckInterval = setInterval(() => {
     autoUpdater.checkForUpdates().catch(() => {});
-  }, 4 * 60 * 60 * 1000);
+  }, 30 * 60 * 1000);
   if (typeof updateCheckInterval.unref === 'function') {
     updateCheckInterval.unref();
   }
@@ -296,6 +304,16 @@ async function boot() {
   logger = createLogger({ logsDir });
   setDbLogger(logger);
 
+  // Apply any validated pending DB restore before opening SQLite
+  try {
+    const restored = applyPendingRestoreIfPresent(dbPath, backupsDir);
+    if (restored.restored) {
+      logger.warn('electron', `Restauración de backup aplicada al iniciar (copia previa: ${restored.backupFileName || 'n/a'})`);
+    }
+  } catch (err) {
+    logger.error('electron', `No se pudo aplicar pending-restore.db: ${err.message}`, { stack: err.stack });
+  }
+
   db = openDatabase(dbPath);
   seedDatabase(db);
 
@@ -347,6 +365,19 @@ async function boot() {
   }
   setSetting(db, 'last_app_version', currentVersion);
 
+  const internalProxySecret = crypto.randomBytes(24).toString('hex');
+  if (!isSmoke) {
+    remoteSupport = createRemoteSupportClient({
+      db,
+      getLocalPort: () => localServerPort,
+      internalProxySecret,
+      backupsDir,
+      logger,
+      appVersion: currentVersion,
+      enrollSecret: process.env.STOCKSYS_ENROLL_SECRET || 'stocksys-enroll-cd2104ac6b37febe1a4f1249ef954ae7'
+    });
+  }
+
   const expressApp = createApp(db, {
     isDesktop: true,
     appVersion: currentVersion,
@@ -355,10 +386,23 @@ async function boot() {
     logsDir,
     userDataDir,
     logger,
+    internalProxySecret,
     getUpdateStatus: () => updaterState,
     checkForUpdates,
     installUpdateNow,
     printHtmlSilent,
+    getRemoteStatus: () => remoteSupport?.getStatus() || { enabled: false, connected: false, chat: { open: false, messages: [], unreadCount: 0 } },
+    uploadCloudBackup: (reason) => remoteSupport?.uploadCloudBackup(reason) || Promise.resolve({ ok: false, error: 'Soporte remoto no disponible.' }),
+    onSystemSettingsChanged: (nextSys) => remoteSupport?.applySystemSettings(nextSys),
+    onCashClosed: () => remoteSupport?.uploadCloudBackup('cash-close'),
+    sendSupportChatMessage: (text, user) => remoteSupport?.sendSupportChatMessage(text, user) || { ok: false, error: 'Chat no disponible.' },
+    markSupportChatRead: () => remoteSupport?.markSupportChatRead() || { open: false, messages: [], unreadCount: 0 },
+    applyPendingRestoreAndRelaunch: () => {
+      closeResources();
+      applyPendingRestoreIfPresent(dbPath, backupsDir);
+      app.relaunch();
+      app.exit(0);
+    },
     openDataFolder: async () => {
       const errMsg = await shell.openPath(userDataDir);
       if (errMsg) throw new Error(errMsg);
@@ -368,6 +412,16 @@ async function boot() {
 
   server = await listenOnPreferredPort(expressApp, isSmoke ? 0 : 3456);
   const { port } = server.address();
+  localServerPort = port;
+
+  if (!isSmoke && remoteSupport) {
+    remoteSupport.start();
+    try {
+      powerMonitor.on('resume', () => remoteSupport?.triggerReconnect());
+    } catch {
+      // ignore if powerMonitor unavailable
+    }
+  }
 
   if (isSmoke) {
     const res = await fetch(`http://127.0.0.1:${port}/api/health`);

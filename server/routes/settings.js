@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Router } from 'express';
 import { createBackupSnapshot, DEFAULT_DB_PATH, getSchemaVersion, getSetting, localDateString, localTimestamp, runInTransaction, setSetting } from '../db/database.js';
 import { DEFAULT_AI_SETTINGS, DEFAULT_POS_SETTINGS, DEFAULT_PRINTER_SETTINGS, DEFAULT_SHOP_SETTINGS, DEFAULT_SYSTEM_SETTINGS } from '../db/seed.js';
 import { requireAuth, requireOwner, requirePosConfigAccess, resolveUserFromRequest, verifyPin } from '../middleware/auth.js';
 import { sanitizeAiSettings } from '../services/aiProvider.js';
+import { bumpCatalogVersion, getCatalogVersion, queryAuditLogs, recordAudit } from '../services/audit.js';
 import { defaultFiscalProvider } from '../services/fiscalProvider.js';
 import { createMercadoPagoProvider } from '../services/mercadopagoProvider.js';
 import { sanitizeString } from '../services/logger.js';
@@ -13,6 +15,23 @@ import { sanitizeString } from '../services/logger.js';
 const CLIENT_LOG_WINDOW_MS = 60 * 1000;
 const CLIENT_LOG_MAX_PER_WINDOW = 20;
 const CLIENT_LOG_MAX_BYTES = 16 * 1024;
+const MAX_RESTORE_BYTES = 30 * 1024 * 1024;
+const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');
+const ALL_PAYMENT_METHODS = ['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'];
+
+function csvAuditCell(val) {
+  const s = String(val ?? '');
+  if (s.includes(';') || s.includes('"') || s.includes('\n')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function originLabel(origin) {
+  if (origin === 'remote_support') return 'Remoto (Soporte)';
+  if (origin === 'remote_owner') return 'Remoto (Web Dueño)';
+  return 'Local (PC)';
+}
 
 export function createSettingsRouter(db, runtime = {}) {
   const router = Router();
@@ -70,6 +89,23 @@ export function createSettingsRouter(db, runtime = {}) {
       doubleVerify: body.doubleVerify !== undefined ? Boolean(body.doubleVerify) : (current.doubleVerify !== false)
     };
     setSetting(db, 'ai', next);
+    const keyChanged = current.apiKey !== next.apiKey;
+    const beforeAi = { enabled: Boolean(current.enabled), provider: current.provider, model: current.model, doubleVerify: current.doubleVerify !== false };
+    const afterAi = { enabled: Boolean(next.enabled), provider: next.provider, model: next.model, doubleVerify: next.doubleVerify !== false };
+    if (keyChanged) {
+      beforeAi.apiKey = '••••';
+      afterAi.apiKey = next.apiKey ? '(modificado)' : '(quitado)';
+    }
+    recordAudit(db, {
+      req,
+      entityType: 'settings',
+      entityId: 'ai',
+      entityLabel: 'Configuración IA',
+      action: 'update',
+      before: beforeAi,
+      after: afterAi,
+      fieldLabels: { enabled: 'Activa', provider: 'Proveedor', model: 'Modelo', doubleVerify: 'Doble verificación', apiKey: 'API Key' }
+    });
     res.json(sanitizeAiSettings(next));
   });
 
@@ -77,9 +113,37 @@ export function createSettingsRouter(db, runtime = {}) {
     const current = { ...DEFAULT_SYSTEM_SETTINGS, ...(getSetting(db, 'system', {}) || {}) };
     const body = req.body || {};
     const next = {
-      mirrorBackupDir: body.mirrorBackupDir !== undefined ? String(body.mirrorBackupDir || '').trim() : current.mirrorBackupDir
+      mirrorBackupDir: body.mirrorBackupDir !== undefined ? String(body.mirrorBackupDir || '').trim() : current.mirrorBackupDir,
+      remoteSupportEnabled: body.remoteSupportEnabled !== undefined ? Boolean(body.remoteSupportEnabled) : (current.remoteSupportEnabled !== false),
+      cloudRelayUrl: current.cloudRelayUrl || DEFAULT_SYSTEM_SETTINGS.cloudRelayUrl,
+      cloudBackupEnabled: body.cloudBackupEnabled !== undefined ? Boolean(body.cloudBackupEnabled) : (current.cloudBackupEnabled !== false)
     };
     setSetting(db, 'system', next);
+    recordAudit(db, {
+      req,
+      entityType: 'settings',
+      entityId: 'system',
+      entityLabel: 'Sistema y soporte remoto',
+      action: 'update',
+      before: {
+        mirrorBackupDir: current.mirrorBackupDir,
+        remoteSupportEnabled: current.remoteSupportEnabled !== false,
+        cloudBackupEnabled: current.cloudBackupEnabled !== false
+      },
+      after: {
+        mirrorBackupDir: next.mirrorBackupDir,
+        remoteSupportEnabled: next.remoteSupportEnabled,
+        cloudBackupEnabled: next.cloudBackupEnabled
+      },
+      fieldLabels: {
+        mirrorBackupDir: 'Carpeta espejo',
+        remoteSupportEnabled: 'Soporte técnico remoto',
+        cloudBackupEnabled: 'Backup automático nube'
+      }
+    });
+    if (typeof runtime.onSystemSettingsChanged === 'function') {
+      try { runtime.onSystemSettingsChanged(next); } catch { /* ignore */ }
+    }
     res.json(next);
   });
 
@@ -131,6 +195,24 @@ export function createSettingsRouter(db, runtime = {}) {
       footerMessage: body.footerMessage !== undefined ? String(body.footerMessage).replace(/\r\n/g, '\n').trim() : current.footerMessage
     };
     setSetting(db, 'shop', next);
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'settings',
+      entityId: 'shop',
+      entityLabel: 'Datos del local y ticket',
+      action: 'update',
+      before: current,
+      after: next,
+      fieldLabels: {
+        name: 'Nombre',
+        headerText: 'Encabezado',
+        address: 'Dirección',
+        phone: 'Teléfono',
+        instagram: 'Instagram',
+        footerMessage: 'Pie del ticket'
+      }
+    });
     res.json(next);
   });
 
@@ -145,6 +227,15 @@ export function createSettingsRouter(db, runtime = {}) {
       showOvenStrip: body.showOvenStrip !== undefined ? Boolean(body.showOvenStrip) : (current.showOvenStrip !== false),
       showOvenInEmptyCart: body.showOvenInEmptyCart !== undefined ? Boolean(body.showOvenInEmptyCart) : (current.showOvenInEmptyCart !== false),
       showCookingToggle: body.showCookingToggle !== undefined ? Boolean(body.showCookingToggle) : (current.showCookingToggle !== false),
+      visiblePaymentMethods: (() => {
+        if (body.visiblePaymentMethods !== undefined) {
+          const raw = Array.isArray(body.visiblePaymentMethods) ? body.visiblePaymentMethods : [];
+          return ALL_PAYMENT_METHODS.filter((m) => raw.includes(m));
+        }
+        return Array.isArray(current.visiblePaymentMethods) && current.visiblePaymentMethods.length > 0
+          ? ALL_PAYMENT_METHODS.filter((m) => current.visiblePaymentMethods.includes(m))
+          : [...ALL_PAYMENT_METHODS];
+      })(),
       cardDensity: body.cardDensity === 'compact' || body.cardDensity === 'comfortable' ? body.cardDensity : (current.cardDensity || 'compact'),
       cardInputMode: body.cardInputMode === 'click' || body.cardInputMode === 'input' ? body.cardInputMode : (current.cardInputMode || 'click'),
       qtyRepeatMode: body.qtyRepeatMode === 'replace' || body.qtyRepeatMode === 'sum' ? body.qtyRepeatMode : current.qtyRepeatMode,
@@ -210,7 +301,47 @@ export function createSettingsRouter(db, runtime = {}) {
     if (!next.showKeyboardBlock && !next.showCardsBlock) {
       return res.status(400).json({ error: 'Debe quedar visible al menos Teclado Rápido o Tarjetas por color.' });
     }
+    if (next.visiblePaymentMethods.length === 0) {
+      return res.status(400).json({ error: 'Dejá al menos un medio de pago visible en el Mostrador.' });
+    }
     setSetting(db, 'pos', next);
+    bumpCatalogVersion(db);
+    recordAudit(db, {
+      req,
+      entityType: 'settings',
+      entityId: 'pos',
+      entityLabel: 'Mostrador y funciones',
+      action: 'update',
+      before: current,
+      after: next,
+      fieldLabels: {
+        showKeyboardBlock: 'Teclado rápido',
+        showCardsBlock: 'Tarjetas por color',
+        showCodeGuideBlock: 'Guía códigos',
+        showOvenPanel: 'Panel En horno',
+        showCookingToggle: 'Selector Horneadas/Crudas',
+        visiblePaymentMethods: 'Medios de pago',
+        cardDensity: 'Densidad tarjetas',
+        cardInputMode: 'Modo tarjetas',
+        confirmHighQtyEnabled: 'Alerta cantidad alta',
+        confirmHighQtyThreshold: 'Umbral cantidad alta',
+        consignmentMode: 'Modo consignación',
+        allowNegativeStock: 'Stock en 0/negativo',
+        blindCashClose: 'Arqueo ciego',
+        enableIntelligence: 'Inteligencia',
+        enableMultiAccounts: 'Múltiples cuentas',
+        enableBarcodeScanner: 'Código de barras',
+        enableSalesChannels: 'Canales de venta',
+        enableDecimalQty: 'Decimales (Kg)',
+        enableWhatsappSummary: 'Resumen WhatsApp',
+        enableQuickNotes: 'Notas rápidas',
+        enableScheduledOrders: 'Encargos',
+        enableCustomerDisplay: 'Turnero',
+        enableCustomers: 'Clientes',
+        enableSupplierLedger: 'Proveedores',
+        enableCombos: 'Combos'
+      }
+    });
     res.json(next);
   });
 
@@ -252,8 +383,217 @@ export function createSettingsRouter(db, runtime = {}) {
       dbPath: runtime.dbPath || DEFAULT_DB_PATH,
       backupsDir,
       logsDir: logger?.logsDir || '',
+      catalogVersion: getCatalogVersion(db),
+      remoteSupport: typeof runtime.getRemoteStatus === 'function' ? runtime.getRemoteStatus() : null,
       updater
     });
+  });
+
+  // Audit logs (Antes -> Después) — Owner only
+  router.get('/audit-logs', auth, requireOwner, (req, res) => {
+    const result = queryAuditLogs(db, {
+      entityType: req.query.entityType || '',
+      origin: req.query.origin || '',
+      search: req.query.search || '',
+      from: req.query.from || '',
+      to: req.query.to || '',
+      limit: req.query.limit || 100,
+      offset: req.query.offset || 0
+    });
+    res.json(result);
+  });
+
+  router.get('/audit-logs/export.csv', auth, requireOwner, (req, res) => {
+    const { items } = queryAuditLogs(db, {
+      entityType: req.query.entityType || '',
+      origin: req.query.origin || '',
+      search: req.query.search || '',
+      from: req.query.from || '',
+      to: req.query.to || '',
+      limit: 500,
+      offset: 0
+    });
+    const header = 'Fecha;Usuario;Origen;Seccion;Accion;Elemento;Cambios';
+    const lines = items.map((it) => {
+      const changesStr = (it.changes && it.changes.length > 0)
+        ? it.changes.map((c) => `${c.label}: ${c.before} -> ${c.after}`).join(' | ')
+        : it.summary;
+      return [
+        it.createdAt,
+        it.userName,
+        originLabel(it.origin),
+        it.entityType,
+        it.action,
+        it.entityLabel,
+        changesStr
+      ].map(csvAuditCell).join(';');
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="stocksys-auditoria-${localDateString()}.csv"`);
+    res.send('\ufeff' + [header, ...lines].join('\n'));
+  });
+
+  // Remote support status & non-invasive chat endpoints
+  router.get('/remote/status', auth, (req, res) => {
+    const status = typeof runtime.getRemoteStatus === 'function'
+      ? runtime.getRemoteStatus()
+      : { enabled: false, connected: false, chat: { open: false, messages: [], unreadCount: 0 } };
+    res.json(status);
+  });
+
+  router.post('/remote/backup-now', auth, requireOwner, async (req, res) => {
+    if (typeof runtime.uploadCloudBackup !== 'function') {
+      return res.status(400).json({ error: 'El backup en la nube solo está disponible en la app de escritorio.' });
+    }
+    try {
+      const out = await runtime.uploadCloudBackup('manual');
+      if (!out?.ok) {
+        return res.status(502).json({ error: out?.error || 'No se pudo subir el backup a la nube.' });
+      }
+      return res.json(out);
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/remote/chat/read', auth, (req, res) => {
+    const chat = typeof runtime.markSupportChatRead === 'function'
+      ? runtime.markSupportChatRead()
+      : { open: false, messages: [], unreadCount: 0 };
+    res.json({ ok: true, chat });
+  });
+
+  router.post('/remote/chat/send', auth, (req, res) => {
+    const text = String(req.body?.text || '').trim().slice(0, 1000);
+    if (!text) return res.status(400).json({ error: 'Escribí un mensaje antes de enviar.' });
+    if (typeof runtime.sendSupportChatMessage !== 'function') {
+      return res.status(400).json({ error: 'El chat de soporte no está disponible en este modo.' });
+    }
+    const result = runtime.sendSupportChatMessage(text, req.user);
+    if (!result?.ok) {
+      return res.status(502).json({ error: result?.error || 'No se pudo enviar el mensaje.' });
+    }
+    return res.json(result);
+  });
+
+  // Restore SQLite backup (.db) with strict integrity verification
+  router.post('/system/restore-backup', auth, requireOwner, (req, res, next) => {
+    let tmpPath = '';
+    try {
+      const { fileName = 'backup.db', base64 = '', pin = '', confirmShopName = '' } = req.body || {};
+      const shop = { ...DEFAULT_SHOP_SETTINGS, ...(getSetting(db, 'shop', {}) || {}) };
+
+      if (req.remoteContext?.isRemote) {
+        const expected = String(shop.name || '').trim().toLowerCase();
+        const typed = String(confirmShopName || '').trim().toLowerCase();
+        if (!typed || typed !== expected) {
+          return res.status(400).json({ error: 'Para confirmar una restauración remota escribí el nombre exacto del local.' });
+        }
+      } else {
+        const ownerRow = db.prepare('SELECT pin_hash FROM users WHERE id = ?').get(req.user.id);
+        if (!ownerRow || !verifyPin(String(pin || ''), ownerRow.pin_hash)) {
+          return res.status(401).json({ error: 'PIN de Dueño incorrecto.' });
+        }
+      }
+
+      const cleanBase64 = String(base64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+      if (!cleanBase64) {
+        return res.status(400).json({ error: 'Seleccioná un archivo .db válido.' });
+      }
+      const buf = Buffer.from(cleanBase64, 'base64');
+      if (buf.length < 1024 || buf.length > MAX_RESTORE_BYTES) {
+        return res.status(400).json({ error: 'El archivo no tiene un tamaño válido para una copia de StockSys (máx. 30 MB).' });
+      }
+      if (!buf.subarray(0, SQLITE_MAGIC.length).equals(SQLITE_MAGIC)) {
+        return res.status(400).json({ error: 'El archivo seleccionado no es una base de datos SQLite válida (.db).' });
+      }
+
+      fs.mkdirSync(backupsDir, { recursive: true });
+      tmpPath = path.join(backupsDir, `.restore-check-${Date.now()}.tmp.db`);
+      fs.writeFileSync(tmpPath, buf);
+
+      let testDb = null;
+      try {
+        testDb = new DatabaseSync(tmpPath, { readOnly: true });
+        const check = testDb.prepare('PRAGMA integrity_check;').get();
+        if (String(check?.integrity_check || '').toLowerCase() !== 'ok') {
+          throw new Error('La copia está dañada (falló integrity_check).');
+        }
+        const tables = new Set(
+          testDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name)
+        );
+        for (const reqTbl of ['users', 'products', 'orders', 'settings']) {
+          if (!tables.has(reqTbl)) {
+            throw new Error(`El archivo no parece ser de StockSys (falta la tabla "${reqTbl}").`);
+          }
+        }
+      } finally {
+        try { testDb?.close(); } catch { /* ignore */ }
+      }
+
+      const dbListRow = db.prepare('PRAGMA database_list;').get();
+      const targetDbPath = runtime.dbPath && runtime.dbPath !== ':memory:'
+        ? runtime.dbPath
+        : (dbListRow?.file || '');
+      if (!targetDbPath || targetDbPath === ':memory:') {
+        fs.unlinkSync(tmpPath);
+        return res.status(400).json({ error: 'La restauración no está disponible sobre una base en memoria.' });
+      }
+
+      let preRestoreBackup = null;
+      try {
+        const snap = createBackupSnapshot(db, backupsDir, 'pre-restore', 10);
+        preRestoreBackup = snap.fileName;
+      } catch {
+        // Continue cautiously if snapshot fails on empty DB
+      }
+
+      recordAudit(db, {
+        req,
+        entityType: 'system',
+        entityId: 'restore',
+        entityLabel: String(fileName || 'backup.db').slice(0, 80),
+        action: 'restore',
+        summary: `Restauración de backup preparada (${Math.round(buf.length / 1024)} KB)${preRestoreBackup ? ` · previo: ${preRestoreBackup}` : ''}`
+      });
+      logger?.warn('system', `Restauración de backup preparada desde "${fileName}"`, {
+        user: req.user,
+        screen: 'Config → Sistema',
+        meta: { fileName, bytes: buf.length, preRestoreBackup }
+      });
+
+      const pendingRestorePath = path.join(path.dirname(targetDbPath), 'pending-restore.db');
+      fs.renameSync(tmpPath, pendingRestorePath);
+      tmpPath = '';
+
+      if (typeof runtime.applyPendingRestoreAndRelaunch === 'function') {
+        setTimeout(() => {
+          try { runtime.applyPendingRestoreAndRelaunch(); } catch (err) { console.error('[Restore Relaunch Error]', err); }
+        }, 400);
+        return res.json({
+          ok: true,
+          restarting: true,
+          preRestoreBackup,
+          message: 'Backup validado. Reiniciando StockSys para completar la restauración...'
+        });
+      }
+
+      return res.json({
+        ok: true,
+        restarting: false,
+        preRestoreBackup,
+        pendingRestorePath,
+        message: 'Backup validado y preparado. Reiniciá StockSys para completar la restauración.'
+      });
+    } catch (err) {
+      if (tmpPath && fs.existsSync(tmpPath)) {
+        try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      }
+      if (String(err?.message || '').includes('integrity_check') || String(err?.message || '').includes('no parece ser') || String(err?.message || '').includes('file is not a database')) {
+        return res.status(400).json({ error: err.message });
+      }
+      return next(err);
+    }
   });
 
   // Frontend black-box error log endpoint (allowed pre-login too, size-capped & rate-limited)
@@ -438,13 +778,22 @@ export function createSettingsRouter(db, runtime = {}) {
 
   router.post('/system/reset', auth, requireOwner, (req, res, next) => {
     try {
-      const { mode, pin } = req.body || {};
+      const { mode, pin, confirmShopName } = req.body || {};
       if (mode !== 'day0' && mode !== 'empty_catalog') {
         return res.status(400).json({ error: 'Modo de reinicio inválido.' });
       }
-      const ownerRow = db.prepare('SELECT pin_hash FROM users WHERE id = ?').get(req.user.id);
-      if (!ownerRow || !verifyPin(String(pin || ''), ownerRow.pin_hash)) {
-        return res.status(401).json({ error: 'PIN de Dueño incorrecto.' });
+      const shop = { ...DEFAULT_SHOP_SETTINGS, ...(getSetting(db, 'shop', {}) || {}) };
+      if (req.remoteContext?.isRemote) {
+        const expected = String(shop.name || '').trim().toLowerCase();
+        const typed = String(confirmShopName || '').trim().toLowerCase();
+        if (!typed || typed !== expected) {
+          return res.status(400).json({ error: 'Para confirmar un reinicio remoto escribí el nombre exacto del local.' });
+        }
+      } else {
+        const ownerRow = db.prepare('SELECT pin_hash FROM users WHERE id = ?').get(req.user.id);
+        if (!ownerRow || !verifyPin(String(pin || ''), ownerRow.pin_hash)) {
+          return res.status(401).json({ error: 'PIN de Dueño incorrecto.' });
+        }
       }
 
       const dbListRow = db.prepare('PRAGMA database_list;').get();
@@ -502,6 +851,15 @@ export function createSettingsRouter(db, runtime = {}) {
         }
 
         setSetting(db, 'seeded', true);
+      });
+
+      recordAudit(db, {
+        req,
+        entityType: 'system',
+        entityId: mode,
+        entityLabel: mode === 'day0' ? 'Reinicio Día 0' : 'Catálogo vacío',
+        action: 'reset',
+        summary: `Reinicio ejecutado (${mode})${backupFileName ? ` · backup: ${backupFileName}` : ''}`
       });
 
       logger?.warn('system', `Reinicio de datos ejecutado (${mode})`, {

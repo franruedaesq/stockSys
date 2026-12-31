@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { ChevronDown, Copy, Database, FileText, Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronDown, Cloud, Copy, Database, FileText, History, Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2, Upload } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../lib/api.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSettings } from '../context/SettingsContext.jsx';
@@ -32,9 +32,21 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [resetModal, setResetModal] = useState(null); // 'day0' | 'empty_catalog' | null
   const [resetPin, setResetPin] = useState('');
+  const [resetShopConfirm, setResetShopConfirm] = useState('');
   const [resetting, setResetting] = useState(false);
+  const [uploadingCloudBackup, setUploadingCloudBackup] = useState(false);
+  const [restorePendingFile, setRestorePendingFile] = useState(null); // { fileName, base64, size }
+  const [restorePin, setRestorePin] = useState('');
+  const [restoreShopConfirm, setRestoreShopConfirm] = useState('');
+  const [restoring, setRestoring] = useState(false);
+  const restoreInputRef = useRef(null);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditFilters, setAuditFilters] = useState({ entityType: 'all', origin: 'all', search: '' });
   const [newUser, setNewUser] = useState({ name: '', pin: '' });
   const [pinDrafts, setPinDrafts] = useState({});
+  const isRemote = Boolean(user?.isRemote);
 
   useEffect(() => {
     setTab(isOwner ? initialTab : 'pos');
@@ -200,6 +212,97 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
     }
   }
 
+  const loadAuditLogs = useCallback(async () => {
+    if (!isOwner) return;
+    setAuditLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (auditFilters.entityType !== 'all') qs.set('entityType', auditFilters.entityType);
+      if (auditFilters.origin !== 'all') qs.set('origin', auditFilters.origin);
+      if (auditFilters.search.trim()) qs.set('search', auditFilters.search.trim());
+      qs.set('limit', '60');
+      const data = await apiFetch(`/api/audit-logs?${qs.toString()}`);
+      setAuditLogs(data.items || []);
+      setAuditTotal(Number(data.total) || 0);
+    } catch {
+      // ignore
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [isOwner, auditFilters]);
+
+  useEffect(() => {
+    if (tab === 'system' && isOwner) {
+      loadAuditLogs();
+      loadOwnerData();
+    }
+  }, [tab, isOwner, loadAuditLogs, loadOwnerData]);
+
+  async function saveRemoteSystemPatch(patch) {
+    try {
+      await apiFetch('/api/settings/system', { method: 'PUT', body: patch });
+      await refreshSettings?.();
+      await loadOwnerData();
+      showToast('Configuración de soporte actualizada', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function handleCloudBackupNow() {
+    setUploadingCloudBackup(true);
+    try {
+      const res = await apiFetch('/api/remote/backup-now', { method: 'POST' });
+      showToast(`Copia subida a la nube (${Math.round((res.bytes || 0) / 1024)} KB)`, { type: 'success' });
+      await loadOwnerData();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setUploadingCloudBackup(false);
+    }
+  }
+
+  function handleRestoreFilePicked(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const base64 = result.includes(',') ? result.split(',')[1] : result;
+      setRestorePin('');
+      setRestoreShopConfirm('');
+      setRestorePendingFile({ fileName: file.name, base64, size: file.size });
+    };
+    reader.onerror = () => showToast('No se pudo leer el archivo seleccionado.', { type: 'error' });
+    reader.readAsDataURL(file);
+  }
+
+  async function handleConfirmRestore(e) {
+    e.preventDefault();
+    if (!restorePendingFile) return;
+    setRestoring(true);
+    try {
+      const res = await apiFetch('/api/system/restore-backup', {
+        method: 'POST',
+        body: {
+          fileName: restorePendingFile.fileName,
+          base64: restorePendingFile.base64,
+          pin: restorePin,
+          confirmShopName: restoreShopConfirm
+        }
+      });
+      showToast(res.message || 'Backup restaurado.', { type: 'success', duration: 6000 });
+      setRestorePendingFile(null);
+      setRestorePin('');
+      setRestoreShopConfirm('');
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setRestoring(false);
+    }
+  }
+
   async function handleConfirmReset(e) {
     e.preventDefault();
     if (!resetModal) return;
@@ -207,7 +310,7 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
     try {
       const res = await apiFetch('/api/system/reset', {
         method: 'POST',
-        body: { mode: resetModal, pin: resetPin }
+        body: { mode: resetModal, pin: resetPin, confirmShopName: resetShopConfirm }
       });
       const bakNote = res.backupFileName ? ` · Backup: ${res.backupFileName}` : '';
       showToast(
@@ -218,6 +321,8 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
       );
       setResetModal(null);
       setResetPin('');
+      setResetShopConfirm('');
+      loadAuditLogs();
     } catch (err) {
       showToast(err.message, { type: 'error' });
     } finally {
@@ -338,6 +443,51 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+
+          {/* Visible Payment Methods */}
+          <div className="space-y-2 pt-2 border-t border-[#EFEAE2]">
+            <div>
+              <div className="font-semibold text-[#1C1917]">Medios de pago visibles en Mostrador</div>
+              <div className="text-[#78716C]">Ocultá los que el local no usa para dejar el carrito más limpio</div>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { id: 'Efectivo', label: 'Efectivo' },
+                { id: 'Transferencia / QR', label: 'Transf. / QR' },
+                { id: 'Tarjeta', label: 'Tarjeta' },
+                { id: 'Mixto', label: 'Mixto' }
+              ].map((pm) => {
+                const order = ['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'];
+                const current = Array.isArray(posForm.visiblePaymentMethods) && posForm.visiblePaymentMethods.length > 0
+                  ? order.filter((m) => posForm.visiblePaymentMethods.includes(m))
+                  : [...order];
+                const active = current.includes(pm.id);
+                return (
+                  <button
+                    key={pm.id}
+                    type="button"
+                    onClick={() => {
+                      const next = active
+                        ? current.filter((m) => m !== pm.id)
+                        : order.filter((m) => m === pm.id || current.includes(m));
+                      if (next.length === 0) {
+                        showToast('Dejá al menos un medio de pago visible.', { type: 'warning' });
+                        return;
+                      }
+                      savePosPatch({ visiblePaymentMethods: next });
+                    }}
+                    className={`px-3 py-1.5 rounded-lg border font-medium cursor-pointer transition ${
+                      active
+                        ? 'bg-[#292524] text-white border-[#292524]'
+                        : 'bg-[#FAF8F5] text-[#57534E] border-[#E4DDD3] hover:border-[#292524]'
+                    }`}
+                  >
+                    {pm.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -675,6 +825,21 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
 
               <button
                 type="button"
+                onClick={() => restoreInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" /> Restaurar copia (.db)
+              </button>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".db,.sqlite,.sqlite3"
+                className="hidden"
+                onChange={handleRestoreFilePicked}
+              />
+
+              <button
+                type="button"
                 onClick={() => downloadWithAuth('/api/system/diagnostic-report')}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer"
               >
@@ -784,24 +949,227 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
             </div>
           </div>
 
+          {/* Remote Support & Cloud Backup card */}
+          <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-[#D95D39]" />
+                <h2 className="font-semibold text-sm text-[#1C1917]">Soporte remoto y backup en la nube</h2>
+              </div>
+              {(() => {
+                const rs = sysInfo?.remoteSupport;
+                if (!rs || settings.system?.remoteSupportEnabled === false) {
+                  return <span className="px-2 py-0.5 rounded-full bg-[#EFEAE2] text-[#57534E] font-medium">Desactivado</span>;
+                }
+                if (rs.connected) {
+                  return <span className="px-2 py-0.5 rounded-full bg-[#DCFCE7] text-[#15803D] font-semibold">● Conectado</span>;
+                }
+                return <span className="px-2 py-0.5 rounded-full bg-[#FEF3C7] text-[#92400E] font-medium">Sin conexión (modo offline)</span>;
+              })()}
+            </div>
+
+            {sysInfo?.remoteSupport?.clockDriftWarning && (
+              <div className="p-2.5 rounded-xl bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] font-medium">
+                La fecha u hora de esta PC parece desfasada respecto al servidor. Revisá el reloj de Windows para evitar errores de fecha en tickets y conexiones.
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1 font-medium text-[#1C1917]">
+                  <span>Soporte técnico remoto</span>
+                  <InfoTip text="Permite que soporte técnico te ayude a distancia a configurar precios, impresora o revisar errores sin interrumpir las ventas." />
+                </div>
+                <Switch
+                  checked={settings.system?.remoteSupportEnabled !== false}
+                  onChange={(v) => saveRemoteSystemPatch({ remoteSupportEnabled: v })}
+                  label="Soporte técnico remoto"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1 font-medium text-[#1C1917]">
+                  <span>Backup automático en la nube</span>
+                  <InfoTip text="Sube copias encriptadas de tu base de datos una vez por día y al cerrar cada caja." />
+                </div>
+                <Switch
+                  checked={settings.system?.cloudBackupEnabled !== false}
+                  onChange={(v) => saveRemoteSystemPatch({ cloudBackupEnabled: v })}
+                  label="Backup automático en la nube"
+                />
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-[#EFEAE2] flex flex-wrap items-center justify-between gap-2 text-[#57534E]">
+              <div className="space-y-0.5">
+                {sysInfo?.remoteSupport?.installId && (
+                  <div className="flex items-center gap-1.5">
+                    <span>ID de instalación:</span>
+                    <code className="px-1.5 py-0.5 rounded bg-[#FAF8F5] border border-[#E4DDD3] text-[11px]">
+                      {sysInfo.remoteSupport.installId.slice(0, 8)}…
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(sysInfo.remoteSupport.installId).then(() => showToast('ID copiado', { type: 'success' })).catch(() => {});
+                      }}
+                      className="text-[#D95D39] hover:underline font-medium cursor-pointer"
+                    >
+                      Copiar
+                    </button>
+                  </div>
+                )}
+                <div>
+                  Último backup en la nube:{' '}
+                  <strong>
+                    {sysInfo?.remoteSupport?.lastCloudBackupAt
+                      ? new Date(sysInfo.remoteSupport.lastCloudBackupAt).toLocaleString('es-AR')
+                      : 'Todavía ninguno'}
+                  </strong>
+                </div>
+              </div>
+              {sysInfo?.isDesktop && (
+                <button
+                  type="button"
+                  disabled={uploadingCloudBackup}
+                  onClick={handleCloudBackupNow}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {uploadingCloudBackup ? 'Subiendo...' : 'Subir copia a la nube ahora'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Audit Logs (Antes -> Después) */}
+          <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-[#D95D39]" />
+                <div>
+                  <h2 className="font-semibold text-sm text-[#1C1917]">Historial de cambios (Auditoría)</h2>
+                  <div className="text-[11px] text-[#78716C]">{auditTotal} registro(s) · muestra quién cambió qué y cómo estaba antes</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={loadAuditLogs}
+                  disabled={auditLoading}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:bg-[#FAF8F5] font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${auditLoading ? 'animate-spin' : ''}`} /> Actualizar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadWithAuth('/api/audit-logs/export.csv')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer"
+                >
+                  <FileText className="w-3 h-3" /> Exportar CSV
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              <select
+                value={auditFilters.entityType}
+                onChange={(e) => setAuditFilters((f) => ({ ...f, entityType: e.target.value }))}
+                className="px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] bg-white text-xs"
+              >
+                <option value="all">Todas las secciones</option>
+                <option value="product">Productos</option>
+                <option value="bulk_price">Precios masivos</option>
+                <option value="promo">Promos</option>
+                <option value="category">Categorías</option>
+                <option value="settings">Configuración</option>
+                <option value="printer">Impresora</option>
+                <option value="user">Usuarios</option>
+                <option value="payment_account">Cuentas cobro</option>
+                <option value="sales_channel">Canales venta</option>
+                <option value="combo">Combos</option>
+                <option value="system">Sistema</option>
+              </select>
+              <select
+                value={auditFilters.origin}
+                onChange={(e) => setAuditFilters((f) => ({ ...f, origin: e.target.value }))}
+                className="px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] bg-white text-xs"
+              >
+                <option value="all">Todos los orígenes</option>
+                <option value="local">Local (PC)</option>
+                <option value="remote_support">Soporte remoto</option>
+                <option value="remote_owner">Web Dueño</option>
+              </select>
+              <input
+                type="text"
+                value={auditFilters.search}
+                onChange={(e) => setAuditFilters((f) => ({ ...f, search: e.target.value }))}
+                placeholder="Buscar producto, usuario o cambio..."
+                className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] text-xs"
+              />
+            </div>
+
+            {auditLogs.length === 0 ? (
+              <div className="py-6 text-center text-[#78716C]">Sin cambios registrados para estos filtros.</div>
+            ) : (
+              <div className="max-h-72 overflow-y-auto divide-y divide-[#EFEAE2] border border-[#EFEAE2] rounded-xl">
+                {auditLogs.map((ev) => (
+                  <div key={ev.id} className="p-2.5 space-y-1 bg-white">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-[#1C1917]">{ev.entityLabel || ev.entityType}</span>
+                        <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold ${
+                          ev.origin === 'remote_support'
+                            ? 'bg-[#EEF2FF] text-[#3730A3]'
+                            : ev.origin === 'remote_owner'
+                              ? 'bg-[#CCFBF1] text-[#115E59]'
+                              : 'bg-[#F5F2EC] text-[#57534E]'
+                        }`}>
+                          {ev.origin === 'remote_support' ? 'Soporte' : ev.origin === 'remote_owner' ? 'Web Dueño' : 'Local'}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[#78716C] tabular-nums">{ev.createdAt} · {ev.userName}</span>
+                    </div>
+                    {Array.isArray(ev.changes) && ev.changes.length > 0 ? (
+                      <div className="space-y-0.5 text-[11px] text-[#44403C]">
+                        {ev.changes.slice(0, 6).map((c, idx) => (
+                          <div key={idx}>
+                            <span className="font-medium text-[#57534E]">{c.label}:</span>{' '}
+                            <span className="text-[#991B1B] line-through decoration-[#FCA5A5]">{c.before}</span>{' '}
+                            → <span className="text-[#15803D] font-semibold">{c.after}</span>
+                          </div>
+                        ))}
+                        {ev.changes.length > 6 && (
+                          <div className="text-[#78716C]">+ {ev.changes.length - 6} cambio(s) más...</div>
+                        )}
+                      </div>
+                    ) : (
+                      ev.summary && <div className="text-[11px] text-[#57534E]">{ev.summary}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-3 text-xs">
             <div>
               <h2 className="font-semibold text-sm text-[#1C1917]">Reiniciar datos (Día 0)</h2>
               <p className="text-[#78716C] mt-0.5">
-                Antes de borrar se guarda un backup automático <code>.db</code> y se pide tu PIN de Dueño.
+                Antes de borrar se guarda un backup automático <code>.db</code> y se pide confirmación.
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => { setResetPin(''); setResetModal('day0'); }}
+                onClick={() => { setResetPin(''); setResetShopConfirm(''); setResetModal('day0'); }}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] hover:bg-[#FEF3C7] text-[#92400E] font-medium cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" /> Limpiar pruebas (Día 0)
               </button>
               <button
                 type="button"
-                onClick={() => { setResetPin(''); setResetModal('empty_catalog'); }}
+                onClick={() => { setResetPin(''); setResetShopConfirm(''); setResetModal('empty_catalog'); }}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] font-medium cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" /> Empezar catálogo vacío
@@ -842,37 +1210,132 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
               </div>
             )}
 
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Confirmá tu PIN de Dueño</label>
-              <input
-                type="password"
-                required
-                autoFocus
-                maxLength={6}
-                value={resetPin}
-                onChange={(e) => setResetPin(e.target.value.replace(/\D/g, ''))}
-                placeholder="PIN (4–6 dígitos)"
-                className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-semibold tracking-widest focus:outline-none focus:border-[#D95D39]"
-              />
-            </div>
+            {isRemote ? (
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">
+                  Confirmación remota: escribí el nombre exacto del local (<strong>{settings.shop?.name}</strong>)
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={resetShopConfirm}
+                  onChange={(e) => setResetShopConfirm(e.target.value)}
+                  placeholder={settings.shop?.name || ''}
+                  className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-semibold focus:outline-none focus:border-[#D95D39]"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Confirmá tu PIN de Dueño</label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  maxLength={6}
+                  value={resetPin}
+                  onChange={(e) => setResetPin(e.target.value.replace(/\D/g, ''))}
+                  placeholder="PIN (4–6 dígitos)"
+                  className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-semibold tracking-widest focus:outline-none focus:border-[#D95D39]"
+                />
+              </div>
+            )}
 
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
                 disabled={resetting}
-                onClick={() => { setResetModal(null); setResetPin(''); }}
+                onClick={() => { setResetModal(null); setResetPin(''); setResetShopConfirm(''); }}
                 className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                disabled={resetting || resetPin.length < 4}
+                disabled={
+                  resetting
+                  || (isRemote
+                    ? resetShopConfirm.trim().toLowerCase() !== String(settings.shop?.name || '').trim().toLowerCase()
+                    : resetPin.length < 4)
+                }
                 className={`px-4 py-2 rounded-lg text-white font-semibold cursor-pointer disabled:opacity-45 ${
                   resetModal === 'empty_catalog' ? 'bg-[#B91C1C] hover:bg-[#991B1B]' : 'bg-[#D95D39] hover:bg-[#C24D2B]'
                 }`}
               >
                 {resetting ? 'Limpiando...' : 'Confirmar reinicio'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Restore backup modal */}
+      <Modal
+        open={Boolean(restorePendingFile)}
+        onClose={() => { if (!restoring) { setRestorePendingFile(null); setRestorePin(''); setRestoreShopConfirm(''); } }}
+        title="Restaurar copia de seguridad (.db)"
+        subtitle="Se validará la integridad SQLite y se guardará un backup previo"
+        maxWidth="max-w-md"
+        borderCls="border-[#FCD34D]"
+      >
+        {restorePendingFile && (
+          <form onSubmit={handleConfirmRestore} className="space-y-3 text-xs">
+            <div className="p-2.5 rounded-lg bg-[#FAF8F5] border border-[#E4DDD3] text-[#44403C]">
+              Archivo: <strong>{restorePendingFile.fileName}</strong> ({Math.round((restorePendingFile.size || 0) / 1024)} KB)
+            </div>
+            <p className="text-[#57534E]">
+              La base actual será reemplazada por esta copia al reiniciar StockSys. Tu copia actual quedará respaldada en la carpeta <code>backups/</code>.
+            </p>
+            {isRemote ? (
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">
+                  Escribí el nombre exacto del local (<strong>{settings.shop?.name}</strong>)
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={restoreShopConfirm}
+                  onChange={(e) => setRestoreShopConfirm(e.target.value)}
+                  placeholder={settings.shop?.name || ''}
+                  className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-semibold focus:outline-none focus:border-[#D95D39]"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Confirmá tu PIN de Dueño</label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  maxLength={6}
+                  value={restorePin}
+                  onChange={(e) => setRestorePin(e.target.value.replace(/\D/g, ''))}
+                  placeholder="PIN (4–6 dígitos)"
+                  className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-semibold tracking-widest focus:outline-none focus:border-[#D95D39]"
+                />
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => { setRestorePendingFile(null); setRestorePin(''); setRestoreShopConfirm(''); }}
+                className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  restoring
+                  || (isRemote
+                    ? restoreShopConfirm.trim().toLowerCase() !== String(settings.shop?.name || '').trim().toLowerCase()
+                    : restorePin.length < 4)
+                }
+                className="px-4 py-2 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer disabled:opacity-45"
+              >
+                {restoring ? 'Validando...' : 'Validar y restaurar'}
               </button>
             </div>
           </form>

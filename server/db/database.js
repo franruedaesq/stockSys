@@ -7,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..', '..');
 export const DEFAULT_DB_PATH = path.join(ROOT_DIR, 'data', 'stocksys.db');
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 let dbLogger = null;
 export function setDbLogger(logger) {
@@ -23,10 +23,37 @@ export function getSchemaVersion(db) {
   return row ? Number(row.user_version) : 0;
 }
 
+export function applyPendingRestoreIfPresent(dbPath, backupsDir) {
+  if (!dbPath || dbPath === ':memory:') return { restored: false };
+  const dir = path.dirname(dbPath);
+  const pendingPath = path.join(dir, 'pending-restore.db');
+  if (!fs.existsSync(pendingPath)) return { restored: false };
+
+  let backupFileName = null;
+  if (fs.existsSync(dbPath)) {
+    fs.mkdirSync(backupsDir, { recursive: true });
+    const now = new Date();
+    const stamp = `${localDateString(now)}_${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}-${String(now.getSeconds()).padStart(2, '0')}`;
+    backupFileName = `stocksys-pre-restore-${stamp}-${String(now.getMilliseconds()).padStart(3, '0')}.db`;
+    fs.copyFileSync(dbPath, path.join(backupsDir, backupFileName));
+  }
+
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecar = `${dbPath}${suffix}`;
+    if (fs.existsSync(sidecar)) {
+      try { fs.unlinkSync(sidecar); } catch { /* ignore */ }
+    }
+  }
+
+  fs.renameSync(pendingPath, dbPath);
+  return { restored: true, backupFileName };
+}
+
 export function openDatabase(dbPath = process.env.STOCKSYS_DB_PATH || DEFAULT_DB_PATH) {
   const isMemory = dbPath === ':memory:';
   if (!isMemory) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    applyPendingRestoreIfPresent(dbPath, path.join(path.dirname(dbPath), 'backups'));
   }
 
   const db = new DatabaseSync(dbPath);
@@ -880,6 +907,47 @@ export function migrate(db, dbPath = ':memory:') {
         throw new Error(`Integridad referencial fallida tras actualización de promos (${fkIssues.length} errores).`);
       }
       dbLogger?.info('db', 'Tabla promo_rules actualizada con soporte de combos automáticos (bundle_items_json).');
+    }
+  }
+
+  // Version 6: Audit logs table (Antes -> Después)
+  if (version < 6) {
+    if (!isMemory && hadData) {
+      try {
+        createBackupSnapshot(db, path.join(path.dirname(dbPath), 'backups'), 'pre-migrate-v6', 10);
+      } catch (err) {
+        dbLogger?.error('db', `Falló backup pre-migrate-v6: ${err.message}`, { stack: err.stack });
+        throw err;
+      }
+    }
+
+    runInTransaction(db, () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS audit_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+          user_id INTEGER,
+          user_name TEXT NOT NULL DEFAULT 'Sistema',
+          user_role TEXT NOT NULL DEFAULT 'system',
+          origin TEXT NOT NULL DEFAULT 'local',
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL DEFAULT '',
+          entity_label TEXT NOT NULL DEFAULT '',
+          action TEXT NOT NULL,
+          changes_json TEXT NOT NULL DEFAULT '[]',
+          summary TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, created_at DESC);
+      `);
+      db.exec('PRAGMA user_version = 6;');
+      version = 6;
+    });
+
+    const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkIssues.length > 0) {
+      dbLogger?.error('db', `PRAGMA foreign_key_check falló luego de v6 (${fkIssues.length} error/es)`);
+      throw new Error(`Integridad referencial fallida tras migración v6 (${fkIssues.length} errores).`);
     }
   }
 

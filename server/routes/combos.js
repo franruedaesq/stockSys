@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { roundQty, runInTransaction } from '../db/database.js';
 import { requireAuth, requireOwner } from '../middleware/auth.js';
+import { bumpCatalogVersion, recordAudit } from '../services/audit.js';
 
 function hydrateCombos(db, includeInactive = false) {
   const rows = db.prepare(
@@ -84,7 +85,17 @@ export function createCombosRouter(db) {
         }
         return comboId;
       });
-      res.status(201).json(hydrateCombos(db, true).find((c) => c.id === createdId));
+      const created = hydrateCombos(db, true).find((c) => c.id === createdId);
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'combo',
+        entityId: created.id,
+        entityLabel: created.name,
+        action: 'create',
+        summary: `Combo creado ($${created.price})`
+      });
+      res.status(201).json(created);
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) {
         return res.status(409).json({ error: `Ya existe un combo con el código ${cleanCode}.` });
@@ -126,7 +137,19 @@ export function createCombosRouter(db) {
           }
         }
       });
-      res.json(hydrateCombos(db, true).find((c) => c.id === id));
+      const updated = hydrateCombos(db, true).find((c) => c.id === id);
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'combo',
+        entityId: id,
+        entityLabel: updated.name,
+        action: 'update',
+        before: { name: existing.name, price: existing.price, active: Boolean(existing.active) },
+        after: { name: updated.name, price: updated.price, active: updated.active },
+        fieldLabels: { name: 'Nombre', price: 'Precio', active: 'Activo' }
+      });
+      res.json(updated);
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) {
         return res.status(409).json({ error: `Ya existe un combo con el código ${cleanCode}.` });
@@ -136,7 +159,20 @@ export function createCombosRouter(db) {
   });
 
   router.delete('/combos/:id', auth, requireOwner, (req, res) => {
-    db.prepare('DELETE FROM combos WHERE id = ?').run(Number(req.params.id));
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT id, name FROM combos WHERE id = ?').get(id);
+    db.prepare('DELETE FROM combos WHERE id = ?').run(id);
+    if (existing) {
+      bumpCatalogVersion(db);
+      recordAudit(db, {
+        req,
+        entityType: 'combo',
+        entityId: id,
+        entityLabel: existing.name,
+        action: 'delete',
+        summary: 'Combo eliminado'
+      });
+    }
     res.json({ ok: true });
   });
 

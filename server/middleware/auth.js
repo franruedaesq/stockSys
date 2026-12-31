@@ -71,31 +71,65 @@ export function extractToken(req) {
   return '';
 }
 
+function enrichWithRemoteContext(userObj, remoteContext) {
+  if (!userObj || !remoteContext?.isRemote) return userObj;
+  return {
+    ...userObj,
+    isRemote: true,
+    remoteMode: remoteContext.mode || 'owner',
+    remoteReadOnly: Boolean(remoteContext.readOnly),
+    remoteActorName: remoteContext.actorName || '',
+    remoteShopLabel: remoteContext.shopLabel || ''
+  };
+}
+
+export function buildRemoteUser(db, remoteContext) {
+  const owner = db.prepare("SELECT * FROM users WHERE role = 'owner' AND active = 1 ORDER BY id ASC LIMIT 1").get();
+  if (!owner) return null;
+  const base = sanitizeUser(owner);
+  if (remoteContext?.mode === 'support') {
+    base.name = remoteContext.actorName || 'Soporte Técnico';
+  }
+  return enrichWithRemoteContext(base, remoteContext);
+}
+
 export function resolveUserFromRequest(db, req) {
   const token = extractToken(req);
-  if (!token) return null;
-  const session = activeSessions.get(token);
-  if (!session) return null;
-  const user = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(session.userId);
-  if (!user) return null;
-  return sanitizeUser(user);
+  if (token) {
+    const session = activeSessions.get(token);
+    if (session) {
+      const user = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(session.userId);
+      if (user) return enrichWithRemoteContext(sanitizeUser(user), req?.remoteContext);
+    }
+  }
+  if (req?.remoteContext?.isRemote) {
+    return buildRemoteUser(db, req.remoteContext);
+  }
+  return null;
 }
 
 export function requireAuth(db) {
   return (req, res, next) => {
     const token = extractToken(req);
     const session = token ? activeSessions.get(token) : null;
-    if (!session) {
-      return res.status(401).json({ error: 'Sesión requerida. Ingresá tu PIN.' });
-    }
-    const user = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(session.userId);
-    if (!user) {
+    if (session) {
+      const user = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(session.userId);
+      if (user) {
+        req.user = enrichWithRemoteContext(sanitizeUser(user), req.remoteContext);
+        req.token = token;
+        return next();
+      }
       activeSessions.delete(token);
-      return res.status(401).json({ error: 'Usuario inactivo o no encontrado.' });
     }
-    req.user = sanitizeUser(user);
-    req.token = token;
-    return next();
+    if (req.remoteContext?.isRemote) {
+      const remoteUser = buildRemoteUser(db, req.remoteContext);
+      if (remoteUser) {
+        req.user = remoteUser;
+        req.token = '';
+        return next();
+      }
+    }
+    return res.status(401).json({ error: 'Sesión requerida. Ingresá tu PIN.' });
   };
 }
 

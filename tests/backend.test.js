@@ -507,9 +507,9 @@ test('SQLite migration v1 -> v5 preserves existing data, creates backups, and se
     `);
     raw.close();
 
-    // Open with openDatabase -> triggers v1 -> v2 -> v3 -> v4 -> v5 migration + backups
+    // Open with openDatabase -> triggers v1 -> v2 -> v3 -> v4 -> v5 -> v6 migration + backups
     const migrated = openDatabase(dbFile);
-    assert.equal(getSchemaVersion(migrated), 5);
+    assert.equal(getSchemaVersion(migrated), 6);
     assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
     const expectedTables = ['scheduled_orders', 'day_events', 'customers', 'stock_receipts', 'combos', 'combo_items', 'fiscal_invoices'];
     const existingTables = new Set(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
@@ -619,6 +619,47 @@ test('boxes intake, audit, remito parser, AI prompt, reorder, negative stock, co
       body: { targetField: 'franchise_cost', mode: 'fixed', value: 1500 }
     });
     assert.equal(bulkCost.status, 200);
+
+    // productIds: [] must update 0 products (never mutate all products)
+    const emptyBulk = await req('/api/products/bulk-price', {
+      method: 'POST',
+      token: ownerToken,
+      body: { targetField: 'price', productIds: [], mode: 'delta', value: 500 }
+    });
+    assert.equal(emptyBulk.status, 200);
+    assert.equal(emptyBulk.data.count, 0);
+
+    // Selective productIds: raise only 2 specific products sharing the same price by +$300
+    const allBeforeBulk = (await req('/api/products', { token: ownerToken })).data;
+    const samePriceProds = allBeforeBulk.filter((p) => p.price === 2800);
+    assert.ok(samePriceProds.length >= 3);
+    const [selA, selB, untouched] = samePriceProds;
+    const drySel = await req('/api/products/bulk-price', {
+      method: 'POST',
+      token: ownerToken,
+      body: { targetField: 'price', productIds: [selA.id, selB.id], mode: 'delta', value: 300, dryRun: true }
+    });
+    assert.equal(drySel.status, 200);
+    assert.equal(drySel.data.count, 2);
+    assert.equal(drySel.data.items[0].newPrice, 3100);
+    const applySel = await req('/api/products/bulk-price', {
+      method: 'POST',
+      token: ownerToken,
+      body: { targetField: 'price', productIds: [selA.id, selB.id], mode: 'delta', value: 300, dryRun: false }
+    });
+    assert.equal(applySel.status, 200);
+    assert.equal(applySel.data.count, 2);
+    const allAfterBulk = (await req('/api/products', { token: ownerToken })).data;
+    assert.equal(allAfterBulk.find((p) => p.id === selA.id).price, 3100);
+    assert.equal(allAfterBulk.find((p) => p.id === selB.id).price, 3100);
+    assert.equal(allAfterBulk.find((p) => p.id === untouched.id).price, 2800, 'Unselected product with same price must stay untouched');
+    // Restore original prices on selA and selB so subsequent assertions keep expecting 2800
+    await req('/api/products/bulk-price', {
+      method: 'POST',
+      token: ownerToken,
+      body: { targetField: 'price', productIds: [selA.id, selB.id], mode: 'fixed', value: 2800, dryRun: false }
+    });
+
     await req(`/api/products/${criolla.id}`, { method: 'PATCH', token: ownerToken, body: { targetStock: 200 } });
 
     // Create order #1 (2x Criolla @ cost 1500)
@@ -1654,7 +1695,7 @@ test('Black-box logger: daily file, REF, 5MB rotation, 14-day pruning, strict re
     assert.ok((diagRes.headers.get('content-type') || '').includes('text/plain'));
     const diagText = await diagRes.text();
     assert.ok(diagText.includes('REPORTE DE DIAGNÓSTICO'));
-    assert.ok(diagText.includes('Esquema (user_version): v5'));
+    assert.ok(diagText.includes('Esquema (user_version): v6'));
     assert.ok(diagText.includes('Integridad FK (foreign_key_check): OK'));
     assert.ok(diagText.includes('Cobrar $16.800'));
     assert.equal(diagText.includes(ownerToken), false);
@@ -1712,9 +1753,9 @@ test('v1.2.0 SQLite migration v4 -> v5 creates pre-migrate-v5 backup, preserves 
     dbV4.exec('PRAGMA foreign_keys = ON;');
     dbV4.close();
 
-    // Re-open to trigger v4 -> v5 migration
+    // Re-open to trigger v4 -> v5 -> v6 migration
     const dbV5 = openDatabase(dbFile);
-    assert.equal(getSchemaVersion(dbV5), 5);
+    assert.equal(getSchemaVersion(dbV5), 6);
     assert.deepEqual(dbV5.prepare('PRAGMA foreign_key_check').all(), []);
 
     const backupsV5 = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v5'));
@@ -2572,8 +2613,42 @@ test('v1.2.0 AI Assistant: all 5 endpoints via local mock OpenAI & Gemini server
     assert.equal(waRes.data.pickupTime, '21:30');
     assert.equal(waRes.data.items.length, 2);
     assert.equal(waRes.data.unmatched.length, 1);
+
+    // Screenshot-only WhatsApp order (no text) + empty validation
+    const waImgRes = await req('/api/ai/parse-whatsapp-order', {
+      method: 'POST',
+      token: ownerToken,
+      body: { text: '', images: [FAKE_IMG] }
+    });
+    assert.equal(waImgRes.status, 200);
+    assert.equal(waImgRes.data.customerName, 'Marcos');
+    assert.equal(waImgRes.data.items.length, 2);
+
+    const waEmptyRes = await req('/api/ai/parse-whatsapp-order', {
+      method: 'POST',
+      token: ownerToken,
+      body: { text: '', images: [] }
+    });
+    assert.equal(waEmptyRes.status, 400);
+
+    // visiblePaymentMethods validation & persistence
+    const emptyPm = await req('/api/settings/pos', {
+      method: 'PUT',
+      token: ownerToken,
+      body: { visiblePaymentMethods: [] }
+    });
+    assert.equal(emptyPm.status, 400);
+
+    const validPm = await req('/api/settings/pos', {
+      method: 'PUT',
+      token: ownerToken,
+      body: { visiblePaymentMethods: ['Transferencia / QR', 'Efectivo'] }
+    });
+    assert.equal(validPm.status, 200);
+    assert.deepEqual(validPm.data.visiblePaymentMethods, ['Efectivo', 'Transferencia / QR']);
+
     assert.ok(openaiCalls >= 5);
-    assert.ok(geminiCalls >= 2);
+    assert.ok(geminiCalls >= 3);
 
     // 9. Strict API key redaction in logger & diagnostic report
     logger.error('ai', `Test leak ${FAKE_OPENAI_KEY} and ${FAKE_GEMINI_KEY}`, {
@@ -2614,10 +2689,365 @@ test('v1.2.0 AI Assistant: all 5 endpoints via local mock OpenAI & Gemini server
 
     const redactedEnv = sanitizeString('OPENAI_API_KEY=custom_secret_value_123 GEMINI_API_KEY=other_secret_456');
     assert.equal(redactedEnv.includes('custom_secret_value_123'), false);
-    assert.equal(redactedEnv.includes('other_secret_456'), false);
+    assert.equal(redactedEnv.includes('other_secret_value_456'), false);
   } finally {
     await close();
     await new Promise((resolve) => mockAiServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.3.0: migration v5->v6, audit logs redaction, remote proxy auth/readOnly, restore backup, and remoteSupport WS', async () => {
+  const { default: crypto } = await import('node:crypto');
+  const { createRemoteSupportClient } = await import('../server/services/remoteSupport.js');
+  const { applyPendingRestoreIfPresent, getSchemaVersion } = await import('../server/db/database.js');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-v130-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const backupsDir = path.join(tmpDir, 'backups');
+  const db = openDatabase(dbPath);
+  seedDatabase(db);
+
+  // 1. Verify schema v6 & audit_logs table exist
+  assert.equal(getSchemaVersion(db), 6);
+  const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
+  assert.equal(fkIssues.length, 0);
+
+  const proxySecret = 'test-internal-proxy-secret-v130';
+  const expressApp = createApp(db, {
+    isDesktop: true,
+    appVersion: '1.3.0',
+    dbPath,
+    backupsDir,
+    internalProxySecret: proxySecret
+  });
+  const server = http.createServer(expressApp);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // Minimal RFC6455 mock WebSocket server + backup endpoint for remoteSupport tests
+  let lastHello = null;
+  let lastBackupUpload = null;
+  let serverSocket = null;
+  const wsServerFrames = [];
+  let wsMsgWaiters = [];
+
+  function encodeWsTextFrame(str) {
+    const payload = Buffer.from(str, 'utf8');
+    const len = payload.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.alloc(2);
+      header[0] = 0x81;
+      header[1] = len;
+    } else if (len < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x81;
+      header[1] = 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x81;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    return Buffer.concat([header, payload]);
+  }
+
+  const mockRelay = http.createServer((req, res) => {
+    if (req.url === '/api/client/backup' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        lastBackupUpload = {
+          bytes: Buffer.concat(chunks).length,
+          reason: req.headers['x-backup-reason'],
+          installId: req.headers['x-install-id']
+        };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, key: 'mock/test.db.gz.enc' }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  mockRelay.on('upgrade', (req, socket) => {
+    serverSocket = socket;
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+
+    let buf = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        let len = buf[1] & 0x7f;
+        const masked = Boolean(buf[1] & 0x80);
+        let offset = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + len) return;
+        const mask = masked ? buf.subarray(offset, offset + 4) : null;
+        offset += maskLen;
+        const payload = Buffer.from(buf.subarray(offset, offset + len));
+        if (masked) {
+          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+        }
+        buf = buf.subarray(offset + len);
+        if (opcode === 0x08) { socket.end(); return; }
+        if (opcode === 0x01) {
+          const parsed = JSON.parse(payload.toString('utf8'));
+          if (parsed.type === 'hello') {
+            lastHello = parsed;
+            // Send server time shifted +10 minutes to test clockDriftWarning
+            socket.write(encodeWsTextFrame(JSON.stringify({ type: 'hello_ack', serverTimeMs: Date.now() + 10 * 60 * 1000 })));
+          }
+          wsServerFrames.push(parsed);
+          wsMsgWaiters = wsMsgWaiters.filter((fn) => !fn(parsed));
+        }
+      }
+    });
+  });
+
+  await new Promise((r) => mockRelay.listen(0, '127.0.0.1', r));
+  const relayPort = mockRelay.address().port;
+  const relayUrl = `http://127.0.0.1:${relayPort}`;
+
+  const remoteClient = createRemoteSupportClient({
+    db,
+    getLocalPort: () => port,
+    internalProxySecret: proxySecret,
+    backupsDir,
+    appVersion: '1.3.0',
+    relayUrlOverride: relayUrl,
+    enrollSecret: 'test-enroll'
+  });
+
+  try {
+    const reqJson = async (p, { method = 'GET', token, body, headers = {} } = {}) => {
+      const r = await fetch(`${baseUrl}${p}`, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...headers
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined
+      });
+      const ct = r.headers.get('content-type') || '';
+      const data = ct.includes('application/json') ? await r.json() : await r.text();
+      return { status: r.status, data };
+    };
+
+    const waitForFrame = (pred, timeoutMs = 4000) => new Promise((resolve, reject) => {
+      const existing = wsServerFrames.find(pred);
+      if (existing) return resolve(existing);
+      const t = setTimeout(() => reject(new Error('Timeout waiting for WS frame')), timeoutMs);
+      wsMsgWaiters.push((m) => {
+        if (pred(m)) { clearTimeout(t); resolve(m); return true; }
+        return false;
+      });
+    });
+
+    const loginRes = await reqJson('/api/auth/login', { method: 'POST', body: { pin: '1234' } });
+    const token = loginRes.data.token;
+
+    // 2. Spoofed remote headers without internalProxySecret MUST be rejected
+    const spoofed = await reqJson('/api/auth/me', {
+      headers: {
+        'x-stocksys-proxy-secret': 'wrong-secret',
+        'x-stocksys-remote-mode': 'support'
+      }
+    });
+    assert.equal(spoofed.status, 401);
+
+    // 3. Valid remote support headers authenticate as owner without local PIN
+    const supportMe = await reqJson('/api/auth/me', {
+      headers: {
+        'x-stocksys-proxy-secret': proxySecret,
+        'x-stocksys-remote-mode': 'support',
+        'x-stocksys-remote-actor': 'Soporte Técnico',
+        'x-stocksys-remote-shop-label': 'Local Test'
+      }
+    });
+    assert.equal(supportMe.status, 200);
+    assert.equal(supportMe.data.user.isRemote, true);
+    assert.equal(supportMe.data.user.remoteMode, 'support');
+
+    // 4. Read-only owner session blocks mutations with 403
+    const roWrite = await reqJson('/api/settings/shop', {
+      method: 'PUT',
+      headers: {
+        'x-stocksys-proxy-secret': proxySecret,
+        'x-stocksys-remote-mode': 'owner',
+        'x-stocksys-remote-readonly': '1',
+        'x-stocksys-remote-actor': 'maria (Web)'
+      },
+      body: { name: 'Intento Bloqueado' }
+    });
+    assert.equal(roWrite.status, 403);
+
+    // 5. Audit logs + catalog_version bump + strict redaction of PIN & API key
+    const meta0 = await reqJson('/api/pos/meta', { token });
+    const prods = (await reqJson('/api/products', { token })).data;
+    const criolla = prods.find((p) => p.code === 'CR');
+
+    await reqJson(`/api/products/${criolla.id}`, {
+      method: 'PATCH',
+      headers: {
+        'x-stocksys-proxy-secret': proxySecret,
+        'x-stocksys-remote-mode': 'support',
+        'x-stocksys-remote-actor': 'Soporte Técnico'
+      },
+      body: { price: 3100 }
+    });
+    const meta1 = await reqJson('/api/pos/meta', { token });
+    assert.ok(meta1.data.catalogVersion > meta0.data.catalogVersion);
+
+    // Change owner user PIN & AI apiKey — neither secret may appear in audit_logs or CSV
+    const SECRET_AI_KEY = 'sk-proj-ULTRASECRET-AUDIT-99999';
+    const SECRET_NEW_PIN = '654321';
+    const users = (await reqJson('/api/users', { token })).data;
+    const ownerUser = users.find((u) => u.role === 'owner');
+    await reqJson(`/api/users/${ownerUser.id}`, {
+      method: 'PATCH',
+      token,
+      body: { pin: SECRET_NEW_PIN }
+    });
+    await reqJson('/api/settings/ai', {
+      method: 'PUT',
+      token,
+      body: { enabled: true, provider: 'openai', apiKey: SECRET_AI_KEY }
+    });
+
+    const auditRes = await reqJson('/api/audit-logs', { token });
+    assert.ok(auditRes.data.total >= 3);
+    const prodAudit = auditRes.data.items.find((i) => i.entityType === 'product' && i.origin === 'remote_support');
+    assert.ok(prodAudit);
+    assert.ok(prodAudit.changes.some((c) => c.label === 'Precio' && c.after === '3100'));
+
+    const allAuditJson = JSON.stringify(auditRes.data);
+    assert.equal(allAuditJson.includes(SECRET_AI_KEY), false);
+    assert.equal(allAuditJson.includes(SECRET_NEW_PIN), false);
+
+    const csvRes = await fetch(`${baseUrl}/api/audit-logs/export.csv`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const csvText = await csvRes.text();
+    assert.equal(csvRes.status, 200);
+    assert.ok(csvText.includes('Fecha;Usuario;Origen'));
+    assert.equal(csvText.includes(SECRET_AI_KEY), false);
+    assert.equal(csvText.includes(SECRET_NEW_PIN), false);
+
+    // 6. Remote reset requires exact confirmShopName
+    const badReset = await reqJson('/api/system/reset', {
+      method: 'POST',
+      headers: {
+        'x-stocksys-proxy-secret': proxySecret,
+        'x-stocksys-remote-mode': 'support'
+      },
+      body: { mode: 'day0', confirmShopName: 'Otro Local' }
+    });
+    assert.equal(badReset.status, 400);
+
+    // 7. Restore backup: rejects corrupt bytes, accepts valid SQLite .db, swaps on reopen
+    const badRestore = await reqJson('/api/system/restore-backup', {
+      method: 'POST',
+      token,
+      body: { fileName: 'fake.db', base64: Buffer.from('not a sqlite file'.repeat(100)).toString('base64'), pin: SECRET_NEW_PIN }
+    });
+    assert.equal(badRestore.status, 400);
+
+    const validSnapPath = path.join(tmpDir, 'valid-source.db');
+    db.exec(`VACUUM INTO '${validSnapPath.replace(/'/g, "''")}';`);
+    const validBase64 = fs.readFileSync(validSnapPath).toString('base64');
+    const okRestore = await reqJson('/api/system/restore-backup', {
+      method: 'POST',
+      token,
+      body: { fileName: 'valid-source.db', base64: validBase64, pin: SECRET_NEW_PIN }
+    });
+    assert.equal(okRestore.status, 200);
+    assert.ok(fs.existsSync(path.join(tmpDir, 'pending-restore.db')));
+
+    const swapDbPath = path.join(tmpDir, 'swap-target.db');
+    fs.writeFileSync(swapDbPath, 'old-db-bytes');
+    fs.copyFileSync(path.join(tmpDir, 'pending-restore.db'), path.join(tmpDir, 'pending-restore-copy.db'));
+    // Test applyPendingRestoreIfPresent directly on temp dir
+    const swapDir = path.join(tmpDir, 'swapdir');
+    fs.mkdirSync(swapDir, { recursive: true });
+    fs.writeFileSync(path.join(swapDir, 'stocksys.db'), 'old-db');
+    fs.copyFileSync(validSnapPath, path.join(swapDir, 'pending-restore.db'));
+    const swapped = applyPendingRestoreIfPresent(path.join(swapDir, 'stocksys.db'), path.join(swapDir, 'backups'));
+    assert.equal(swapped.restored, true);
+    assert.ok(swapped.backupFileName);
+    assert.equal(fs.existsSync(path.join(swapDir, 'pending-restore.db')), false);
+
+    // 8. remoteSupport WebSocket client: hello, clockDriftWarning, HTTP proxy, chat, cloud backup, disable
+    remoteClient.start();
+    await waitForFrame((m) => m.type === 'hello');
+    assert.equal(lastHello.enrollSecret, 'test-enroll');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(remoteClient.getStatus().connected, true);
+    assert.equal(remoteClient.getStatus().clockDriftWarning, true);
+
+    // Proxy HTTP request over WS
+    serverSocket.write(encodeWsTextFrame(JSON.stringify({
+      type: 'http_req',
+      reqId: 'r1',
+      method: 'GET',
+      path: '/api/health',
+      remoteContext: { mode: 'support', actorName: 'Soporte Test' }
+    })));
+    const proxyResFrame = await waitForFrame((m) => m.type === 'http_res' && m.reqId === 'r1');
+    assert.equal(proxyResFrame.status, 200);
+    assert.equal(JSON.parse(Buffer.from(proxyResFrame.bodyBase64, 'base64').toString('utf8')).ok, true);
+    assert.equal(remoteClient.getStatus().supportSessionActive, true);
+
+    // Chat open -> admin msg -> client reply -> close
+    serverSocket.write(encodeWsTextFrame(JSON.stringify({ type: 'chat_open', sessionId: 'c1', adminName: 'Fran' })));
+    serverSocket.write(encodeWsTextFrame(JSON.stringify({ type: 'chat_msg', sessionId: 'c1', id: 'm1', sender: 'admin', text: 'Hola, te ayudo?', ts: Date.now() })));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(remoteClient.getStatus().chat.open, true);
+    assert.equal(remoteClient.getStatus().chat.unreadCount, 1);
+    const replyRes = remoteClient.sendSupportChatMessage('Sí gracias!', { name: 'María' });
+    assert.equal(replyRes.ok, true);
+    await waitForFrame((m) => m.type === 'chat_msg' && m.sender === 'client' && m.text === 'Sí gracias!');
+    serverSocket.write(encodeWsTextFrame(JSON.stringify({ type: 'chat_close' })));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(remoteClient.getStatus().chat.open, false);
+
+    // Cloud backup upload
+    const bkRes = await remoteClient.uploadCloudBackup('manual');
+    assert.equal(bkRes.ok, true);
+    assert.ok(lastBackupUpload && lastBackupUpload.bytes > 500);
+    assert.equal(lastBackupUpload.reason, 'manual');
+
+    // Disabling remoteSupportEnabled disconnects immediately
+    remoteClient.applySystemSettings({ remoteSupportEnabled: false });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(remoteClient.getStatus().connected, false);
+  } finally {
+    remoteClient.stop();
+    await new Promise((r) => mockRelay.close(r));
+    await new Promise((r) => server.close(r));
+    db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

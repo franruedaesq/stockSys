@@ -391,20 +391,32 @@ Reglas:
     }
   });
 
-  // 5. Pegar pedido de WhatsApp (Mostrador / Encargos)
+  // 5. Pegar pedido o subir captura de WhatsApp (Mostrador / Encargos)
   router.post('/ai/parse-whatsapp-order', auth, async (req, res, next) => {
     try {
       const cfg = getEnabledAiConfig(db);
       const text = String(req.body?.text || '').trim();
-      if (!text) {
-        return res.status(400).json({ error: 'Pegá el mensaje de WhatsApp del cliente.' });
+      const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+      const normImages = rawImages
+        .filter((img) => {
+          if (typeof img === 'string') return img.trim().length > 0;
+          return img && typeof img.base64 === 'string' && img.base64.trim().length > 0;
+        })
+        .slice(0, 4);
+
+      if (!text && normImages.length === 0) {
+        return res.status(400).json({ error: 'Pegá el mensaje o subí una captura de pantalla de WhatsApp.' });
       }
 
       const products = loadActiveCatalog(db);
       const catText = catalogSummaryText(products);
       const today = localDateString();
 
-      const prompt = `Interpretá este pedido recibido por WhatsApp en una casa de empanadas en Argentina (fecha de hoy: ${today}) y devolvé ÚNICAMENTE un JSON válido:
+      const textSection = text
+        ? `\n\nMensaje de WhatsApp:\n"""\n${text.slice(0, 3000)}\n"""`
+        : '';
+
+      const prompt = `Interpretá este pedido recibido por WhatsApp (puede venir como texto y/o captura de pantalla del chat) en una casa de empanadas en Argentina (fecha de hoy: ${today}) y devolvé ÚNICAMENTE un JSON válido:
 {
   "customerName": "",
   "customerPhone": "",
@@ -423,14 +435,9 @@ Reglas:
 - "note": aclaraciones del pedido (ej. "sin picante", "bien doradas", "separar en 2 bolsas").
 - Mapeá cada gusto al código exacto del catálogo. Si algo no coincide con ningún producto, poné el texto en "name" con "code": "".
 Catálogo:
-${catText}
+${catText}${textSection}`;
 
-Mensaje de WhatsApp:
-"""
-${text.slice(0, 3000)}
-"""`;
-
-      const parsed = await callAiJson({ config: cfg, prompt, images: [], runtime });
+      const parsed = await callAiJson({ config: cfg, prompt, images: normImages, runtime });
       const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
 
       const mergedByProd = new Map();

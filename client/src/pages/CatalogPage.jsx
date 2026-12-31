@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ChevronDown, DollarSign, Download, Edit2, Package, Plus, Search, Sparkles, Star, Trash2, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, DollarSign, Download, Edit2, Package, Plus, Search, Sparkles, Star, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { fmtMoney } from '../lib/format.js';
 import { useSettings } from '../context/SettingsContext.jsx';
@@ -18,6 +18,9 @@ const COLOR_PRESETS = [
   { label: 'Bordó', color_hex: '#BE123C', bg_hex: '#FFF1F2', border_hex: '#FECDD3' },
   { label: 'Azul', color_hex: '#0284C7', bg_hex: '#F0F9FF', border_hex: '#BAE6FD' }
 ];
+
+const CHIP_IDLE = 'bg-[#FAF8F5] text-[#57534E] border-[#E4DDD3] hover:border-[#292524] hover:text-[#1C1917]';
+const CHIP_ACTIVE = 'bg-[#292524] text-white border-[#292524]';
 
 export default function CatalogPage() {
   const { settings } = useSettings();
@@ -45,8 +48,11 @@ export default function CatalogPage() {
   const ioMenuRef = useRef(null);
 
   const [bulkOpen, setBulkOpen] = useState(false);
-  const [bulkForm, setBulkForm] = useState({ targetField: 'price', categoryId: '', onlyCurrentPrice: '', mode: 'fixed', value: '3000', roundTo: '100' });
+  const [bulkForm, setBulkForm] = useState({ targetField: 'price', mode: 'fixed', value: '3000', roundTo: '100' });
+  const [bulkSelectedIds, setBulkSelectedIds] = useState([]);
+  const [showBulkGrid, setShowBulkGrid] = useState(false);
   const [bulkPreview, setBulkPreview] = useState(null);
+  const [bulkExcludedIds, setBulkExcludedIds] = useState([]);
 
   const [catName, setCatName] = useState('');
   const [catUpb, setCatUpb] = useState('48');
@@ -55,6 +61,11 @@ export default function CatalogPage() {
 
   const [promoModal, setPromoModal] = useState(null);
   const [priceListAiOpen, setPriceListAiOpen] = useState(false);
+
+  const [editingPriceId, setEditingPriceId] = useState(null);
+  const [editingPriceVal, setEditingPriceVal] = useState('');
+  const [savingInlinePrice, setSavingInlinePrice] = useState(false);
+  const [autoJoinPackIds, setAutoJoinPackIds] = useState([]);
 
   const [tplModal, setTplModal] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -100,6 +111,64 @@ export default function CatalogPage() {
     };
   }, [ioMenuOpen]);
 
+  const activeProducts = useMemo(() => products.filter((p) => p.active), [products]);
+  const bulkValueField = bulkForm.targetField === 'franchise_cost' ? 'franchiseCost' : 'price';
+  const bulkSelectedSet = useMemo(() => new Set(bulkSelectedIds), [bulkSelectedIds]);
+  const allBulkSelected = activeProducts.length > 0 && activeProducts.every((p) => bulkSelectedSet.has(p.id));
+
+  const bulkPriceGroups = useMemo(() => {
+    const map = new Map();
+    for (const p of activeProducts) {
+      const val = Number(p[bulkValueField]) || 0;
+      if (!map.has(val)) map.set(val, []);
+      map.get(val).push(p.id);
+    }
+    return Array.from(map.entries())
+      .map(([value, ids]) => ({ value, ids }))
+      .sort((a, b) => a.value - b.value);
+  }, [activeProducts, bulkValueField]);
+
+  const bulkGroupedByCat = useMemo(() => {
+    return categories
+      .filter((c) => c.active)
+      .map((cat) => ({
+        cat,
+        items: activeProducts.filter((p) => p.categoryId === cat.id)
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [categories, activeProducts]);
+
+  function toggleBulkProduct(id) {
+    setBulkSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setBulkPreview(null);
+    setBulkExcludedIds([]);
+  }
+
+  function toggleBulkPriceGroup(ids) {
+    setBulkSelectedIds((prev) => {
+      const exactMatch = prev.length === ids.length && ids.every((id) => prev.includes(id));
+      return exactMatch ? [] : [...ids];
+    });
+    setBulkPreview(null);
+    setBulkExcludedIds([]);
+  }
+
+  function toggleBulkCategoryIds(ids) {
+    setBulkSelectedIds((prev) => {
+      const allIn = ids.every((id) => prev.includes(id));
+      if (allIn) return prev.filter((id) => !ids.includes(id));
+      return Array.from(new Set([...prev, ...ids]));
+    });
+    setBulkPreview(null);
+    setBulkExcludedIds([]);
+  }
+
+  const bulkExcludedSet = useMemo(() => new Set(bulkExcludedIds), [bulkExcludedIds]);
+  const checkedPreviewIds = useMemo(
+    () => (bulkPreview?.items || []).map((i) => i.id).filter((id) => !bulkExcludedSet.has(id)),
+    [bulkPreview, bulkExcludedSet]
+  );
+
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
@@ -108,6 +177,49 @@ export default function CatalogPage() {
       return true;
     });
   }, [products, search, catFilter]);
+
+  const matchingPackPromos = useMemo(() => {
+    if (prodModal?.mode !== 'create') return [];
+    const targetPrice = Math.round(Number(prodModal.data.price) || 0);
+    if (targetPrice <= 0) return [];
+    const prodById = new Map(products.map((p) => [p.id, p]));
+    return promos.filter((pr) => {
+      if (!pr.active || pr.promoKind !== 'pack') return false;
+      const ids = Array.isArray(pr.productIds) ? pr.productIds : [];
+      if (ids.length === 0) return false;
+      const members = ids.map((id) => prodById.get(id)).filter(Boolean);
+      if (members.length === 0) return false;
+      return members.every((m) => Math.round(Number(m.price) || 0) === targetPrice);
+    });
+  }, [prodModal?.mode, prodModal?.data?.price, promos, products]);
+
+  const matchingPackKey = matchingPackPromos.map((p) => p.id).join(',');
+  useEffect(() => {
+    if (prodModal?.mode !== 'create') {
+      setAutoJoinPackIds([]);
+      return;
+    }
+    setAutoJoinPackIds(matchingPackKey ? matchingPackKey.split(',').map(Number) : []);
+  }, [prodModal?.mode, matchingPackKey]);
+
+  async function commitInlinePrice(p) {
+    if (editingPriceId !== p.id || savingInlinePrice) return;
+    const raw = String(editingPriceVal).trim();
+    const nextPrice = Math.round(Number(raw));
+    setEditingPriceId(null);
+    setEditingPriceVal('');
+    if (raw === '' || !Number.isFinite(nextPrice) || nextPrice < 0 || nextPrice === p.price) return;
+    setSavingInlinePrice(true);
+    try {
+      await apiFetch(`/api/products/${p.id}`, { method: 'PATCH', body: { price: nextPrice } });
+      showToast(`Precio de ${p.name} actualizado`, { type: 'success' });
+      await load();
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setSavingInlinePrice(false);
+    }
+  }
 
   function openNewProduct() {
     setShowStockOpts(false);
@@ -173,8 +285,25 @@ export default function CatalogPage() {
         aliases: d.aliases
       };
       if (prodModal.mode === 'create') {
-        await apiFetch('/api/products', { method: 'POST', body });
-        showToast(`"${d.name}" creado`, { type: 'success' });
+        const created = await apiFetch('/api/products', { method: 'POST', body });
+        const joinedNames = [];
+        if (created?.id) {
+          const toJoin = matchingPackPromos.filter((pr) => autoJoinPackIds.includes(pr.id));
+          for (const pr of toJoin) {
+            const nextIds = Array.from(new Set([...(pr.productIds || []), created.id]));
+            await apiFetch(`/api/promos/${pr.id}`, {
+              method: 'PATCH',
+              body: { productIds: nextIds }
+            });
+            joinedNames.push(pr.name);
+          }
+        }
+        showToast(
+          joinedNames.length > 0
+            ? `"${d.name}" creado e incluido en ${joinedNames.join(', ')}`
+            : `"${d.name}" creado`,
+          { type: 'success' }
+        );
       } else {
         await apiFetch(`/api/products/${d.id}`, { method: 'PATCH', body });
         showToast(`"${d.name}" actualizado`, { type: 'success' });
@@ -228,13 +357,16 @@ export default function CatalogPage() {
   }
 
   async function runBulkPreview() {
+    if (bulkSelectedIds.length === 0) {
+      showToast('Elegí al menos un producto (o tocá "Todos").', { type: 'warning' });
+      return;
+    }
     try {
       const res = await apiFetch('/api/products/bulk-price', {
         method: 'POST',
         body: {
           targetField: bulkForm.targetField,
-          categoryId: bulkForm.categoryId ? Number(bulkForm.categoryId) : null,
-          onlyCurrentPrice: bulkForm.onlyCurrentPrice !== '' ? Number(bulkForm.onlyCurrentPrice) : null,
+          productIds: bulkSelectedIds,
           mode: bulkForm.mode,
           value: Number(bulkForm.value),
           roundTo: Number(bulkForm.roundTo) || 100,
@@ -242,19 +374,20 @@ export default function CatalogPage() {
         }
       });
       setBulkPreview(res);
+      setBulkExcludedIds([]);
     } catch (err) {
       showToast(err.message, { type: 'error' });
     }
   }
 
   async function applyBulkPrice() {
+    if (checkedPreviewIds.length === 0) return;
     try {
       const res = await apiFetch('/api/products/bulk-price', {
         method: 'POST',
         body: {
           targetField: bulkForm.targetField,
-          categoryId: bulkForm.categoryId ? Number(bulkForm.categoryId) : null,
-          onlyCurrentPrice: bulkForm.onlyCurrentPrice !== '' ? Number(bulkForm.onlyCurrentPrice) : null,
+          productIds: checkedPreviewIds,
           mode: bulkForm.mode,
           value: Number(bulkForm.value),
           roundTo: Number(bulkForm.roundTo) || 100,
@@ -264,6 +397,7 @@ export default function CatalogPage() {
       showToast(`${res.count} ${bulkForm.targetField === 'franchise_cost' ? 'costos' : 'precios'} actualizados`, { type: 'success' });
       setBulkOpen(false);
       setBulkPreview(null);
+      setBulkExcludedIds([]);
       await load();
     } catch (err) {
       showToast(err.message, { type: 'error' });
@@ -526,7 +660,10 @@ export default function CatalogPage() {
             type="button"
             onClick={() => {
               setBulkForm((f) => ({ ...f, targetField: 'price' }));
+              setBulkSelectedIds([]);
+              setShowBulkGrid(false);
               setBulkPreview(null);
+              setBulkExcludedIds([]);
               setBulkOpen(true);
             }}
             className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#C9C1B6] font-medium cursor-pointer"
@@ -631,7 +768,40 @@ export default function CatalogPage() {
                         {p.franchiseCost > 0 ? fmtMoney(p.franchiseCost) : '—'}
                       </td>
                     )}
-                    <td className="px-3 py-2 text-right font-semibold tabular-nums">{fmtMoney(p.price)}</td>
+                    <td className="px-3 py-2 text-right font-semibold tabular-nums">
+                      {editingPriceId === p.id ? (
+                        <input
+                          type="number"
+                          min="0"
+                          autoFocus
+                          value={editingPriceVal}
+                          onChange={(e) => setEditingPriceVal(e.target.value)}
+                          onBlur={() => commitInlinePrice(p)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitInlinePrice(p);
+                            } else if (e.key === 'Escape') {
+                              setEditingPriceId(null);
+                              setEditingPriceVal('');
+                            }
+                          }}
+                          className="w-24 text-right px-2 py-0.5 rounded-md border border-[#D95D39] bg-white font-semibold tabular-nums focus:outline-none"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          title="Click para editar precio"
+                          onClick={() => {
+                            setEditingPriceId(p.id);
+                            setEditingPriceVal(String(p.price));
+                          }}
+                          className="px-1.5 py-0.5 rounded-md hover:bg-[#FFF3EC] hover:text-[#B84323] cursor-text transition tabular-nums"
+                        >
+                          {fmtMoney(p.price)}
+                        </button>
+                      )}
+                    </td>
                     <td className="px-3 py-2 text-center">
                       <button type="button" onClick={() => toggleProductActive(p)} className={`px-2 py-0.5 rounded-full font-medium cursor-pointer ${p.active ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-[#EFEAE2] text-[#57534E]'}`}>
                         {p.active ? 'Activo' : 'Oculto'}
@@ -874,6 +1044,37 @@ export default function CatalogPage() {
               )}
             </div>
 
+            {prodModal.mode === 'create' && matchingPackPromos.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] space-y-1.5">
+                {matchingPackPromos.map((pr) => {
+                  const checked = autoJoinPackIds.includes(pr.id);
+                  const tierTxt = Array.isArray(pr.tiers) && pr.tiers.length > 0
+                    ? pr.tiers.map((t) => `${t.qty} = ${fmtMoney(t.price)}`).join(' · ')
+                    : '';
+                  return (
+                    <label key={pr.id} className="flex items-start gap-2 cursor-pointer text-xs text-[#166534]">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          setAutoJoinPackIds((prev) => (
+                            e.target.checked
+                              ? Array.from(new Set([...prev, pr.id]))
+                              : prev.filter((id) => id !== pr.id)
+                          ));
+                        }}
+                        className="mt-0.5 rounded border-[#86EFAC] accent-[#15803D]"
+                      />
+                      <span className="min-w-0">
+                        <span className="font-semibold">Incluir automáticamente en "{pr.name}"</span>
+                        {tierTxt && <span className="block text-[11px] text-[#15803D]/80 tabular-nums">{tierTxt}</span>}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
             {showUnitTypeField && (
               <div className="flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
                 <span className="font-medium text-[#57534E]">Unidad de venta</span>
@@ -1089,8 +1290,8 @@ export default function CatalogPage() {
       </Modal>
 
       {/* Bulk Price / Cost Modal */}
-      <Modal open={bulkOpen} onClose={() => setBulkOpen(false)} title={consignmentEnabled ? 'Actualizar precios o costos' : 'Actualizar precios'}>
-        <div className="space-y-3 text-xs">
+      <Modal open={bulkOpen} onClose={() => setBulkOpen(false)} title={consignmentEnabled ? 'Actualizar precios o costos' : 'Actualizar precios'} maxWidth="max-w-xl">
+        <div className="space-y-3.5 text-xs">
           {bulkForm.targetField === 'price' && activePackPromosCount > 0 && (
             <div className="p-2.5 rounded-xl bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E]">
               Recordatorio: tenés <strong>{activePackPromosCount}</strong> {activePackPromosCount === 1 ? 'promo de pack activa' : 'promos de pack activas'} con precio fijo. Revisalas en <strong>Catálogo → Promos</strong> después de actualizar precios.
@@ -1100,73 +1301,221 @@ export default function CatalogPage() {
             <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] p-0.5 rounded-xl">
               <button
                 type="button"
-                onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'price' })); setBulkPreview(null); }}
+                onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'price' })); setBulkPreview(null); setBulkExcludedIds([]); }}
                 className={`py-1.5 rounded-lg font-medium cursor-pointer ${bulkForm.targetField === 'price' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'}`}
               >
                 Precio de venta
               </button>
               <button
                 type="button"
-                onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'franchise_cost' })); setBulkPreview(null); }}
+                onClick={() => { setBulkForm((f) => ({ ...f, targetField: 'franchise_cost' })); setBulkPreview(null); setBulkExcludedIds([]); }}
                 className={`py-1.5 rounded-lg font-medium cursor-pointer ${bulkForm.targetField === 'franchise_cost' ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'}`}
               >
                 Costo
               </button>
             </div>
           )}
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Categoría</label>
-              <select value={bulkForm.categoryId} onChange={(e) => { setBulkForm((f) => ({ ...f, categoryId: e.target.value })); setBulkPreview(null); }} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
-                <option value="">Todas</option>
-                {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-              </select>
+
+          {/* 1. Productos a actualizar */}
+          <div className="space-y-2 border border-[#E4DDD3] rounded-xl p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-[#1C1917]">1. Productos a actualizar</span>
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium tabular-nums ${
+                  bulkSelectedIds.length === 0 ? 'bg-[#F5F2EC] text-[#78716C]' : 'bg-[#292524] text-white'
+                }`}>
+                  {bulkSelectedIds.length} elegidos
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-[11px]">
+                {!allBulkSelected && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBulkSelectedIds(activeProducts.map((p) => p.id));
+                      setBulkPreview(null);
+                      setBulkExcludedIds([]);
+                    }}
+                    className="text-[#57534E] hover:text-[#1C1917] font-medium underline cursor-pointer"
+                  >
+                    Todos
+                  </button>
+                )}
+                {bulkSelectedIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBulkSelectedIds([]);
+                      setBulkPreview(null);
+                      setBulkExcludedIds([]);
+                    }}
+                    className="text-[#78716C] hover:text-[#B91C1C] font-medium cursor-pointer"
+                  >
+                    Limpiar
+                  </button>
+                )}
+              </div>
             </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Solo si vale ($)</label>
-              <input type="number" placeholder="Ej: 2800" value={bulkForm.onlyCurrentPrice} onChange={(e) => { setBulkForm((f) => ({ ...f, onlyCurrentPrice: e.target.value })); setBulkPreview(null); }} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+
+            {bulkPriceGroups.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {bulkPriceGroups.map((g) => {
+                  const isSel = bulkSelectedIds.length === g.ids.length && g.ids.every((id) => bulkSelectedSet.has(id));
+                  return (
+                    <button
+                      key={g.value}
+                      type="button"
+                      onClick={() => toggleBulkPriceGroup(g.ids)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border font-medium cursor-pointer transition ${
+                        isSel ? CHIP_ACTIVE : CHIP_IDLE
+                      }`}
+                    >
+                      {isSel && <Check className="w-3 h-3" />}
+                      <span>Todos los de {fmtMoney(g.value)} ({g.ids.length})</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-1">
+              {bulkGroupedByCat.map(({ cat, items }) => {
+                const ids = items.map((p) => p.id);
+                const allIn = ids.every((id) => bulkSelectedSet.has(id));
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => toggleBulkCategoryIds(ids)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition ${
+                      allIn ? CHIP_ACTIVE : CHIP_IDLE
+                    }`}
+                  >
+                    {allIn && <Check className="w-3 h-3" />}
+                    <span>{cat.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-1 border-t border-[#F0EBE3]">
+              <button
+                type="button"
+                onClick={() => setShowBulkGrid((v) => !v)}
+                className="w-full flex items-center justify-between py-1 text-[#57534E] hover:text-[#1C1917] font-medium cursor-pointer"
+              >
+                <span>Elegir gustos uno por uno</span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showBulkGrid ? 'rotate-180' : ''}`} />
+              </button>
+              {showBulkGrid && (
+                <div className="max-h-40 overflow-y-auto pt-1.5 space-y-2">
+                  {bulkGroupedByCat.map(({ cat, items }) => (
+                    <div key={cat.id} className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#78716C]">{cat.name}</div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1">
+                        {items.map((p) => {
+                          const checked = bulkSelectedSet.has(p.id);
+                          return (
+                            <label
+                              key={p.id}
+                              className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border cursor-pointer truncate ${
+                                checked ? 'bg-[#FAF8F5] border-[#292524] font-medium' : 'bg-white border-[#EFEAE2]'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleBulkProduct(p.id)}
+                                className="accent-[#292524] shrink-0"
+                              />
+                              <span className="truncate">{p.name}</span>
+                              <span className="ml-auto text-[10px] text-[#78716C] tabular-nums shrink-0">{fmtMoney(p[bulkValueField])}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Modo</label>
-              <select value={bulkForm.mode} onChange={(e) => { setBulkForm((f) => ({ ...f, mode: e.target.value })); setBulkPreview(null); }} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
-                <option value="fixed">Fijo ($)</option>
-                <option value="percent">%</option>
-                <option value="delta">Sumar ($)</option>
-              </select>
-            </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Valor</label>
-              <input type="number" value={bulkForm.value} onChange={(e) => { setBulkForm((f) => ({ ...f, value: e.target.value })); setBulkPreview(null); }} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] font-semibold" />
-            </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Redondear</label>
-              <input type="number" value={bulkForm.roundTo} onChange={(e) => { setBulkForm((f) => ({ ...f, roundTo: e.target.value })); setBulkPreview(null); }} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
+
+          {/* 2. Nuevo precio / Nuevo costo */}
+          <div className="space-y-2 p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2]">
+            <span className="font-semibold text-[#1C1917] block">
+              {bulkForm.targetField === 'franchise_cost' ? '2. Nuevo costo' : '2. Nuevo precio'}
+            </span>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Modo</label>
+                <select value={bulkForm.mode} onChange={(e) => { setBulkForm((f) => ({ ...f, mode: e.target.value })); setBulkPreview(null); setBulkExcludedIds([]); }} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-white">
+                  <option value="fixed">Fijo ($)</option>
+                  <option value="percent">%</option>
+                  <option value="delta">Sumar ($)</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Valor</label>
+                <input type="number" value={bulkForm.value} onChange={(e) => { setBulkForm((f) => ({ ...f, value: e.target.value })); setBulkPreview(null); setBulkExcludedIds([]); }} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white font-semibold tabular-nums" />
+              </div>
+              <div>
+                <label className="font-medium text-[#57534E] block mb-1">Redondear</label>
+                <input
+                  type="number"
+                  disabled={bulkForm.mode !== 'percent'}
+                  value={bulkForm.roundTo}
+                  onChange={(e) => { setBulkForm((f) => ({ ...f, roundTo: e.target.value })); setBulkPreview(null); setBulkExcludedIds([]); }}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white tabular-nums disabled:opacity-45"
+                />
+              </div>
             </div>
           </div>
-          <button type="button" onClick={runBulkPreview} className="w-full py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] font-medium cursor-pointer">
+
+          <button type="button" onClick={runBulkPreview} className="w-full py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] font-medium cursor-pointer transition">
             Vista previa
           </button>
+
           {bulkPreview && (
             <div className="max-h-[180px] overflow-y-auto border border-[#E4DDD3] rounded-xl divide-y divide-[#F0EBE3]">
-              {bulkPreview.items.map((i) => (
-                <div key={i.id} className="flex justify-between px-2.5 py-1.5">
-                  <span className="font-medium">{i.name}</span>
-                  <span className="tabular-nums">{fmtMoney(i.oldPrice)} → <strong className="text-[#15803D]">{fmtMoney(i.newPrice)}</strong></span>
-                </div>
-              ))}
+              {bulkPreview.items.length === 0 ? (
+                <div className="py-4 text-center text-[#A8A29E]">No hay productos seleccionados.</div>
+              ) : bulkPreview.items.map((i) => {
+                const included = !bulkExcludedSet.has(i.id);
+                return (
+                  <label
+                    key={i.id}
+                    className={`flex items-center justify-between gap-2 px-2.5 py-1.5 cursor-pointer ${
+                      included ? 'bg-white' : 'bg-[#FAF8F5] opacity-55 line-through'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={included}
+                        onChange={() => {
+                          setBulkExcludedIds((prev) => (prev.includes(i.id) ? prev.filter((x) => x !== i.id) : [...prev, i.id]));
+                        }}
+                        className="accent-[#292524] shrink-0"
+                      />
+                      <span className="font-medium truncate">{i.name}</span>
+                    </span>
+                    <span className="tabular-nums shrink-0">{fmtMoney(i.oldPrice)} → <strong className="text-[#15803D]">{fmtMoney(i.newPrice)}</strong></span>
+                  </label>
+                );
+              })}
             </div>
           )}
+
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setBulkOpen(false)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer">Cancelar</button>
             <button
               type="button"
-              disabled={!bulkPreview || bulkPreview.items.length === 0}
+              disabled={!bulkPreview || checkedPreviewIds.length === 0}
               onClick={applyBulkPrice}
-              className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              className="px-4 py-2 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
-              Aplicar
+              Aplicar a {checkedPreviewIds.length} {checkedPreviewIds.length === 1 ? 'producto' : 'productos'}
             </button>
           </div>
         </div>

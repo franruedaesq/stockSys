@@ -20,7 +20,8 @@ const DEFAULT_SETTINGS = {
     showOvenPanel: true,
     showOvenStrip: true,
     showOvenInEmptyCart: false,
-    showCookingToggle: true,
+    showCookingToggle: false,
+    visiblePaymentMethods: ['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'],
     cardDensity: 'compact',
     cardInputMode: 'click',
     qtyRepeatMode: 'sum',
@@ -30,6 +31,11 @@ const DEFAULT_SETTINGS = {
     allowNegativeStock: true,
     blindCashClose: false,
     enableIntelligence: false
+  },
+  system: {
+    mirrorBackupDir: '',
+    remoteSupportEnabled: true,
+    cloudBackupEnabled: true
   },
   ai: {
     enabled: false,

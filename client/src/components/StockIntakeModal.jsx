@@ -33,6 +33,12 @@ function calcUnits(row) {
   return q;
 }
 
+function fmtRemitoPass(p) {
+  if (!p) return '';
+  const unit = p.unitMode === 'box' ? 'cj' : p.unitMode === 'dozen' ? 'doc' : 'u.';
+  return `${p.qty} ${unit}`;
+}
+
 export default function StockIntakeModal({ open, onClose, products = [], boxTemplates = [], preselectProduct = null, onSaved }) {
   const { settings } = useSettings();
   const barcodeEnabled = Boolean(settings?.pos?.enableBarcodeScanner);
@@ -42,6 +48,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
   const [sourceTab, setSourceTab] = useState('quick'); // 'quick' | 'templates' | 'import' | 'ai'
   const [aiPhotos, setAiPhotos] = useState([]);
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
+  const [showManualAiPaste, setShowManualAiPaste] = useState(false);
   const photoRef = useRef(null);
   const [barcodeMode, setBarcodeMode] = useState(false);
   const [scanUnitMode, setScanUnitMode] = useState('box'); // 'box' | 'unit'
@@ -93,9 +100,14 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
     setReason('Remito / Ingreso');
     setNote('');
     setShowRemitoMeta(false);
-    setSourceTab('quick');
-    setTimeout(() => quickRef.current?.focus(), 60);
-  }, [open, preselectProduct]);
+    setShowManualAiPaste(false);
+    if (aiEnabled && !preselectProduct) {
+      setSourceTab('ai');
+    } else {
+      setSourceTab('quick');
+      setTimeout(() => quickRef.current?.focus(), 60);
+    }
+  }, [open, preselectProduct, aiEnabled]);
 
   const addOrBumpDraft = (product, qty, unitMode, unitsPerBox, meta = {}) => {
     const upb = Math.max(1, Number(unitsPerBox || product?.effectiveUnitsPerBox) || 48);
@@ -277,6 +289,8 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
         confidence: l.confidence || (l.productId ? 'review' : 'unmatched'),
         verifyStatus: l.verifyStatus || '',
         mismatchDetail: l.mismatchDetail || '',
+        pass1: l.pass1 || null,
+        pass2: l.pass2 || null,
         rawLine: '',
         query: l.query || ''
       }));
@@ -371,12 +385,20 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
         {/* Source Tabs */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1 bg-[#F5F2EC] p-0.5 rounded-xl">
-            {[
-              { id: 'quick', label: barcodeEnabled ? 'Teclado / Escáner' : 'Teclado rápido', icon: Barcode },
-              { id: 'templates', label: `Cajas surtidas (${boxTemplates.length})`, icon: Package },
-              { id: 'import', label: 'PDF / CSV', icon: Upload },
-              { id: 'ai', label: 'Cargar con foto / IA', icon: Sparkles }
-            ].map((t) => {
+            {(aiEnabled
+              ? [
+                  { id: 'ai', label: 'Foto con IA', icon: Sparkles },
+                  { id: 'quick', label: barcodeEnabled ? 'Teclado / Escáner' : 'Teclado rápido', icon: Barcode },
+                  { id: 'templates', label: `Cajas surtidas (${boxTemplates.length})`, icon: Package },
+                  { id: 'import', label: 'PDF / CSV', icon: Upload }
+                ]
+              : [
+                  { id: 'quick', label: barcodeEnabled ? 'Teclado / Escáner' : 'Teclado rápido', icon: Barcode },
+                  { id: 'templates', label: `Cajas surtidas (${boxTemplates.length})`, icon: Package },
+                  { id: 'import', label: 'PDF / CSV', icon: Upload },
+                  { id: 'ai', label: 'Cargar con foto / IA', icon: Sparkles }
+                ]
+            ).map((t) => {
               const Icon = t.icon;
               return (
                 <button
@@ -507,28 +529,30 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
         {sourceTab === 'ai' && (
           <div className="space-y-2.5">
             {aiEnabled && (
-              <div className="p-3 rounded-xl bg-[#FFF7F2] border border-[#F3D7CA] space-y-2.5">
+              <div className="p-3.5 rounded-xl bg-[#FFF7F2] border border-[#F3D7CA] space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-[#1C1917]">
-                    Subí fotos del remito (hasta 10) para lectura automática con IA:
+                    Subí fotos del remito (hasta 10) para leerlo automáticamente:
                   </span>
                   <div className="flex items-center gap-1.5">
                     <input ref={photoRef} type="file" accept="image/*" multiple onChange={handleAiPhotosSelect} className="hidden" />
                     <button
                       type="button"
                       onClick={() => photoRef.current?.click()}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] bg-white hover:border-[#292524] font-medium cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer"
                     >
-                      <Camera className="w-3.5 h-3.5" /> Fotos ({aiPhotos.length}/10)
+                      <Camera className="w-3.5 h-3.5" /> {aiPhotos.length > 0 ? `Fotos (${aiPhotos.length}/10)` : 'Subir fotos del remito'}
                     </button>
-                    <button
-                      type="button"
-                      disabled={aiAnalyzing || aiPhotos.length === 0}
-                      onClick={handleAnalyzePhotosWithAi}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer disabled:opacity-45"
-                    >
-                      <Sparkles className="w-3.5 h-3.5" /> {aiAnalyzing ? 'Analizando...' : 'Analizar con IA'}
-                    </button>
+                    {aiPhotos.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={aiAnalyzing}
+                        onClick={handleAnalyzePhotosWithAi}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#292524] hover:bg-[#1C1917] text-white font-semibold cursor-pointer disabled:opacity-45"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" /> {aiAnalyzing ? 'Analizando...' : 'Analizar con IA'}
+                      </button>
+                    )}
                   </div>
                 </div>
                 {aiPhotos.length > 0 && (
@@ -547,40 +571,50 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
                     ))}
                   </div>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setShowManualAiPaste((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#78716C] hover:text-[#1C1917] cursor-pointer"
+                >
+                  <ChevronDown className={`w-3 h-3 transition-transform ${showManualAiPaste ? 'rotate-180' : ''}`} />
+                  Usar sin API (copiar y pegar prompt)
+                </button>
               </div>
             )}
 
-            <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[#57534E]">
-                  {aiEnabled ? 'Modo manual gratuito (copiar y pegar en ChatGPT/Gemini/Claude):' : 'Sacale foto al remito o dictalo en ChatGPT, Gemini o Claude:'}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleCopyAiPrompt}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" /> 1. Copiar instrucciones
-                </button>
+            {(!aiEnabled || showManualAiPaste) && (
+              <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[#57534E]">
+                    {aiEnabled ? 'Modo manual gratuito (ChatGPT / Gemini / Claude):' : 'Sacale foto al remito o dictalo en ChatGPT, Gemini o Claude:'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyAiPrompt}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" /> 1. Copiar instrucciones
+                  </button>
+                </div>
+                <textarea
+                  rows={3}
+                  value={pasteText}
+                  onChange={(e) => setPasteText(e.target.value)}
+                  placeholder="2. Pegá acá la respuesta que te devolvió la IA..."
+                  className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white text-xs focus:outline-none focus:border-[#D95D39]"
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={parsing || !pasteText.trim()}
+                    onClick={() => runParse({ text: pasteText, format: 'auto' })}
+                    className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer disabled:opacity-45"
+                  >
+                    {parsing ? 'Leyendo...' : 'Cargar al borrador'}
+                  </button>
+                </div>
               </div>
-              <textarea
-                rows={3}
-                value={pasteText}
-                onChange={(e) => setPasteText(e.target.value)}
-                placeholder="2. Pegá acá la respuesta que te devolvió la IA..."
-                className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white text-xs focus:outline-none focus:border-[#D95D39]"
-              />
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  disabled={parsing || !pasteText.trim()}
-                  onClick={() => runParse({ text: pasteText, format: 'auto' })}
-                  className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer disabled:opacity-45"
-                >
-                  {parsing ? 'Leyendo...' : 'Cargar al borrador'}
-                </button>
-              </div>
-            </div>
+            )}
           </div>
         )}
 
@@ -673,15 +707,58 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
                     </button>
                     </div>
                     {(isVerified || isMismatch) && (
-                      <div className="flex items-center gap-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                         {isVerified ? (
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#DCFCE7] text-[#15803D] font-medium">
                             <CheckCircle2 className="w-3 h-3" /> Verificado ✓
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] font-medium">
-                            Revisar: {row.mismatchDetail || 'P1 vs P2'}
-                          </span>
+                          <>
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] font-medium">
+                              Revisar: {row.mismatchDetail || 'P1 vs P2'}
+                            </span>
+                            {row.pass1 && (
+                              <button
+                                type="button"
+                                onClick={() => updateRow(row.uid, {
+                                  qty: row.pass1.qty,
+                                  unitMode: row.pass1.unitMode,
+                                  unitsPerBox: row.pass1.unitsPerBox || row.unitsPerBox,
+                                  verifyStatus: 'verified',
+                                  confidence: 'high',
+                                  mismatchDetail: ''
+                                })}
+                                className="px-2 py-0.5 rounded-md border border-[#F59E0B] bg-white hover:bg-[#FFFBEB] text-[#92400E] font-semibold cursor-pointer tabular-nums"
+                              >
+                                Usar {fmtRemitoPass(row.pass1)}
+                              </button>
+                            )}
+                            {row.pass2 && (!row.pass1 || fmtRemitoPass(row.pass2) !== fmtRemitoPass(row.pass1)) && (
+                              <button
+                                type="button"
+                                onClick={() => updateRow(row.uid, {
+                                  qty: row.pass2.qty,
+                                  unitMode: row.pass2.unitMode,
+                                  unitsPerBox: row.pass2.unitsPerBox || row.unitsPerBox,
+                                  verifyStatus: 'verified',
+                                  confidence: 'high',
+                                  mismatchDetail: ''
+                                })}
+                                className="px-2 py-0.5 rounded-md border border-[#F59E0B] bg-white hover:bg-[#FFFBEB] text-[#92400E] font-semibold cursor-pointer tabular-nums"
+                              >
+                                Usar {fmtRemitoPass(row.pass2)}
+                              </button>
+                            )}
+                            {(!row.pass1 || !row.pass2) && (
+                              <button
+                                type="button"
+                                onClick={() => setDraft((prev) => prev.filter((x) => x.uid !== row.uid))}
+                                className="px-2 py-0.5 rounded-md border border-[#E4DDD3] bg-white hover:border-[#B91C1C] text-[#57534E] hover:text-[#B91C1C] font-medium cursor-pointer"
+                              >
+                                Quitar
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     )}

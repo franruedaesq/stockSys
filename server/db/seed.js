@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { hashPin } from '../middleware/auth.js';
 import { getSetting, runInTransaction, setSetting } from './database.js';
 
@@ -17,7 +18,8 @@ export const DEFAULT_POS_SETTINGS = {
   showOvenPanel: true,
   showOvenStrip: true,
   showOvenInEmptyCart: false,
-  showCookingToggle: true,
+  showCookingToggle: false,
+  visiblePaymentMethods: ['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'],
   cardDensity: 'compact',
   cardInputMode: 'click',
   qtyRepeatMode: 'sum',
@@ -45,7 +47,10 @@ export const DEFAULT_POS_SETTINGS = {
 };
 
 export const DEFAULT_SYSTEM_SETTINGS = {
-  mirrorBackupDir: ''
+  mirrorBackupDir: '',
+  remoteSupportEnabled: true,
+  cloudRelayUrl: 'https://app.stocksys.workers.dev',
+  cloudBackupEnabled: true
 };
 
 export const DEFAULT_AI_SETTINGS = {
@@ -227,6 +232,13 @@ export function seedDatabase(db) {
     if (!getSetting(db, 'printer')) setSetting(db, 'printer', DEFAULT_PRINTER_SETTINGS);
     if (!getSetting(db, 'system')) setSetting(db, 'system', DEFAULT_SYSTEM_SETTINGS);
     if (!getSetting(db, 'ai')) setSetting(db, 'ai', DEFAULT_AI_SETTINGS);
+    if (getSetting(db, 'catalog_version') === null) setSetting(db, 'catalog_version', 1);
+    if (!getSetting(db, 'remote_identity')) {
+      setSetting(db, 'remote_identity', {
+        installId: crypto.randomUUID(),
+        installSecret: crypto.randomBytes(24).toString('hex')
+      });
+    }
     setSetting(db, 'seeded', true);
   });
 }

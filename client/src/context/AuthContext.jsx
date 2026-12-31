@@ -9,16 +9,11 @@ export function AuthProvider({ children }) {
 
   const checkSession = useCallback(async () => {
     const token = getToken();
-    if (!token) {
-      setUser(null);
-      setLoading(false);
-      return;
-    }
     try {
       const data = await apiFetch('/api/auth/me');
       setUser(data.user);
     } catch {
-      setToken('');
+      if (token) setToken('');
       setUser(null);
     } finally {
       setLoading(false);
@@ -46,6 +41,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const logout = useCallback(async () => {
+    const wasRemote = Boolean(user?.isRemote);
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -53,7 +49,10 @@ export function AuthProvider({ children }) {
     }
     setToken('');
     setUser(null);
-  }, []);
+    if (wasRemote && typeof window !== 'undefined') {
+      window.location.href = '/__remote/logout';
+    }
+  }, [user]);
 
   return (
     <AuthContext.Provider value={{ user, loading, login, logout, refreshUser: checkSession }}>
