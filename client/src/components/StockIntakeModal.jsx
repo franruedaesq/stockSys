@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Barcode, ChevronDown, Copy, FileText, Package, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
+import { Barcode, Camera, CheckCircle2, ChevronDown, Copy, FileText, Package, Plus, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { roundQty, todayISO } from '../lib/format.js';
+import { compressImageFiles } from '../lib/imageCompress.js';
 import { getCmdMatches, normalizeStr } from '../lib/smartMatch.js';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
@@ -36,8 +37,12 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
   const { settings } = useSettings();
   const barcodeEnabled = Boolean(settings?.pos?.enableBarcodeScanner);
   const supplierLedgerEnabled = Boolean(settings?.pos?.enableSupplierLedger);
+  const aiEnabled = Boolean(settings?.ai?.enabled);
   const { showToast } = useToast();
   const [sourceTab, setSourceTab] = useState('quick'); // 'quick' | 'templates' | 'import' | 'ai'
+  const [aiPhotos, setAiPhotos] = useState([]);
+  const [aiAnalyzing, setAiAnalyzing] = useState(false);
+  const photoRef = useRef(null);
   const [barcodeMode, setBarcodeMode] = useState(false);
   const [scanUnitMode, setScanUnitMode] = useState('box'); // 'box' | 'unit'
   const [quickText, setQuickText] = useState('');
@@ -78,6 +83,7 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
     );
     setQuickText('');
     setPasteText('');
+    setAiPhotos([]);
     setBarcodeMode(false);
     setRemitoNumber('');
     setSupplier('');
@@ -231,6 +237,66 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
       showToast('Prompt copiado · Pegalo en Gemini, ChatGPT o Claude', { type: 'success' });
     } catch (err) {
       showToast(err.message || 'No se pudo copiar el prompt', { type: 'error' });
+    }
+  }
+
+  async function handleAiPhotosSelect(e) {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    e.target.value = '';
+    const remaining = Math.max(0, 10 - aiPhotos.length);
+    if (remaining === 0) {
+      showToast('Máximo 10 fotos por remito', { type: 'warning' });
+      return;
+    }
+    try {
+      const compressed = await compressImageFiles(files, { maxFiles: remaining });
+      setAiPhotos((prev) => [...prev, ...compressed].slice(0, 10));
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function handleAnalyzePhotosWithAi() {
+    if (aiPhotos.length === 0) return;
+    setAiAnalyzing(true);
+    try {
+      const res = await apiFetch('/api/ai/parse-remito', {
+        method: 'POST',
+        body: {
+          images: aiPhotos.map((p) => ({ mimeType: p.mimeType, base64: p.base64 })),
+          defaultUnitMode
+        }
+      });
+      const nextRows = (res.lines || []).map((l) => ({
+        uid: uidRef.current++,
+        productId: l.productId,
+        qty: l.qty || 1,
+        unitMode: l.unitMode || defaultUnitMode,
+        unitsPerBox: l.unitsPerBox || 48,
+        confidence: l.confidence || (l.productId ? 'review' : 'unmatched'),
+        verifyStatus: l.verifyStatus || '',
+        mismatchDetail: l.mismatchDetail || '',
+        rawLine: '',
+        query: l.query || ''
+      }));
+      setDraft((prev) => [...prev, ...nextRows]);
+      if (res.meta) {
+        if (res.meta.remitoNumber) setRemitoNumber(res.meta.remitoNumber);
+        if (res.meta.supplier) setSupplier(res.meta.supplier);
+        if (res.meta.remitoDate && /^\d{4}-\d{2}-\d{2}$/.test(res.meta.remitoDate)) setRemitoDate(res.meta.remitoDate);
+        if (res.meta.receiptTotal > 0) setReceiptTotal(String(res.meta.receiptTotal));
+        if (res.meta.remitoNumber || res.meta.supplier || res.meta.receiptTotal > 0) setShowRemitoMeta(true);
+      }
+      setAiPhotos([]);
+      const verTxt = res.doubleVerified
+        ? ` · ${res.summary?.verified || 0} verificadas, ${res.summary?.mismatch || 0} a revisar`
+        : '';
+      showToast(`${nextRows.length} líneas leídas${verTxt}`, { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setAiAnalyzing(false);
     }
   }
 
@@ -439,33 +505,81 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
         )}
 
         {sourceTab === 'ai' && (
-          <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[#57534E]">Sacale foto al remito o dictalo en ChatGPT, Gemini o Claude:</span>
-              <button
-                type="button"
-                onClick={handleCopyAiPrompt}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer"
-              >
-                <Copy className="w-3.5 h-3.5" /> 1. Copiar instrucciones
-              </button>
-            </div>
-            <textarea
-              rows={3}
-              value={pasteText}
-              onChange={(e) => setPasteText(e.target.value)}
-              placeholder="2. Pegá acá la respuesta que te devolvió la IA..."
-              className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white text-xs focus:outline-none focus:border-[#D95D39]"
-            />
-            <div className="flex justify-end">
-              <button
-                type="button"
-                disabled={parsing || !pasteText.trim()}
-                onClick={() => runParse({ text: pasteText, format: 'auto' })}
-                className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer disabled:opacity-45"
-              >
-                {parsing ? 'Leyendo...' : 'Cargar al borrador'}
-              </button>
+          <div className="space-y-2.5">
+            {aiEnabled && (
+              <div className="p-3 rounded-xl bg-[#FFF7F2] border border-[#F3D7CA] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-[#1C1917]">
+                    Subí fotos del remito (hasta 10) para lectura automática con IA:
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <input ref={photoRef} type="file" accept="image/*" multiple onChange={handleAiPhotosSelect} className="hidden" />
+                    <button
+                      type="button"
+                      onClick={() => photoRef.current?.click()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] bg-white hover:border-[#292524] font-medium cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5" /> Fotos ({aiPhotos.length}/10)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiAnalyzing || aiPhotos.length === 0}
+                      onClick={handleAnalyzePhotosWithAi}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer disabled:opacity-45"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" /> {aiAnalyzing ? 'Analizando...' : 'Analizar con IA'}
+                    </button>
+                  </div>
+                </div>
+                {aiPhotos.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {aiPhotos.map((ph, idx) => (
+                      <div key={idx} className="relative w-12 h-12 rounded-lg overflow-hidden border border-[#E4DDD3] bg-white">
+                        <img src={ph.previewUrl} alt={ph.name} className="w-full h-full object-cover" />
+                        <button
+                          type="button"
+                          onClick={() => setAiPhotos((prev) => prev.filter((_, i) => i !== idx))}
+                          className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/70 text-white inline-flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#EFEAE2] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[#57534E]">
+                  {aiEnabled ? 'Modo manual gratuito (copiar y pegar en ChatGPT/Gemini/Claude):' : 'Sacale foto al remito o dictalo en ChatGPT, Gemini o Claude:'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyAiPrompt}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] font-medium cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" /> 1. Copiar instrucciones
+                </button>
+              </div>
+              <textarea
+                rows={3}
+                value={pasteText}
+                onChange={(e) => setPasteText(e.target.value)}
+                placeholder="2. Pegá acá la respuesta que te devolvió la IA..."
+                className="w-full p-2 rounded-lg border border-[#D6CFC5] bg-white text-xs focus:outline-none focus:border-[#D95D39]"
+              />
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={parsing || !pasteText.trim()}
+                  onClick={() => runParse({ text: pasteText, format: 'auto' })}
+                  className="px-3 py-1.5 rounded-lg bg-[#292524] text-white font-medium cursor-pointer disabled:opacity-45"
+                >
+                  {parsing ? 'Leyendo...' : 'Cargar al borrador'}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -488,18 +602,21 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
             <div className="max-h-[260px] overflow-y-auto divide-y divide-[#F0EBE3]">
               {draft.map((row) => {
                 const isOk = row.confidence === 'high' && row.productId;
+                const isVerified = row.verifyStatus === 'verified';
+                const isMismatch = row.verifyStatus === 'mismatch';
                 const prod = prodById[Number(row.productId)];
                 const isKgUnit = prod?.unitType === 'kg' && row.unitMode === 'unit';
                 return (
                   <div
                     key={row.uid}
-                    className={`px-3 py-2 flex flex-wrap items-center gap-2 ${
-                      !row.productId ? 'bg-[#FEF2F2]' : !isOk ? 'bg-[#FFFBEB]' : 'bg-white'
+                    className={`px-3 py-2 space-y-1 ${
+                      !row.productId ? 'bg-[#FEF2F2]' : isMismatch || !isOk ? 'bg-[#FFFBEB]' : isVerified ? 'bg-[#F0FDF4]' : 'bg-white'
                     }`}
                   >
+                    <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={row.productId || ''}
-                      onChange={(e) => updateRow(row.uid, { productId: e.target.value })}
+                      onChange={(e) => updateRow(row.uid, { productId: e.target.value, verifyStatus: '' })}
                       className="flex-1 min-w-[160px] px-2 py-1 rounded-lg border border-[#E4DDD3] bg-white font-medium"
                     >
                       <option value="">— Elegir variedad —</option>
@@ -554,6 +671,20 @@ export default function StockIntakeModal({ open, onClose, products = [], boxTemp
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
+                    </div>
+                    {(isVerified || isMismatch) && (
+                      <div className="flex items-center gap-1.5 text-[11px]">
+                        {isVerified ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#DCFCE7] text-[#15803D] font-medium">
+                            <CheckCircle2 className="w-3 h-3" /> Verificado ✓
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] font-medium">
+                            Revisar: {row.mismatchDetail || 'P1 vs P2'}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Clock, Flame, Plus, RotateCcw, Trash2, Wallet } from 'lucide-react';
+import { Check, Clock, Flame, MessageSquareText, Percent, Plus, RotateCcw, Trash2, Wallet } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { fmtMoney, fmtQty, fmtShortMoney, minutesSince, roundQty, todayISO } from '../lib/format.js';
+import { calculatePromos } from '../lib/promoEngine.js';
 import {
   getCmdMatches,
   needsHighQtyConfirm,
@@ -12,6 +13,8 @@ import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import HighQtyConfirmModal from '../components/HighQtyConfirmModal.jsx';
 import ReceiptPreviewModal from '../components/ReceiptPreviewModal.jsx';
+import StockOutflowModal from '../components/StockOutflowModal.jsx';
+import WhatsappOrderAiModal from '../components/WhatsappOrderAiModal.jsx';
 import { InfoTip, Modal } from '../components/ui.jsx';
 
 const PAYMENTS = ['Efectivo', 'Transferencia / QR', 'Tarjeta', 'Mixto'];
@@ -60,10 +63,16 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   const [showMeta, setShowMeta] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [note, setNote] = useState('');
+  const [showDiscount, setShowDiscount] = useState(false);
+  const [manualDiscountType, setManualDiscountType] = useState('percent'); // 'percent' | 'fixed'
+  const [manualDiscountValue, setManualDiscountValue] = useState('');
+  const [manualDiscountReason, setManualDiscountReason] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('Efectivo');
   const [cashPaid, setCashPaid] = useState('');
   const [mixedPay, setMixedPay] = useState({ Efectivo: '', 'Transferencia / QR': '', Tarjeta: '' });
   const [submitting, setSubmitting] = useState(false);
+  const [outflowOpen, setOutflowOpen] = useState(false);
+  const [waAiOpen, setWaAiOpen] = useState(false);
 
   // Command input (Block 1)
   const [cmdText, setCmdText] = useState('');
@@ -95,6 +104,8 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
   const customersEnabled = Boolean(posCfg.enableCustomers);
   const combosEnabled = Boolean(posCfg.enableCombos);
   const scheduledEnabled = Boolean(posCfg.enableScheduledOrders);
+  const canApplyDiscounts = user?.role === 'owner' || Boolean(user?.canApplyDiscounts);
+  const aiEnabled = Boolean(settings?.ai?.enabled);
 
   const loadPosData = useCallback(async () => {
     try {
@@ -195,26 +206,26 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       .filter(Boolean);
   }, [cart, productMap]);
 
-  const { units, varieties, subtotal, discount, channelAdj, total, effectiveComboDiscount } = useMemo(() => {
+  const {
+    units,
+    varieties,
+    subtotal,
+    promoDiscount,
+    promoLabel,
+    manualDiscountAmount,
+    discount,
+    channelAdj,
+    total,
+    effectiveComboDiscount
+  } = useMemo(() => {
     const u = roundQty(cartItems.reduce((a, i) => a + i.qty, 0));
     const sub = cartItems.reduce((a, i) => a + i.subtotal, 0);
-    let bestDisc = 0;
-    for (const rule of promos) {
-      const elig = rule.categoryId
-        ? cartItems.filter((i) => i.product.categoryId === rule.categoryId)
-        : cartItems;
-      const eq = elig.reduce((a, i) => a + i.qty, 0);
-      const es = elig.reduce((a, i) => a + i.subtotal, 0);
-      if (eq < rule.minQty) continue;
-      let d = 0;
-      if (rule.discountType === 'percent') d = Math.round((es * rule.discountValue) / 100);
-      else if (rule.discountType === 'per_unit') d = Math.floor(eq / rule.minQty) * rule.minQty * rule.discountValue;
-      else if (rule.discountType === 'fixed_total') {
-        const avg = es / eq;
-        d = Math.max(0, Math.round(Math.floor(eq / rule.minQty) * (avg * rule.minQty - rule.discountValue)));
-      }
-      if (d > bestDisc) bestDisc = d;
-    }
+    const promoRes = calculatePromos({
+      items: cartItems,
+      rules: promos,
+      paymentMethod
+    });
+
     const remaining = {};
     for (const [idStr, qty] of Object.entries(cart)) {
       remaining[idStr] = roundQty(qty);
@@ -229,7 +240,23 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       }
       comboDisc += Number(ac.discountAmount) || 0;
     }
-    const disc = Math.min(sub, bestDisc + comboDisc);
+
+    const totalAutoPromo = Math.min(sub, promoRes.promoDiscount + comboDisc);
+    const autoLabel = [promoRes.promoLabel, comboDisc > 0 ? 'Promo Combo' : ''].filter(Boolean).join(' + ');
+    const afterPromo = Math.max(0, sub - totalAutoPromo);
+
+    let manDisc = 0;
+    const rawManVal = Number(manualDiscountValue) || 0;
+    if (canApplyDiscounts && rawManVal > 0 && afterPromo > 0) {
+      if (manualDiscountType === 'percent') {
+        const pct = Math.min(100, Math.max(0, rawManVal));
+        manDisc = Math.min(afterPromo, Math.round((afterPromo * pct) / 100));
+      } else {
+        manDisc = Math.min(afterPromo, Math.round(rawManVal));
+      }
+    }
+
+    const disc = Math.min(sub, totalAutoPromo + manDisc);
     const base = Math.max(0, sub - disc);
     const adjPct = activeChannel ? Number(activeChannel.adjustmentPercent || 0) : 0;
     const cAdj = channelsEnabled ? Math.round(base * (adjPct / 100)) : 0;
@@ -237,12 +264,15 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
       units: u,
       varieties: cartItems.length,
       subtotal: sub,
+      promoDiscount: totalAutoPromo,
+      promoLabel: autoLabel,
+      manualDiscountAmount: manDisc,
       discount: disc,
       channelAdj: cAdj,
       total: Math.max(0, base + cAdj),
       effectiveComboDiscount: comboDisc
     };
-  }, [cartItems, cart, promos, appliedCombos, activeChannel, channelsEnabled]);
+  }, [cartItems, cart, promos, paymentMethod, appliedCombos, canApplyDiscounts, manualDiscountType, manualDiscountValue, activeChannel, channelsEnabled]);
 
   const triggerFlash = useCallback((id) => {
     setLastChangedId(id);
@@ -430,6 +460,10 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     setSelectedCustomerId(null);
     setNote('');
     setShowMeta(false);
+    setShowDiscount(false);
+    setManualDiscountType('percent');
+    setManualDiscountValue('');
+    setManualDiscountReason('');
     setPaymentMethod('Efectivo');
     setCashPaid('');
     setMixedPay({ Efectivo: '', 'Transferencia / QR': '', Tarjeta: '' });
@@ -574,7 +608,12 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
           customerName,
           customerId: customersEnabled ? selectedCustomerId : null,
           note,
-          discountManual: effectiveComboDiscount,
+          comboDiscount: effectiveComboDiscount,
+          ...(canApplyDiscounts && manualDiscountAmount > 0 ? {
+            manualDiscountType,
+            manualDiscountValue: Number(manualDiscountValue) || 0,
+            manualDiscountReason: manualDiscountReason.trim()
+          } : {}),
           paymentMethod,
           paymentBreakdown: paymentMethod === 'Mixto' ? breakdown : {},
           paymentAccountId: multiAccountsEnabled ? resolvedAccountId : null,
@@ -629,7 +668,7 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
     } finally {
       setSubmitting(false);
     }
-  }, [units, submitting, pendingHighQty, receiptData, hasCashShortfall, mixedInvalid, mixedSum, total, cashNum, cartItems, mixedPay, cooking, showCooking, customerName, customersEnabled, selectedCustomerId, effectiveComboDiscount, note, paymentMethod, multiAccountsEnabled, resolvedAccountId, channelsEnabled, activeChannel, settings.printer, clearCart, loadPosData, onRefreshOven, showToast, posCfg.showKeyboardBlock]);
+  }, [units, submitting, pendingHighQty, receiptData, hasCashShortfall, mixedInvalid, mixedSum, total, cashNum, cartItems, mixedPay, cooking, showCooking, customerName, customersEnabled, selectedCustomerId, effectiveComboDiscount, canApplyDiscounts, manualDiscountAmount, manualDiscountType, manualDiscountValue, manualDiscountReason, note, paymentMethod, multiAccountsEnabled, resolvedAccountId, channelsEnabled, activeChannel, settings.printer, clearCart, loadPosData, onRefreshOven, showToast, posCfg.showKeyboardBlock]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -861,6 +900,18 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
                 )}
               </div>
 
+              {/* Optional AI Paste WhatsApp button (HIDDEN when AI is OFF) */}
+              {aiEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setWaAiOpen(true)}
+                  title="Pegar pedido de WhatsApp y cargar con IA"
+                  className="h-11 px-3 rounded-xl border border-[#F3D7CA] bg-[#FFF7F2] hover:border-[#D95D39] text-[#B84323] text-xs font-medium inline-flex items-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  <MessageSquareText className="w-3.5 h-3.5" /> Pegar WA
+                </button>
+              )}
+
               {!cashSession && (
                 <button
                   type="button"
@@ -894,16 +945,28 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
           </div>
         )}
 
-        {/* Mobile/narrow closed cash chip */}
-        {!cashSession && (
-          <div className={showKeyboard ? 'sm:hidden' : ''}>
-            <button
-              type="button"
-              onClick={() => onNavigate('cash')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#FCD34D] bg-[#FEF3C7] text-[#92400E] text-xs font-medium cursor-pointer"
-            >
-              <Wallet className="w-3.5 h-3.5" /> Caja cerrada · Abrir
-            </button>
+        {/* Mobile/narrow closed cash chip + fallback Pegar WA when keyboard block is hidden */}
+        {(!cashSession || (aiEnabled && !showKeyboard)) && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {!cashSession && (
+              <button
+                type="button"
+                onClick={() => onNavigate('cash')}
+                className={`${showKeyboard ? 'sm:hidden ' : ''}inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#FCD34D] bg-[#FEF3C7] text-[#92400E] text-xs font-medium cursor-pointer`}
+              >
+                <Wallet className="w-3.5 h-3.5" /> Caja cerrada · Abrir
+              </button>
+            )}
+            {aiEnabled && !showKeyboard && (
+              <button
+                type="button"
+                onClick={() => setWaAiOpen(true)}
+                title="Pegar pedido de WhatsApp y cargar con IA"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#F3D7CA] bg-[#FFF7F2] hover:border-[#D95D39] text-[#B84323] text-xs font-medium cursor-pointer"
+              >
+                <MessageSquareText className="w-3.5 h-3.5" /> Pegar WA
+              </button>
+            )}
           </div>
         )}
 
@@ -1474,18 +1537,51 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
-          {/* Collapsible Cliente / Nota */}
-          {!showMeta ? (
-            <button
-              type="button"
-              onClick={() => setShowMeta(true)}
-              className="w-full py-1 px-2 rounded-lg border border-dashed border-[#D6CFC5] text-xs text-[#78716C] hover:text-[#1C1917] hover:border-[#A8A29E] flex items-center justify-center gap-1 cursor-pointer"
-            >
-              <Plus className="w-3 h-3" />
-              {hasMeta ? [customerName.trim(), note.trim()].filter(Boolean).join(' · ') : 'Cliente / Nota'}
-            </button>
-          ) : (
+          {/* Collapsible Cliente / Nota + optional Descuento */}
+          {!showMeta && !showDiscount ? (
+            <div className={`grid gap-1 ${canApplyDiscounts ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              <button
+                type="button"
+                onClick={() => setShowMeta(true)}
+                className="w-full py-1 px-2 rounded-lg border border-dashed border-[#D6CFC5] text-xs text-[#78716C] hover:text-[#1C1917] hover:border-[#A8A29E] flex items-center justify-center gap-1 cursor-pointer truncate"
+              >
+                <Plus className="w-3 h-3 shrink-0" />
+                <span className="truncate">{hasMeta ? [customerName.trim(), note.trim()].filter(Boolean).join(' · ') : 'Cliente / Nota'}</span>
+              </button>
+              {canApplyDiscounts && (
+                <button
+                  type="button"
+                  onClick={() => setShowDiscount(true)}
+                  className={`w-full py-1 px-2 rounded-lg border border-dashed text-xs flex items-center justify-center gap-1 cursor-pointer truncate ${
+                    manualDiscountAmount > 0
+                      ? 'border-[#15803D] bg-[#F0FDF4] text-[#15803D] font-medium'
+                      : 'border-[#D6CFC5] text-[#78716C] hover:text-[#1C1917] hover:border-[#A8A29E]'
+                  }`}
+                >
+                  <Percent className="w-3 h-3 shrink-0" />
+                  <span className="truncate">
+                    {manualDiscountAmount > 0
+                      ? `Desc. −${fmtMoney(manualDiscountAmount)}`
+                      : '+ Descuento'}
+                  </span>
+                </button>
+              )}
+            </div>
+          ) : null}
+
+          {showMeta && (
             <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-[#78716C]">
+                <span>Cliente / Nota</span>
+                <div className="flex items-center gap-2">
+                  {canApplyDiscounts && !showDiscount && (
+                    <button type="button" onClick={() => setShowDiscount(true)} className="text-[#D95D39] hover:underline cursor-pointer">
+                      + Descuento
+                    </button>
+                  )}
+                  <button type="button" onClick={() => setShowMeta(false)} className="hover:text-[#1C1917] cursor-pointer">Ocultar</button>
+                </div>
+              </div>
               <div className="space-y-1">
                 <input
                   type="text"
@@ -1555,6 +1651,88 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
+          {canApplyDiscounts && showDiscount && (
+            <div className="p-2 rounded-xl bg-[#FAF8F5] border border-[#E4DDD3] space-y-1.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[#44403C]">Descuento manual / Cupón</span>
+                <div className="flex items-center gap-2 text-[11px]">
+                  {!showMeta && (
+                    <button type="button" onClick={() => setShowMeta(true)} className="text-[#57534E] hover:text-[#1C1917] hover:underline cursor-pointer">
+                      + Cliente / Nota
+                    </button>
+                  )}
+                  {manualDiscountValue !== '' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualDiscountValue('');
+                        setManualDiscountReason('');
+                      }}
+                      className="text-[#B91C1C] hover:underline cursor-pointer"
+                    >
+                      Quitar
+                    </button>
+                  )}
+                  <button type="button" onClick={() => setShowDiscount(false)} className="text-[#78716C] hover:text-[#1C1917] cursor-pointer">
+                    Ocultar
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                {[10, 15, 20].map((pct) => (
+                  <button
+                    key={pct}
+                    type="button"
+                    onClick={() => {
+                      setManualDiscountType('percent');
+                      setManualDiscountValue(String(pct));
+                    }}
+                    className={`px-2 py-1 rounded-md border font-medium tabular-nums cursor-pointer ${
+                      manualDiscountType === 'percent' && Number(manualDiscountValue) === pct
+                        ? 'bg-[#292524] text-white border-[#292524]'
+                        : 'bg-white border-[#E4DDD3] text-[#44403C] hover:border-[#292524]'
+                    }`}
+                  >
+                    {pct}%
+                  </button>
+                ))}
+                <div className="inline-flex bg-white border border-[#E4DDD3] rounded-md p-0.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setManualDiscountType('percent')}
+                    className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${manualDiscountType === 'percent' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
+                  >
+                    %
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManualDiscountType('fixed')}
+                    className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${manualDiscountType === 'fixed' ? 'bg-[#292524] text-white' : 'text-[#57534E]'}`}
+                  >
+                    $
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  min="0"
+                  max={manualDiscountType === 'percent' ? 100 : undefined}
+                  placeholder={manualDiscountType === 'percent' ? '%' : '$'}
+                  value={manualDiscountValue}
+                  onChange={(e) => setManualDiscountValue(e.target.value)}
+                  className="w-16 text-right px-1.5 py-1 rounded-md border border-[#D6CFC5] bg-white font-semibold tabular-nums focus:outline-none focus:border-[#D95D39]"
+                />
+              </div>
+              <input
+                type="text"
+                maxLength={80}
+                placeholder="Motivo (ej: Cupón IG, 1 de yapa)"
+                value={manualDiscountReason}
+                onChange={(e) => setManualDiscountReason(e.target.value)}
+                className="w-full px-2 py-1 rounded-md border border-[#E4DDD3] bg-white focus:outline-none focus:border-[#D95D39]"
+              />
+            </div>
+          )}
+
           {/* Optional Sales Channels selector (HIDDEN when OFF or < 2 active channels) */}
           {channelsEnabled && salesChannels.length >= 2 && (
             <div className="flex flex-wrap gap-1 text-[11px]">
@@ -1579,13 +1757,21 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
-          {/* Promo / Channel adjustment line only if applies */}
-          {(discount > 0 || channelAdj !== 0) && (
+          {/* Promo / Manual discount / Channel adjustment lines only if applicable */}
+          {(promoDiscount > 0 || manualDiscountAmount > 0 || channelAdj !== 0) && (
             <div className="space-y-0.5 text-xs px-0.5 tabular-nums">
-              {discount > 0 && (
-                <div className="flex justify-between text-[#15803D]">
-                  <span>Subtotal {fmtMoney(subtotal)}</span>
-                  <span className="font-medium">Promo −{fmtMoney(discount)}</span>
+              {promoDiscount > 0 && (
+                <div className="flex justify-between gap-2 text-[#15803D]">
+                  <span className="truncate font-medium">{promoLabel || 'Promo'}</span>
+                  <span className="font-semibold shrink-0">−{fmtMoney(promoDiscount)}</span>
+                </div>
+              )}
+              {manualDiscountAmount > 0 && (
+                <div className="flex justify-between gap-2 text-[#15803D]">
+                  <span className="truncate">
+                    Descuento{manualDiscountReason.trim() ? ` (${manualDiscountReason.trim()})` : ''}
+                  </span>
+                  <span className="font-semibold shrink-0">−{fmtMoney(manualDiscountAmount)}</span>
                 </div>
               )}
               {channelAdj !== 0 && (
@@ -1714,28 +1900,41 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
             </div>
           )}
 
-          {/* Optional Save as Scheduled Order button (HIDDEN when OFF) */}
-          {scheduledEnabled && units > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setSchForm((f) => ({ ...f, pickupDate: todayISO() }));
-                setScheduledModalOpen(true);
-              }}
-              className="w-full py-1.5 px-2.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] text-xs font-medium text-[#44403C] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Clock className="w-3.5 h-3.5" /> Guardar como encargo
-            </button>
+          {/* Optional Save as Scheduled Order + compact red Salida sin venta */}
+          {units > 0 && (scheduledEnabled || canApplyDiscounts) && (
+            <div className={`grid gap-1.5 ${scheduledEnabled && canApplyDiscounts ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              {scheduledEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSchForm((f) => ({ ...f, pickupDate: todayISO() }));
+                    setScheduledModalOpen(true);
+                  }}
+                  className="w-full py-1.5 px-2 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] text-xs font-medium text-[#44403C] inline-flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Clock className="w-3.5 h-3.5 shrink-0" /> Encargo
+                </button>
+              )}
+              {canApplyDiscounts && (
+                <button
+                  type="button"
+                  onClick={() => setOutflowOpen(true)}
+                  className="w-full py-1.5 px-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-xs font-medium text-[#B91C1C] inline-flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  Salida sin venta
+                </button>
+              )}
+            </div>
           )}
 
           {/* Unified CTA with total */}
           <button
             type="button"
             onClick={handleConfirmOrder}
-            disabled={units === 0 || submitting || hasCashShortfall || (total > 0 && mixedInvalid)}
+            disabled={units === 0 || submitting || hasCashShortfall || mixedInvalid}
             className="w-full py-2.5 px-3 rounded-xl bg-[#D95D39] hover:bg-[#C24D2B] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm flex items-center justify-between gap-2 cursor-pointer transition shadow-xs"
           >
-            <span>{submitting ? 'Guardando...' : total > 0 ? `Cobrar ${fmtMoney(total)}` : 'Cobrar'}</span>
+            <span>{submitting ? 'Guardando...' : units > 0 ? `Cobrar ${fmtMoney(total)}` : 'Cobrar'}</span>
             <kbd className="px-1.5 py-0.5 rounded bg-white/20 text-xs font-mono font-normal">F12</kbd>
           </button>
         </div>
@@ -1795,10 +1994,73 @@ export default function PosPage({ onRefreshOven, onNavigate, ovenOrders = [], on
         </form>
       </Modal>
 
+      {/* Salida sin venta ($0) Modal */}
+      {canApplyDiscounts && (
+        <StockOutflowModal
+          open={outflowOpen}
+          onClose={() => setOutflowOpen(false)}
+          mode="pos"
+          products={products}
+          initialItems={cartItems.map((i) => ({ productId: i.product.id, qty: i.qty }))}
+          cooking={showCooking ? cooking : 'Horneadas'}
+          customerName={customerName}
+          onSuccess={async (res, opts) => {
+            clearCart();
+            await loadPosData();
+            const warnings = res.printResult?.warnings || [];
+            const isPreview = !settings.printer?.mode || settings.printer.mode === 'preview';
+            if ((opts?.printTicket || opts?.printKitchen) && (isPreview || warnings.length > 0)) {
+              setReceiptData({
+                order: res.ticketOrder,
+                warnings,
+                title: 'Salida sin venta ($0)',
+                initialTab: !opts?.printTicket && opts?.printKitchen ? 'kitchen' : 'customer'
+              });
+            }
+          }}
+        />
+      )}
+
+      {/* AI WhatsApp Order Modal (only when AI is enabled) */}
+      {aiEnabled && (
+        <WhatsappOrderAiModal
+          open={waAiOpen}
+          onClose={() => setWaAiOpen(false)}
+          mode="pos"
+          products={products}
+          scheduledEnabled={scheduledEnabled}
+          onApplyToCart={({ items, customerName: cName, note: cNote, cooking: cCook, pickupTime: cTime }) => {
+            const next = {};
+            for (const it of items) {
+              next[it.productId] = roundQty((next[it.productId] || 0) + Number(it.qty));
+            }
+            setCart(next);
+            const cleanNote = String(cNote || '').trim();
+            const cleanTime = String(cTime || '').trim();
+            const combinedNote = cleanTime && !cleanNote.includes(cleanTime)
+              ? [cleanNote, `Retira ${cleanTime}`].filter(Boolean).join(' · ')
+              : cleanNote;
+            if (cName) {
+              setCustomerName(cName);
+              setShowMeta(true);
+            }
+            if (combinedNote) {
+              setNote(combinedNote);
+              setShowMeta(true);
+            }
+            if (cCook === 'Crudas' || cCook === 'Horneadas') setCooking(cCook);
+            setRightTab('cart');
+            showToast('Pedido de WhatsApp cargado al carrito', { type: 'success' });
+          }}
+        />
+      )}
+
       {/* Receipt preview */}
       {receiptData && (
         <ReceiptPreviewModal
           order={receiptData.order}
+          title={receiptData.title || 'Pedido confirmado'}
+          initialTab={receiptData.initialTab || null}
           printWarnings={receiptData.warnings}
           shopConfig={settings.shop}
           printerConfig={settings.printer}

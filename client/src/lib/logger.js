@@ -15,8 +15,11 @@ export function sanitizeClientText(input) {
   if (input === null || input === undefined) return '';
   return String(input)
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/([?&](?:token|pin|pin_hash|password|auth)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
-    .replace(/\b(pin|pin_hash|token|password)\s*=\s*[^\s,;]+/gi, '$1=[REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, 'sk-[REDACTED]')
+    .replace(/\bAIza[A-Za-z0-9_-]{12,}/g, 'AIza[REDACTED]')
+    .replace(/([?&](?:token|pin|pin_hash|password|auth|key|apiKey|api_key)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+    .replace(/("(?:pin|pin_hash|authorization|token|password|secret|pass|[A-Za-z0-9_-]*api[_-]?key)"\s*:\s*")([^"]*)(")/gi, '$1[REDACTED]$3')
+    .replace(/\b(pin|pin_hash|token|password|authorization|secret|[A-Za-z0-9_-]*api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
     .replace(/\b(PIN\s*[:=]\s*)\d{4,6}\b/gi, '$1[REDACTED]');
 }
 

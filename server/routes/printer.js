@@ -146,8 +146,10 @@ export function createPrinterRouter(db, runtime = {}) {
 
   router.post('/printer/print', auth, async (req, res, next) => {
     try {
-      const { orderId, type = 'kitchen' } = req.body || {};
-      const order = getOrderWithItems(db, orderId);
+      const { orderId, outflowOrder = null, type = 'kitchen' } = req.body || {};
+      const order = orderId
+        ? getOrderWithItems(db, orderId)
+        : (outflowOrder && outflowOrder.is_outflow && Array.isArray(outflowOrder.items) ? outflowOrder : null);
       if (!order) return res.status(404).json({ error: 'Pedido no encontrado.' });
 
       const printerCfg = getSetting(db, 'printer', DEFAULT_PRINTER_SETTINGS);

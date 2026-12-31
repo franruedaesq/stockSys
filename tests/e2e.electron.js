@@ -476,13 +476,174 @@ async function run() {
     await waitForText(win, 'EN HORNO');
     step('8. Reportes (incl. Inteligencia), Guía Dueño y Turnero OFF/ON OK');
 
+    // 9. v1.2.0: AI OFF isolation, live Packs in Mostrador (10 cri + 2 cal -> +2 cri), Manual Discount, Salida sin venta (Mostrador & Stock)
+    await win.loadURL(baseUrl);
+    await waitForText(win, 'Mostrador');
+    assert.equal(await hasText(win, 'Pegar WA'), false, 'Pegar WA must be hidden when AI is OFF');
+
+    // Configure $2.200 Comunes / $2.700 Especiales + Pack Comunes (6=12000, 12=23000) & Pack Especiales (6=16000, 12=32000) via API
+    await evalJs(win, `((async () => {
+      const token = localStorage.getItem('stocksys_token');
+      const hdr = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token };
+      const prods = await (await fetch('/api/products', { headers: hdr })).json();
+      const comunes = prods.filter((p) => ['carnes', 'quesos', 'verduras', 'pasteles'].includes(p.categorySlug));
+      const especiales = prods.filter((p) => p.categorySlug === 'especiales');
+      for (const p of comunes) {
+        await fetch('/api/products/' + p.id, { method: 'PATCH', headers: hdr, body: JSON.stringify({ price: 2200 }) });
+      }
+      for (const p of especiales) {
+        await fetch('/api/products/' + p.id, { method: 'PATCH', headers: hdr, body: JSON.stringify({ price: 2700 }) });
+      }
+      await fetch('/api/promos', {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({
+          name: 'Pack Comunes',
+          promoKind: 'pack',
+          productIds: comunes.map((p) => p.id),
+          tiers: [{ qty: 6, price: 12000 }, { qty: 12, price: 23000 }],
+          active: true
+        })
+      });
+      await fetch('/api/promos', {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({
+          name: 'Pack Especiales',
+          promoKind: 'pack',
+          productIds: especiales.map((p) => p.id),
+          tiers: [{ qty: 6, price: 16000 }, { qty: 12, price: 32000 }],
+          active: true
+        })
+      });
+    })())`);
+    // Reload Mostrador data by toggling tab and verify new PromoEditorModal ("Llevando X + Y" + "Ejemplo en vivo")
+    await clickBtn(win, 'Catálogo');
+    await waitForText(win, 'Productos');
+    assert.equal(await hasText(win, 'Leer carta (IA)'), false, 'Leer carta (IA) must be hidden when AI is OFF');
+    await clickBtn(win, 'Promos');
+    await waitForText(win, 'Pack Comunes');
+    await clickBtn(win, 'Nueva promo');
+    await waitForText(win, 'Ejemplo en vivo:');
+    await clickBtn(win, 'Llevando X + Y', { scope: 'div.fixed' });
+    await waitForText(win, 'Qué tiene que llevar el cliente');
+    await waitForText(win, 'Precio final del combo ($)');
+    await clickBtn(win, 'Descuento directo', { scope: 'div.fixed' });
+    assert.equal(await hasText(win, 'total pack'), false, 'Confusing "$ total pack" jargon must be removed from new product promos');
+    await clickBtn(win, 'Cancelar', { scope: 'div.fixed' });
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Carne Criolla');
+
+    // Client audio case: 9 comunes ($12.000 + 3×$2.200 = $18.600) + 3 especiales ($8.100) = $26.700
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '9 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '3 cl');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await waitForText(win, '$26.700');
+    await clickBtn(win, 'Vaciar');
+
+    // 10 cri ($22.000 -> pack 6 $12.000 + 4*$2.200 = $20.800) + 2 cl (Calamar $5.400) = $26.200
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '10 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '2 cl');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await waitForText(win, '$26.200');
+    assert.equal(await hasText(win, 'Pack Comunes'), true, 'Pack Comunes label should show in cart');
+
+    // Add 2 cri -> 12 comunes ($23.000) + 2 especiales ($5.400) = $28.400 live!
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '2 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await waitForText(win, '$28.400');
+
+    // Manual discount 10% + reason "Cupón IG" -> $28.400 - $2.840 = $25.560
+    await clickBtn(win, '+ Descuento', { scope: 'aside' });
+    await waitForText(win, 'Descuento manual / Cupón');
+    await clickBtn(win, '10%', { exact: true, scope: 'aside' });
+    await setInputValue(win, 'aside input[placeholder*="Cupón IG"]', 'Cupón IG');
+    await waitForText(win, '$25.560');
+    await clickBtn(win, 'Cobrar');
+    await waitForText(win, 'Descuento (Cupón IG)');
+    assert.equal(await hasText(win, '$25.560'), true);
+    await clickBtn(win, 'Listo');
+
+    // Salida sin venta ($0) from Mostrador with ticket $0 preview
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '2 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await waitForText(win, 'Salida sin venta');
+    await clickBtn(win, 'Salida sin venta', { scope: 'aside' });
+    await waitForText(win, 'Salida sin venta ($0)');
+    await evalJs(win, `(() => {
+      const cb = Array.from(document.querySelectorAll('div.fixed label')).find((l) => l.innerText.includes('Imprimir ticket $0'))?.querySelector('input[type="checkbox"]');
+      if (cb && !cb.checked) cb.click();
+    })()`);
+    await delay(120);
+    await clickBtn(win, 'Registrar salida ($0)', { scope: 'div.fixed' });
+    await waitForText(win, 'SALIDA SIN VENTA');
+    assert.equal(await hasText(win, 'Descuento 100% (Regalo / Cortesía)'), true);
+    await clickBtn(win, 'Listo');
+
+    // Salida sin venta from Stock (multi-item keyboard)
+    await clickBtn(win, 'Stock');
+    await waitForText(win, 'Salida sin venta');
+    await clickBtn(win, 'Salida sin venta');
+    await waitForText(win, 'Salida sin venta ($0)');
+    await setInputValue(win, 'div.fixed input[placeholder*="2 cri"]', '2 cri');
+    await pressKey(win, 'Enter', 'div.fixed input[placeholder*="2 cri"]');
+    await waitForText(win, 'Carne Criolla');
+    await clickBtn(win, 'Rota de fábrica', { scope: 'div.fixed' });
+    await clickBtn(win, 'Registrar salida ($0)', { scope: 'div.fixed' });
+    await delay(300);
+    step('9. v1.2.0 Packs en vivo (10+2 -> +2), Descuento manual y Salida sin venta Mostrador/Stock OK');
+
+    // 10. Employee permission hiding + AI ON toggle across screens without errors
+    await logout(win);
+    await loginWithPin(win, 'Empleado', '0000');
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Carne Criolla');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '1 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await delay(200);
+    assert.equal(await hasText(win, '+ Descuento'), false, 'Employee without permission must NOT see + Descuento');
+    assert.equal(
+      await evalJs(win, `Array.from(document.querySelectorAll('button')).some((b) => (b.innerText || '').includes('Salida sin venta'))`),
+      false,
+      'Employee without permission must NOT see Salida sin venta button in Mostrador'
+    );
+    await clickBtn(win, 'Vaciar');
+
+    await clickBtn(win, 'Stock');
+    await waitForText(win, '+ Remito / Ingreso');
+    assert.equal(
+      await evalJs(win, `Array.from(document.querySelectorAll('button')).some((b) => (b.innerText || '').includes('Salida sin venta'))`),
+      false,
+      'Employee without permission must NOT see Salida sin venta button in Stock'
+    );
+
+    // Switch back to Owner, enable AI, verify entry points appear cleanly with 0 errors
+    await logout(win);
+    await loginWithPin(win, 'Dueño', '1234');
+    await clickBtn(win, 'Config');
+    await clickBtn(win, 'Funciones');
+    await waitForText(win, 'Lectura inteligente con IA (API Key propia)');
+    await toggleSwitchByLabel(win, 'Lectura inteligente con IA (API Key propia)');
+    await waitForText(win, 'gpt-5.4-mini');
+    await waitForText(win, 'Doble verificación (2 pasadas)');
+
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Pegar WA');
+    await clickBtn(win, 'Catálogo');
+    await waitForText(win, 'Leer carta (IA)');
+    await clickBtn(win, 'Caja');
+    await waitForText(win, 'Foto ticket');
+    step('10. v1.2.0 Permisos Empleado (oculto) + IA OFF/ON en Mostrador, Catálogo y Caja OK');
+
     const runtimeErrors = await evalJs(win, 'window.__e2eErrors || []');
     const allErrors = [...pageErrors, ...runtimeErrors];
     if (allErrors.length > 0) {
       throw new Error(`Browser errors detected:\n${allErrors.join('\n')}`);
     }
 
-    console.log('\nE2E_ALL_PASS (8/8 scenarios, 0 browser errors)');
+    console.log('\nE2E_ALL_PASS (10/10 scenarios, 0 browser errors)');
   } finally {
     clearTimeout(watchdog);
     if (!win.isDestroyed()) win.destroy();

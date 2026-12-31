@@ -54,6 +54,7 @@ export function sanitizeUser(row) {
     canManageStock: Boolean(row.can_manage_stock),
     canCancelOrders: Boolean(row.can_cancel_orders),
     canConfigurePos: row.role === 'owner' || Boolean(row.can_configure_pos),
+    canApplyDiscounts: row.role === 'owner' || Boolean(row.can_apply_discounts),
     active: Boolean(row.active),
     createdAt: row.created_at
   };
@@ -123,4 +124,14 @@ export function requirePosConfigAccess(req, res, next) {
     return next();
   }
   return res.status(403).json({ error: 'Solo el Dueño (o un usuario autorizado) puede configurar el Mostrador.' });
+}
+
+export function requireDiscountAccess(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Sesión requerida.' });
+  }
+  if (req.user.role === 'owner' || req.user.canApplyDiscounts) {
+    return next();
+  }
+  return res.status(403).json({ error: 'No tenés permiso para aplicar descuentos manuales ni salidas sin venta.' });
 }

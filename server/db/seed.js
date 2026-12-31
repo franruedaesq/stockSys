@@ -48,6 +48,14 @@ export const DEFAULT_SYSTEM_SETTINGS = {
   mirrorBackupDir: ''
 };
 
+export const DEFAULT_AI_SETTINGS = {
+  enabled: false,
+  provider: 'openai',
+  model: 'gpt-5.4-mini',
+  apiKey: '',
+  doubleVerify: true
+};
+
 export const DEFAULT_PRINTER_SETTINGS = {
   mode: 'preview',
   lanIp: '192.168.1.50',
@@ -123,11 +131,11 @@ export function seedDatabase(db) {
     const userCount = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
     if (userCount === 0) {
       const insertUser = db.prepare(`
-        INSERT INTO users (name, role, pin_hash, can_manage_stock, can_cancel_orders, can_configure_pos, active)
-        VALUES (?, ?, ?, ?, ?, ?, 1)
+        INSERT INTO users (name, role, pin_hash, can_manage_stock, can_cancel_orders, can_configure_pos, can_apply_discounts, active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
       `);
-      insertUser.run('Dueño', 'owner', hashPin('1234'), 1, 1, 1);
-      insertUser.run('Empleado', 'employee', hashPin('0000'), 1, 0, 0);
+      insertUser.run('Dueño', 'owner', hashPin('1234'), 1, 1, 1, 1);
+      insertUser.run('Empleado', 'employee', hashPin('0000'), 1, 0, 0, 0);
     }
 
     if (!alreadySeeded) {
@@ -218,6 +226,7 @@ export function seedDatabase(db) {
     if (!getSetting(db, 'pos')) setSetting(db, 'pos', DEFAULT_POS_SETTINGS);
     if (!getSetting(db, 'printer')) setSetting(db, 'printer', DEFAULT_PRINTER_SETTINGS);
     if (!getSetting(db, 'system')) setSetting(db, 'system', DEFAULT_SYSTEM_SETTINGS);
+    if (!getSetting(db, 'ai')) setSetting(db, 'ai', DEFAULT_AI_SETTINGS);
     setSetting(db, 'seeded', true);
   });
 }

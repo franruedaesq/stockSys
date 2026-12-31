@@ -27,7 +27,7 @@ export function computeSessionSummary(db, session) {
   if (!session) return null;
 
   const orders = db.prepare(`
-    SELECT id, total, payment_method, payment_breakdown_json, status
+    SELECT id, total, discount, promo_discount, manual_discount, payment_method, payment_breakdown_json, status
     FROM orders WHERE session_id = ?
   `).all(session.id);
 
@@ -47,6 +47,8 @@ export function computeSessionSummary(db, session) {
   let totalSales = 0;
   let validOrdersCount = 0;
   let cancelledCount = 0;
+  let promoDiscountTotal = 0;
+  let manualDiscountTotal = 0;
 
   for (const o of orders) {
     if (o.status === 'cancelled') {
@@ -55,6 +57,8 @@ export function computeSessionSummary(db, session) {
     }
     validOrdersCount += 1;
     totalSales += o.total;
+    promoDiscountTotal += Number(o.promo_discount) || 0;
+    manualDiscountTotal += Number(o.manual_discount) || 0;
     try {
       const bd = JSON.parse(o.payment_breakdown_json || '{}');
       for (const [m, amt] of Object.entries(bd)) {
@@ -86,6 +90,8 @@ export function computeSessionSummary(db, session) {
     totalSales,
     validOrdersCount,
     cancelledCount,
+    promoDiscountTotal,
+    manualDiscountTotal,
     totalExpenses,
     expectedCash,
     countedCash: session.counted_cash,
@@ -112,6 +118,8 @@ function maskForBlindClose(db, user, summary) {
     ...summary,
     salesByMethod: null,
     totalSales: null,
+    promoDiscountTotal: null,
+    manualDiscountTotal: null,
     expectedCash: null,
     difference: null,
     blindMode: true

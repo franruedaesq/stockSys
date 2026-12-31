@@ -143,6 +143,18 @@ export const GUIDE_MODULES = [
           {
             title: 'Productos sin control de stock (Bebidas)',
             desc: 'Al marcar "Controla stock = OFF" en Catálogo, se venden libremente y suman a Caja sin descontar freezer.'
+          },
+          {
+            title: 'Promos inteligentes automáticas',
+            desc: 'Si configuraste packs (ej. 6 y 12 comunes aparte de especiales) o promos por medio de pago en Catálogo → Promos, se aplican solas en vivo sin botones extra.'
+          },
+          {
+            title: 'Descuento manual / Cupón (+ Descuento)',
+            desc: 'Botón plegable junto a "+ Cliente / Nota" (Dueño o empleado autorizado). Chips rápidos 10%, 15%, 20% o monto en % / $ más motivo (ej. "Cupón IG"), impreso en el ticket y separado de promos.'
+          },
+          {
+            title: 'Salidas sin venta ($0)',
+            desc: 'Botón compacto rojo "Salida sin venta" cuando hay productos en el carrito (requiere permiso). Descuenta stock con motivo (Cortesía, Rota de fábrica, Quemada, Consumo interno) sin sumar a Caja, y permite imprimir ticket $0 y/o comanda de horno.'
           }
         ],
         tips: [
@@ -187,6 +199,10 @@ export const GUIDE_MODULES = [
           {
             title: 'Acciones rápidas por fila',
             desc: 'Íconos compactos: + (sumar/remito de ese gusto), − (merma por rotura/quemada) y ✎ (ajuste puntual).'
+          },
+          {
+            title: 'Salidas sin venta multi-producto',
+            desc: 'Reemplaza a "Merma": podés cargar varias variedades de una sola vez con teclado rápido (ej. "2 cri", "1 po" + Enter) o selector y elegir motivo en 1 click (Rota de fábrica, Quemada, Regalo / Cortesía, Consumo interno).'
           }
         ],
         tips: [
@@ -425,8 +441,8 @@ export const GUIDE_MODULES = [
             desc: 'Definí la mezcla fija de una caja surtida (ej. 12 Criolla + 12 Salteña + 12 Pollo + 12 Humita) para agilizar ingresos.'
           },
           {
-            title: 'Promos opcionales',
-            desc: 'Creá reglas por docena o media docena (% desc., $ menos c/u o total fijo) y activalas o desactivalas con un switch.'
+            title: 'Promos inteligentes (packs, Llevando X + Y, días y medio de pago)',
+            desc: 'Armá packs por grupo de productos (ej. Empanadas Comunes 6 u. / 12 u. aparte de Especiales), combos automáticos "Llevando X + Y" (ej. 6 Comunes + 1 Coca-Cola = $14.000 o 1 Pizza + 2 Comunes = 15% OFF), descuentos directos (% o $ menos c/u) y promos por medio de pago. Incluye un Ejemplo en vivo para verificar el cobro antes de guardar.'
           },
           {
             title: 'Exportar / Importar Catálogo (JSON)',
@@ -467,6 +483,10 @@ export const GUIDE_MODULES = [
           {
             title: 'Exportación CSV lista para Excel',
             desc: 'Descargá Stock CSV y Ventas CSV con codificación UTF-8 (acentos correctos) y separador punto y coma (;).'
+          },
+          {
+            title: 'Desglose de descuentos y salidas sin venta',
+            desc: 'Separa descuentos por promos automáticas de descuentos manuales/cupones, y muestra el detalle de salidas sin venta por motivo (Rota de fábrica, Quemada, Regalo / Cortesía, Consumo interno) sin distorsionar el ticket promedio ni la rendición.'
           }
         ],
         tips: [
@@ -691,7 +711,7 @@ export const GUIDE_MODULES = [
           },
           {
             title: 'Permisos por empleado',
-            desc: 'Por cada usuario podés habilitar: cargar stock/mermas, anular pedidos y configurar el Mostrador.'
+            desc: 'Por cada usuario podés habilitar: cargar stock, anular pedidos/corregir pagos, configurar el Mostrador y aplicar descuentos manuales y salidas sin venta (apagado por defecto para empleados).'
           }
         ],
         tips: [
@@ -714,7 +734,7 @@ export const GUIDE_MODULES = [
         options: [
           {
             title: 'Múltiples cuentas de cobro · Modo gratis ($0)',
-            desc: 'Cargá 2 o más cuentas con Alias, CBU/CVU, tope mensual opcional y QR estático. Imprime los datos y el QR en el ticket POS80-CX.'
+            desc: 'Cargá 2 o más cuentas con Alias, CBU/CVU, tope mensual opcional y QR estático (solo para QRs comerciales como Mercado Pago, Getnet o Nave; dejalo vacío para Alias/CBU).'
           },
           {
             title: 'Lector de código de barras USB',
@@ -737,12 +757,56 @@ export const GUIDE_MODULES = [
             desc: 'Libreta con "Lo de siempre" y sellos locales, deuda pendiente por proveedor en Stock y combos armables descontando stock real.'
           },
           {
-            title: 'Próximamente — Fase Pro',
-            desc: 'Estructura local preparada para Facturación ARCA (Factura C) y Mercado Pago QR Dinámico (desactivados hasta conectar credenciales).'
+            title: 'Lectura inteligente con IA (API Key propia · OFF por defecto)',
+            desc: '100% opcional con OpenAI (gpt-5.4-mini y otros modelos) o Google Gemini (gemini-2.5-flash). Cuando está activa suma 5 puntos de entrada con vista previa editable: foto de remito (con doble verificación en 2 pasadas), foto de conteo de freezer, foto de lista de precios/carta, foto de ticket de gasto y pegar pedido de WhatsApp. Tu API Key nunca se muestra completa ni se guarda en logs.'
           }
         ],
         tips: [
           'Mientras cada módulo esté apagado, no muestra ningún botón, columna ni campo extra en el Mostrador.'
+        ]
+      },
+      {
+        id: 'config-qr-payments',
+        screenId: 'settings',
+        settingsTab: 'modules',
+        screenLabel: 'Config → Funciones → Múltiples cuentas de cobro',
+        title: 'Configurar cuentas bancarias y QR en el ticket',
+        summary: 'Diferenciá cuándo dejar el QR vacío (transferencia común por Alias/CBU, 0% comisión) y cómo copiar el texto crudo de un QR comercial interoperable (Mercado Pago, Getnet de Santander, Nave de Galicia, MODO Comercios, Ualá Bis, etc.) para imprimirlo en el ticket.',
+        screenshots: [
+          {
+            src: '/guide/config-modules.jpg',
+            caption: 'Activá Múltiples cuentas de cobro en Config → Funciones y pegá el texto del QR en la cuenta.'
+          }
+        ],
+        options: [
+          {
+            title: '¿Cuándo hace falta QR y cuándo no?',
+            desc: 'Para transferencias comunes (0% comisión) dejá Texto QR estático vacío y el ticket imprime Alias + CBU + monto en grande. Para imprimir QR necesitás un QR comercial (Mercado Pago, Getnet/Santander, Nave/Galicia, MODO Comercios, Ualá Bis); no funciona meter un CBU suelto en un QR casero.'
+          },
+          {
+            title: 'Paso 1 — Obtené la imagen del QR estático',
+            desc: 'Descargá o sacá captura del QR de tu app de cobros (Mercado Pago → Tu QR, Getnet → Mi código QR, Nave → Código QR).'
+          },
+          {
+            title: 'Paso 2 — Sacá el texto crudo en Android',
+            desc: 'Usá Binary Eye (gratis, sin publicidad y de código abierto) u OpenQR. Escaneá el QR o abrí la captura desde la galería y copiá el texto crudo que muestra (suele empezar con 000201... o un link de Mercado Pago), sin abrir el navegador.'
+          },
+          {
+            title: 'Paso 2 (alternativa) — Sacá el texto crudo en iPhone',
+            desc: 'Usá OpenQR o QRbot (gratuitas en App Store, muestran el texto crudo con botón Copiar), o sin instalar apps desde Atajos de Apple (Escanear código QR → Copiar al portapapeles).'
+          },
+          {
+            title: 'Paso 3 — Pegalo en StockSys',
+            desc: 'Andá a Config → Funciones → Múltiples cuentas de cobro (o Paso 4 del Asistente), editá la cuenta (✏️), pegá el texto en Texto QR estático y guardá.'
+          },
+          {
+            title: 'Paso 4 — Probalo antes de cobrar',
+            desc: 'Hacé una venta de prueba en Transf. / QR, abrí la vista previa del ticket y escaneá la pantalla con Mercado Pago o la app del banco. Si aparece tu comercio y pide ingresar el monto, quedó perfecto.'
+          }
+        ],
+        tips: [
+          'El QR se imprime solo en el Ticket Cliente cuando el medio de pago es Transf. / QR (o Mixto con transferencia).',
+          'Si el QR se ve en la vista previa en pantalla pero no sale en el papel de la POS80-CX, cambiá el modo a Driver Windows (silencioso) en Config → Impresora.'
         ]
       },
       {
@@ -769,7 +833,7 @@ export const GUIDE_MODULES = [
           },
           {
             title: 'Auto-actualización (Windows .exe)',
-            desc: 'Al haber internet, StockSys descarga nuevas versiones de GitHub Releases en segundo plano y las aplica al reabrir.'
+            desc: 'Al haber internet, StockSys descarga nuevas versiones de GitHub Releases en segundo plano y te muestra el botón para instalar. Si Windows muestra el aviso azul ("Windows protegió su PC"), tocá Más información → Ejecutar de todas formas → Siguiente → Instalar.'
           },
           {
             title: 'Limpiar pruebas (Día 0)',

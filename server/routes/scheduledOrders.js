@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { getSetting, roundQty, runInTransaction } from '../db/database.js';
+import { calculatePromos } from '../lib/promoEngine.js';
 import { requireAuth } from '../middleware/auth.js';
 
 function mapScheduled(r) {
@@ -58,16 +59,17 @@ export function createScheduledOrdersRouter(db) {
     }
 
     const resolvedItems = [];
-    let total = 0;
+    let subtotal = 0;
     for (const it of items) {
-      const p = db.prepare('SELECT id, code, name, price, unit_type FROM products WHERE id = ? AND active = 1').get(Number(it.productId));
+      const p = db.prepare('SELECT id, category_id, code, name, price, unit_type FROM products WHERE id = ? AND active = 1').get(Number(it.productId));
       if (!p) continue;
       const qty = p.unit_type === 'kg' ? roundQty(it.qty) : Math.floor(Number(it.qty));
       if (!Number.isFinite(qty) || qty <= 0) continue;
       const sub = Math.round(p.price * qty);
-      total += sub;
+      subtotal += sub;
       resolvedItems.push({
         productId: p.id,
+        categoryId: p.category_id,
         productCode: p.code,
         productName: p.name,
         unitPrice: p.price,
@@ -83,6 +85,10 @@ export function createScheduledOrdersRouter(db) {
     const cleanCooking = cooking === 'Crudas' ? 'Crudas' : 'Horneadas';
     const cleanPayStatus = paymentStatus === 'paid' ? 'paid' : 'pending';
     const cleanPayMethod = ['Efectivo', 'Transferencia / QR', 'Tarjeta'].includes(paymentMethod) ? paymentMethod : 'Efectivo';
+
+    const activeRules = db.prepare('SELECT * FROM promo_rules WHERE active = 1 ORDER BY id ASC').all();
+    const promoEval = calculatePromos({ items: resolvedItems, rules: activeRules, paymentMethod: cleanPayMethod });
+    const total = Math.max(0, subtotal - promoEval.promoDiscount);
 
     const result = db.prepare(`
       INSERT INTO scheduled_orders (
@@ -151,13 +157,28 @@ export function createScheduledOrdersRouter(db) {
         throw Object.assign(new Error('No se encontraron los productos del encargo.'), { status: 400 });
       }
 
+      const activeRules = db.prepare('SELECT * FROM promo_rules WHERE active = 1 ORDER BY id ASC').all();
+      const promoEval = calculatePromos({
+        items: resolved.map((r) => ({
+          productId: r.prod.id,
+          categoryId: r.prod.category_id,
+          qty: r.qty,
+          unitPrice: r.unitPrice,
+          subtotal: r.subtotal
+        })),
+        rules: activeRules,
+        paymentMethod: payMethod
+      });
+      const promoDiscount = Math.min(subtotal, promoEval.promoDiscount);
+      const total = Math.max(0, subtotal - promoDiscount);
+
       const orderNote = [sch.note, `Encargo ${sch.pickup_time}`].filter(Boolean).join(' · ');
       const ordRes = db.prepare(`
         INSERT INTO orders (
           order_number, session_id, user_id, status, cooking, customer_name, note,
-          subtotal, discount, total, payment_method, payment_breakdown_json,
+          subtotal, discount, promo_discount, promo_label, total, payment_method, payment_breakdown_json,
           cash_paid, change_amount
-        ) VALUES (?, ?, ?, 'in_oven', ?, ?, ?, ?, 0, ?, ?, ?, 0, 0)
+        ) VALUES (?, ?, ?, 'in_oven', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
       `).run(
         orderNumber,
         openSession ? openSession.id : null,
@@ -166,9 +187,12 @@ export function createScheduledOrdersRouter(db) {
         sch.customer_name || '',
         orderNote,
         subtotal,
-        subtotal,
+        promoDiscount,
+        promoDiscount,
+        promoEval.promoLabel || '',
+        total,
         payMethod,
-        JSON.stringify({ [payMethod]: subtotal })
+        JSON.stringify({ [payMethod]: total })
       );
       const orderId = Number(ordRes.lastInsertRowid);
 

@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ChevronDown, DollarSign, Download, Edit2, Package, Plus, Search, Star, Trash2, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, DollarSign, Download, Edit2, Package, Plus, Search, Sparkles, Star, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { fmtMoney } from '../lib/format.js';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal, InfoTip, Switch } from '../components/ui.jsx';
 import CombosCatalogTab from '../components/CombosCatalogTab.jsx';
+import PromoEditorModal from '../components/PromoEditorModal.jsx';
+import PriceListAiModal from '../components/PriceListAiModal.jsx';
 
 const COLOR_PRESETS = [
   { label: 'Rojo', color_hex: '#DC2626', bg_hex: '#FEF2F2', border_hex: '#FECACA' },
@@ -24,6 +26,7 @@ export default function CatalogPage() {
   const showUnitTypeField = Boolean(posCfg.enableDecimalQty);
   const combosEnabled = Boolean(posCfg.enableCombos);
   const consignmentEnabled = posCfg.consignmentMode !== false;
+  const aiEnabled = Boolean(settings?.ai?.enabled);
   const { showToast } = useToast();
   const [tab, setTab] = useState('products');
   const [products, setProducts] = useState([]);
@@ -50,7 +53,8 @@ export default function CatalogPage() {
   const [catColorIdx, setCatColorIdx] = useState(6);
   const [editCat, setEditCat] = useState(null);
 
-  const [promoForm, setPromoForm] = useState({ name: '', categoryId: '', minQty: '12', discountType: 'percent', discountValue: '10' });
+  const [promoModal, setPromoModal] = useState(null);
+  const [priceListAiOpen, setPriceListAiOpen] = useState(false);
 
   const [tplModal, setTplModal] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -382,28 +386,6 @@ export default function CatalogPage() {
     }
   }
 
-  async function createPromo(e) {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/promos', {
-        method: 'POST',
-        body: {
-          name: promoForm.name,
-          categoryId: promoForm.categoryId ? Number(promoForm.categoryId) : null,
-          minQty: Number(promoForm.minQty) || 12,
-          discountType: promoForm.discountType,
-          discountValue: Number(promoForm.discountValue) || 0,
-          active: false
-        }
-      });
-      setPromoForm({ name: '', categoryId: '', minQty: '12', discountType: 'percent', discountValue: '10' });
-      showToast('Promo creada (inactiva)', { type: 'success' });
-      await load();
-    } catch (err) {
-      showToast(err.message, { type: 'error' });
-    }
-  }
-
   async function togglePromo(pr) {
     try {
       await apiFetch(`/api/promos/${pr.id}`, { method: 'PATCH', body: { active: !pr.active } });
@@ -421,6 +403,11 @@ export default function CatalogPage() {
       showToast(err.message, { type: 'error' });
     }
   }
+
+  const activePackPromosCount = useMemo(
+    () => promos.filter((pr) => pr.active && (pr.promoKind === 'pack' || pr.discountType === 'fixed_total' || pr.discountType === 'pack_tiers')).length,
+    [promos]
+  );
 
   function openNewTemplate() {
     const first = products.find((p) => p.active);
@@ -526,6 +513,15 @@ export default function CatalogPage() {
               </div>
             )}
           </div>
+          {aiEnabled && (
+            <button
+              type="button"
+              onClick={() => setPriceListAiOpen(true)}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#F3D7CA] bg-[#FFF7F2] hover:border-[#D95D39] text-[#B84323] font-medium cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> Leer carta (IA)
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -539,10 +535,10 @@ export default function CatalogPage() {
           </button>
           <button
             type="button"
-            onClick={tab === 'boxes' ? openNewTemplate : openNewProduct}
+            onClick={tab === 'boxes' ? openNewTemplate : tab === 'promos' ? () => setPromoModal({ mode: 'create', promo: null }) : openNewProduct}
             className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-medium cursor-pointer"
           >
-            <Plus className="w-3.5 h-3.5" /> {tab === 'boxes' ? 'Caja surtida' : 'Producto'}
+            <Plus className="w-3.5 h-3.5" /> {tab === 'boxes' ? 'Caja surtida' : tab === 'promos' ? 'Nueva promo' : 'Producto'}
           </button>
         </div>
       </div>
@@ -744,49 +740,98 @@ export default function CatalogPage() {
 
       {tab === 'promos' && (
         <div className="space-y-3">
-          <form onSubmit={createPromo} className="bg-white border border-[#E4DDD3] rounded-2xl p-3.5 shadow-xs grid grid-cols-1 sm:grid-cols-6 gap-2 text-xs items-end">
-            <div className="sm:col-span-2">
-              <label className="font-medium text-[#57534E] block mb-1">Nombre</label>
-              <input type="text" required placeholder="Ej: Media docena" value={promoForm.name} onChange={(e) => setPromoForm((p) => ({ ...p, name: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
-            </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Mín. u.</label>
-              <input type="number" min="2" value={promoForm.minQty} onChange={(e) => setPromoForm((p) => ({ ...p, minQty: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
-            </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Tipo</label>
-              <select value={promoForm.discountType} onChange={(e) => setPromoForm((p) => ({ ...p, discountType: e.target.value }))} className="w-full px-2 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5]">
-                <option value="percent">% Desc.</option>
-                <option value="per_unit">$ menos c/u</option>
-                <option value="fixed_total">$ total pack</option>
-              </select>
-            </div>
-            <div>
-              <label className="font-medium text-[#57534E] block mb-1">Valor</label>
-              <input type="number" min="0" value={promoForm.discountValue} onChange={(e) => setPromoForm((p) => ({ ...p, discountValue: e.target.value }))} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD3]" />
-            </div>
-            <button type="submit" className="py-1.5 px-3 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Agregar</button>
-          </form>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <p className="text-[#78716C]">
+              Packs por cantidad (ej. 6 y 12 comunes aparte de especiales), combos automáticos "Llevando X + Y", descuentos directos y por medio de pago.
+            </p>
+            <button
+              type="button"
+              onClick={() => setPromoModal({ mode: 'create', promo: null })}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Nueva promo
+            </button>
+          </div>
 
           <div className="bg-white border border-[#E4DDD3] rounded-2xl divide-y divide-[#F0EBE3] text-xs">
             {promos.length === 0 ? (
-              <div className="py-8 text-center text-[#A8A29E]">Sin promos</div>
-            ) : promos.map((pr) => (
-              <div key={pr.id} className="p-3 flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-medium text-[#1C1917]">{pr.name}</div>
-                  <div className="text-[#78716C]">
-                    Desde {pr.minQty} u. · {pr.discountType === 'percent' ? `${pr.discountValue}%` : pr.discountType === 'per_unit' ? `−${fmtMoney(pr.discountValue)} c/u` : fmtMoney(pr.discountValue)}
+              <div className="py-8 text-center text-[#A8A29E]">Sin promos configuradas</div>
+            ) : promos.map((pr) => {
+              const dayLabels = ['L', 'M', 'X', 'J', 'V', 'S', 'D'];
+              const daysTxt = pr.daysOfWeek?.length > 0 ? pr.daysOfWeek.map((d) => dayLabels[d - 1]).join('·') : '';
+              const payTxt = pr.paymentMethod ? `Solo ${pr.paymentMethod === 'Transferencia / QR' ? 'Transf.' : pr.paymentMethod}` : '';
+              const scopeTxt = pr.promoKind === 'payment'
+                ? 'Sobre el total'
+                : pr.promoKind === 'bundle'
+                  ? ''
+                  : pr.productIds?.length > 0
+                    ? `${pr.productIds.length} productos`
+                    : pr.categoryId
+                      ? pr.categoryName
+                      : 'Todos los productos';
+              const detailTxt = pr.promoKind === 'pack' && pr.tiers?.length > 0
+                ? pr.tiers.map((t) => `Cada ${t.qty} u. = ${fmtMoney(t.price)}`).join(' · ')
+                : pr.promoKind === 'bundle' && pr.bundleItems?.length >= 2
+                  ? `${pr.bundleItems.map((s) => `${s.qty} ${s.label || 'ítems'}`).join(' + ')} → ${
+                    pr.discountType === 'fixed_total'
+                      ? fmtMoney(pr.discountValue)
+                      : pr.discountType === 'fixed_discount'
+                        ? `−${fmtMoney(pr.discountValue)}`
+                        : `${pr.discountValue}% OFF`
+                  }`
+                  : pr.discountType === 'percent'
+                    ? `${pr.discountValue}% OFF${pr.promoKind !== 'payment' && pr.minQty > 1 ? ` desde ${pr.minQty} u.` : ''}`
+                    : pr.promoKind === 'payment'
+                      ? `−${fmtMoney(pr.discountValue)} OFF`
+                      : pr.discountType === 'per_unit'
+                        ? `−${fmtMoney(pr.discountValue)} c/u${pr.minQty > 1 ? ` desde ${pr.minQty} u.` : ''}`
+                        : `${fmtMoney(pr.discountValue)} (${pr.minQty} u.)`;
+              const badgeCls = pr.promoKind === 'pack'
+                ? 'bg-[#DCFCE7] text-[#15803D]'
+                : pr.promoKind === 'bundle'
+                  ? 'bg-[#FFF3EC] text-[#B84323]'
+                  : pr.promoKind === 'payment'
+                    ? 'bg-[#E0F2FE] text-[#0369A1]'
+                    : 'bg-[#F5F2EC] text-[#57534E]';
+              const badgeLabel = pr.promoKind === 'pack'
+                ? 'Pack'
+                : pr.promoKind === 'bundle'
+                  ? 'Llevando X+Y'
+                  : pr.promoKind === 'payment'
+                    ? 'Pago'
+                    : 'Descuento';
+              return (
+                <div key={pr.id} className="p-3.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-semibold text-sm text-[#1C1917]">{pr.name}</span>
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${badgeCls}`}>
+                        {badgeLabel}
+                      </span>
+                      {daysTxt && <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] text-[10px] font-medium">{daysTxt}</span>}
+                      {payTxt && <span className="px-1.5 py-0.5 rounded bg-[#EDE9FE] text-[#6D28D9] text-[10px] font-medium">{payTxt}</span>}
+                    </div>
+                    <div className="text-[#78716C]">
+                      {detailTxt}{scopeTxt ? <> · <span className="text-[#57534E]">{scopeTxt}</span></> : null}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPromoModal({ mode: 'edit', promo: pr })}
+                      title="Editar promo"
+                      className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:border-[#292524] inline-flex items-center justify-center text-[#57534E] cursor-pointer"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                    <Switch checked={pr.active} onChange={() => togglePromo(pr)} label={`Activar ${pr.name}`} />
+                    <button type="button" onClick={() => deletePromo(pr.id)} className="text-[#A8A29E] hover:text-[#B91C1C] p-1 cursor-pointer">
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
-                <div className="flex items-center gap-2.5">
-                  <Switch checked={pr.active} onChange={() => togglePromo(pr)} label={`Activar ${pr.name}`} />
-                  <button type="button" onClick={() => deletePromo(pr.id)} className="text-[#A8A29E] hover:text-[#B91C1C] p-1 cursor-pointer">
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -1046,6 +1091,11 @@ export default function CatalogPage() {
       {/* Bulk Price / Cost Modal */}
       <Modal open={bulkOpen} onClose={() => setBulkOpen(false)} title={consignmentEnabled ? 'Actualizar precios o costos' : 'Actualizar precios'}>
         <div className="space-y-3 text-xs">
+          {bulkForm.targetField === 'price' && activePackPromosCount > 0 && (
+            <div className="p-2.5 rounded-xl bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E]">
+              Recordatorio: tenés <strong>{activePackPromosCount}</strong> {activePackPromosCount === 1 ? 'promo de pack activa' : 'promos de pack activas'} con precio fijo. Revisalas en <strong>Catálogo → Promos</strong> después de actualizar precios.
+            </div>
+          )}
           {consignmentEnabled && (
             <div className="grid grid-cols-2 gap-1 bg-[#F5F2EC] p-0.5 rounded-xl">
               <button
@@ -1142,6 +1192,26 @@ export default function CatalogPage() {
           </div>
         )}
       </Modal>
+
+      {/* Smart Promo Editor Modal */}
+      <PromoEditorModal
+        open={Boolean(promoModal)}
+        onClose={() => setPromoModal(null)}
+        initialPromo={promoModal?.promo || null}
+        products={products}
+        categories={categories}
+        onSaved={load}
+      />
+
+      {/* AI Price List Modal (only mounted/triggered when AI is enabled) */}
+      {aiEnabled && (
+        <PriceListAiModal
+          open={priceListAiOpen}
+          onClose={() => setPriceListAiOpen(false)}
+          categories={categories}
+          onApplied={load}
+        />
+      )}
     </div>
   );
 }

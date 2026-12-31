@@ -326,7 +326,7 @@ export function buildKitchenTicket(order, printerConfig = {}, shopConfig = {}) {
   }
   b.bold(true);
   b.size(2, 2);
-  b.line(`PEDIDO #${order.order_number}`);
+  b.line(order.is_outflow ? 'SALIDA SIN VENTA' : `PEDIDO #${order.order_number}`);
   b.size(1, 1);
   b.line(`HORNO · ${String(order.cooking || 'Horneadas').toUpperCase()}`);
   b.bold(false);
@@ -420,7 +420,10 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
     b.bold(true).line('NO VÁLIDO COMO FACTURA').bold(false);
   }
   if (opts.showOrderNumber) {
-    b.bold(true).line(`Pedido #${order.order_number} · ${formatDateTime(order.created_at)}`).bold(false);
+    const headerTitle = order.is_outflow
+      ? `SALIDA SIN VENTA · ${formatDateTime(order.created_at)}`
+      : `Pedido #${order.order_number} · ${formatDateTime(order.created_at)}`;
+    b.bold(true).line(headerTitle).bold(false);
   }
   if (order.customer_name) {
     b.line(`Cliente: ${order.customer_name}`);
@@ -451,9 +454,25 @@ export function buildCustomerTicket(order, shopConfig = {}, printerConfig = {}) 
   }
 
   b.divider('-');
-  if (order.discount && order.discount > 0) {
+  const promoDisc = Number(order.promo_discount) || 0;
+  const manualDisc = Number(order.manual_discount) || 0;
+  const totalDisc = Number(order.discount) || 0;
+  if (totalDisc > 0 || promoDisc > 0 || manualDisc > 0) {
     b.line(padTwoCols('Subtotal:', money(order.subtotal), columns));
-    b.line(padTwoCols('Descuento / Promo:', `-${money(order.discount)}`, columns));
+    if (promoDisc > 0) {
+      const pLbl = order.promo_label ? `Promo (${order.promo_label}):` : 'Promo:';
+      b.line(padTwoCols(pLbl, `-${money(promoDisc)}`, columns));
+    }
+    if (manualDisc > 0) {
+      const mReason = order.manual_discount_reason || order.outflow_reason || '';
+      const mLbl = order.is_outflow
+        ? `Descuento 100%${mReason ? ` (${mReason})` : ''}:`
+        : `Descuento${mReason ? ` (${mReason})` : ''}:`;
+      b.line(padTwoCols(mLbl, `-${money(manualDisc)}`, columns));
+    }
+    if (promoDisc === 0 && manualDisc === 0 && totalDisc > 0) {
+      b.line(padTwoCols('Descuento / Promo:', `-${money(totalDisc)}`, columns));
+    }
   }
   if (order.channel_name && order.channel_name !== 'Mostrador') {
     b.line(padTwoCols('Canal:', String(order.channel_name), columns));
@@ -630,7 +649,7 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
     bodyHtml = `
       <div class="center bold border-b">
         ${kOpts.showShopName && shopConfig.name ? `<div>${escapeHtml(String(shopConfig.name).toUpperCase())}</div>` : ''}
-        <div class="xl">PEDIDO #${escapeHtml(order.order_number)}</div>
+        <div class="xl">${order.is_outflow ? 'SALIDA SIN VENTA' : `PEDIDO #${escapeHtml(order.order_number)}`}</div>
         <div>HORNO · ${escapeHtml(String(order.cooking || 'Horneadas').toUpperCase())}</div>
         ${kOpts.showTime !== false ? `<div class="normal">Fecha: ${escapeHtml(formatDateTime(order.created_at))}</div>` : ''}
         ${kOpts.showCustomer !== false && order.customer_name ? `<div>CLIENTE: ${escapeHtml(String(order.customer_name).toUpperCase())}</div>` : ''}
@@ -657,7 +676,7 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
         ${order.fiscal_invoice?.cae
           ? `<div class="bold">FACTURA ${escapeHtml(order.fiscal_invoice.invoice_type || 'C')} N° ${escapeHtml(String(order.fiscal_invoice.point_of_sale || 1).padStart(4, '0'))}-${escapeHtml(String(order.fiscal_invoice.invoice_number || 0).padStart(8, '0'))}</div>`
           : `<div>COMPROBANTE NO FISCAL</div><div class="bold">NO VÁLIDO COMO FACTURA</div>`}
-        ${cOpts.showOrderNumber !== false ? `<div class="bold">Pedido #${escapeHtml(order.order_number)} · ${escapeHtml(formatDateTime(order.created_at))}</div>` : ''}
+        ${cOpts.showOrderNumber !== false ? `<div class="bold">${order.is_outflow ? 'SALIDA SIN VENTA' : `Pedido #${escapeHtml(order.order_number)}`} · ${escapeHtml(formatDateTime(order.created_at))}</div>` : ''}
         ${order.customer_name ? `<div>Cliente: ${escapeHtml(order.customer_name)}</div>` : ''}
       </div>
       <div class="border-b py">
@@ -672,10 +691,22 @@ export function buildPrintableHtml(order, shopConfig = {}, printerConfig = {}, t
         }).join('')}
       </div>
       <div class="py">
-        ${order.discount > 0 ? `
-          <div class="row"><span>Subtotal</span><span>${escapeHtml(money(order.subtotal))}</span></div>
-          <div class="row"><span>Descuento</span><span>-${escapeHtml(money(order.discount))}</span></div>
-        ` : ''}
+        ${((Number(order.discount) || 0) > 0 || (Number(order.promo_discount) || 0) > 0 || (Number(order.manual_discount) || 0) > 0) ? (() => {
+          const pDisc = Number(order.promo_discount) || 0;
+          const mDisc = Number(order.manual_discount) || 0;
+          const tDisc = Number(order.discount) || 0;
+          const mReason = order.manual_discount_reason || order.outflow_reason || '';
+          const pLabel = order.promo_label ? `Promo (${escapeHtml(order.promo_label)})` : 'Promo';
+          const mLabel = order.is_outflow
+            ? `Descuento 100%${mReason ? ` (${escapeHtml(mReason)})` : ''}`
+            : `Descuento${mReason ? ` (${escapeHtml(mReason)})` : ''}`;
+          return `
+            <div class="row"><span>Subtotal</span><span>${escapeHtml(money(order.subtotal))}</span></div>
+            ${pDisc > 0 ? `<div class="row"><span>${pLabel}</span><span>-${escapeHtml(money(pDisc))}</span></div>` : ''}
+            ${mDisc > 0 ? `<div class="row"><span>${mLabel}</span><span>-${escapeHtml(money(mDisc))}</span></div>` : ''}
+            ${pDisc === 0 && mDisc === 0 && tDisc > 0 ? `<div class="row"><span>Descuento</span><span>-${escapeHtml(money(tDisc))}</span></div>` : ''}
+          `;
+        })() : ''}
         ${order.channel_name && order.channel_name !== 'Mostrador' ? `<div class="row"><span>Canal</span><span>${escapeHtml(order.channel_name)}</span></div>` : ''}
         ${(Number(order.channel_adjustment_amount) || 0) !== 0 ? `
           <div class="row">

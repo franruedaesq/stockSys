@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { getSetting, localTimestamp, roundQty, runInTransaction } from '../db/database.js';
 import { DEFAULT_POS_SETTINGS } from '../db/seed.js';
+import { calculatePromos } from '../lib/promoEngine.js';
 import { requireAuth } from '../middleware/auth.js';
 import { buildCustomerTicket, buildKitchenTicket, buildPrintableHtml } from '../services/escpos.js';
 import { printDocument } from '../services/printer.js';
@@ -14,6 +15,8 @@ function maskOrderForBlindClose(db, user, order) {
     ...order,
     subtotal: null,
     discount: null,
+    promo_discount: null,
+    manual_discount: null,
     total: null,
     cash_paid: null,
     change_amount: null,
@@ -48,34 +51,19 @@ function hydrateOrder(db, row) {
   };
 }
 
-function calculatePromoDiscount(db, resolvedItems) {
-  const rules = db.prepare('SELECT * FROM promo_rules WHERE active = 1 ORDER BY min_qty DESC').all();
-  if (rules.length === 0) return 0;
-
-  let bestDiscount = 0;
-  for (const rule of rules) {
-    const eligible = rule.category_id
-      ? resolvedItems.filter((i) => i.categoryId === rule.category_id)
-      : resolvedItems;
-    const totalQty = eligible.reduce((acc, i) => acc + i.qty, 0);
-    const eligibleSubtotal = eligible.reduce((acc, i) => acc + i.subtotal, 0);
-    if (totalQty < rule.min_qty) continue;
-
-    let discount = 0;
-    if (rule.discount_type === 'percent') {
-      discount = Math.round((eligibleSubtotal * rule.discount_value) / 100);
-    } else if (rule.discount_type === 'per_unit') {
-      const packs = Math.floor(totalQty / rule.min_qty);
-      discount = packs * rule.min_qty * rule.discount_value;
-    } else if (rule.discount_type === 'fixed_total') {
-      const packs = Math.floor(totalQty / rule.min_qty);
-      const avgUnit = eligibleSubtotal / totalQty;
-      const regularPack = avgUnit * rule.min_qty;
-      discount = Math.max(0, Math.round(packs * (regularPack - rule.discount_value)));
-    }
-    if (discount > bestDiscount) bestDiscount = discount;
+function evaluateOrderPromos(db, resolvedItems, paymentMethod, now = new Date()) {
+  const rules = db.prepare('SELECT * FROM promo_rules WHERE active = 1 ORDER BY id ASC').all();
+  if (rules.length === 0) {
+    return { promoDiscount: 0, promoLabel: '', appliedPromos: [] };
   }
-  return bestDiscount;
+  const items = resolvedItems.map((i) => ({
+    productId: i.product.id,
+    categoryId: i.categoryId,
+    qty: i.qty,
+    unitPrice: i.unitPrice,
+    subtotal: i.subtotal
+  }));
+  return calculatePromos({ items, rules, paymentMethod, now });
 }
 
 export function createOrdersRouter(db, runtime = {}) {
@@ -131,7 +119,11 @@ export function createOrdersRouter(db, runtime = {}) {
       paymentAccountId = null,
       channelId = null,
       cashPaid = 0,
+      comboDiscount = 0,
       discountManual = 0,
+      manualDiscountType = '',
+      manualDiscountValue = 0,
+      manualDiscountReason = '',
       skipPrint = false
     } = req.body || {};
 
@@ -145,6 +137,14 @@ export function createOrdersRouter(db, runtime = {}) {
       return res.status(400).json({ error: 'Medio de pago inválido.' });
     }
 
+    const wantsManualDiscount = (
+      (manualDiscountType === 'percent' || manualDiscountType === 'fixed') && Number(manualDiscountValue) > 0
+    ) || Number(discountManual) > 0;
+
+    if (wantsManualDiscount && req.user.role !== 'owner' && !req.user.canApplyDiscounts) {
+      return res.status(403).json({ error: 'No tenés permiso para aplicar descuentos manuales.' });
+    }
+
     const order = runInTransaction(db, () => {
       const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'open' ORDER BY id DESC LIMIT 1").get();
       const posSettings = getSetting(db, 'pos', {});
@@ -153,6 +153,7 @@ export function createOrdersRouter(db, runtime = {}) {
       const enableSalesChannels = Boolean(posSettings.enableSalesChannels);
       const enableMultiAccounts = Boolean(posSettings.enableMultiAccounts);
       const enableCustomers = Boolean(posSettings.enableCustomers);
+      const enableCombos = Boolean(posSettings.enableCombos);
 
       let resolvedCustomerId = null;
       let finalCustomerName = String(customerName || '').trim();
@@ -203,8 +204,37 @@ export function createOrdersRouter(db, runtime = {}) {
       }
 
       const subtotal = resolvedItems.reduce((acc, i) => acc + i.subtotal, 0);
-      const promoDiscount = calculatePromoDiscount(db, resolvedItems);
-      const manualDisc = Math.max(0, Math.round(Number(discountManual) || 0));
+      const nowDate = typeof runtime.now === 'function' ? runtime.now() : new Date();
+      const promoEval = evaluateOrderPromos(db, resolvedItems, paymentMethod, nowDate);
+      const comboDisc = enableCombos ? Math.max(0, Math.round(Number(comboDiscount) || 0)) : 0;
+      const promoDiscount = Math.min(subtotal, promoEval.promoDiscount + comboDisc);
+      const promoLabel = [promoEval.promoLabel, comboDisc > 0 ? 'Combo' : ''].filter(Boolean).join(' + ');
+
+      const afterPromo = Math.max(0, subtotal - promoDiscount);
+      let manualDisc = 0;
+      let cleanManualType = '';
+      let cleanManualVal = 0;
+      let cleanManualReason = '';
+      if (manualDiscountType === 'percent' && Number(manualDiscountValue) > 0) {
+        const pct = Math.min(100, Math.max(0, Number(manualDiscountValue) || 0));
+        manualDisc = Math.min(afterPromo, Math.round((afterPromo * pct) / 100));
+        cleanManualType = 'percent';
+        cleanManualVal = pct;
+        cleanManualReason = String(manualDiscountReason || '').trim().slice(0, 80);
+      } else if (manualDiscountType === 'fixed' && Number(manualDiscountValue) > 0) {
+        const amt = Math.max(0, Math.round(Number(manualDiscountValue) || 0));
+        manualDisc = Math.min(afterPromo, amt);
+        cleanManualType = 'fixed';
+        cleanManualVal = amt;
+        cleanManualReason = String(manualDiscountReason || '').trim().slice(0, 80);
+      } else if (Number(discountManual) > 0) {
+        const amt = Math.max(0, Math.round(Number(discountManual) || 0));
+        manualDisc = Math.min(afterPromo, amt);
+        cleanManualType = 'fixed';
+        cleanManualVal = amt;
+        cleanManualReason = String(manualDiscountReason || '').trim().slice(0, 80);
+      }
+
       const discount = Math.min(subtotal, promoDiscount + manualDisc);
       const baseAfterDiscount = Math.max(0, subtotal - discount);
 
@@ -290,12 +320,13 @@ export function createOrdersRouter(db, runtime = {}) {
       const orderRes = db.prepare(`
         INSERT INTO orders (
           order_number, session_id, user_id, customer_id, status, cooking, customer_name, note,
-          subtotal, discount, total, payment_method, payment_breakdown_json,
+          subtotal, discount, promo_discount, promo_label, manual_discount, manual_discount_type,
+          manual_discount_value, manual_discount_reason, total, payment_method, payment_breakdown_json,
           payment_account_id, payment_account_name, payment_account_alias, payment_account_cbu,
           payment_account_qr, payment_account_amount,
           channel_id, channel_name, channel_adjustment_percent, channel_adjustment_amount,
           cash_paid, change_amount, delivered_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         orderNumber,
         openSession ? openSession.id : null,
@@ -307,6 +338,12 @@ export function createOrdersRouter(db, runtime = {}) {
         String(note || '').trim(),
         subtotal,
         discount,
+        promoDiscount,
+        promoLabel,
+        manualDisc,
+        cleanManualType,
+        cleanManualVal,
+        cleanManualReason,
         total,
         paymentMethod,
         JSON.stringify(normalizedBreakdown),

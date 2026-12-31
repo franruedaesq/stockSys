@@ -75,7 +75,7 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
           {kOpts.showShopName && shopConfig.name && (
             <div className="text-xs uppercase mb-0.5">{shopConfig.name}</div>
           )}
-          <div className="text-lg leading-tight">PEDIDO #{order.order_number}</div>
+          <div className="text-lg leading-tight">{order.is_outflow ? 'SALIDA SIN VENTA' : `PEDIDO #${order.order_number}`}</div>
           <div className="text-xs">HORNO · {String(order.cooking || 'Horneadas').toUpperCase()}</div>
           {kOpts.showTime !== false && (
             <div className="text-xs font-normal mt-0.5">Fecha: {fmtDateTime(order.created_at)}</div>
@@ -137,7 +137,9 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
           </>
         )}
         {cOpts.showOrderNumber !== false && (
-          <div className="font-bold mt-0.5">Pedido #{order.order_number} · {fmtDateTime(order.created_at)}</div>
+          <div className="font-bold mt-0.5">
+            {order.is_outflow ? 'SALIDA SIN VENTA' : `Pedido #${order.order_number}`} · {fmtDateTime(order.created_at)}
+          </div>
         )}
         {order.customer_name && <div>Cliente: {order.customer_name}</div>}
       </div>
@@ -160,18 +162,42 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
       </div>
 
       <div className="pt-2 space-y-0.5">
-        {order.discount > 0 && (
-          <>
-            <div className="flex justify-between">
-              <span>Subtotal</span>
-              <span className="tabular-nums">{fmtMoney(order.subtotal)}</span>
-            </div>
-            <div className="flex justify-between">
-              <span>Descuento</span>
-              <span className="tabular-nums">-{fmtMoney(order.discount)}</span>
-            </div>
-          </>
-        )}
+        {((Number(order.discount) || 0) > 0 || (Number(order.promo_discount) || 0) > 0 || (Number(order.manual_discount) || 0) > 0) && (() => {
+          const pDisc = Number(order.promo_discount) || 0;
+          const mDisc = Number(order.manual_discount) || 0;
+          const tDisc = Number(order.discount) || 0;
+          const mReason = order.manual_discount_reason || order.outflow_reason || '';
+          return (
+            <>
+              <div className="flex justify-between">
+                <span>Subtotal</span>
+                <span className="tabular-nums">{fmtMoney(order.subtotal)}</span>
+              </div>
+              {pDisc > 0 && (
+                <div className="flex justify-between gap-2">
+                  <span className="truncate">{order.promo_label ? `Promo (${order.promo_label})` : 'Promo'}</span>
+                  <span className="tabular-nums shrink-0">-{fmtMoney(pDisc)}</span>
+                </div>
+              )}
+              {mDisc > 0 && (
+                <div className="flex justify-between gap-2">
+                  <span className="truncate">
+                    {order.is_outflow
+                      ? `Descuento 100%${mReason ? ` (${mReason})` : ''}`
+                      : `Descuento${mReason ? ` (${mReason})` : ''}`}
+                  </span>
+                  <span className="tabular-nums shrink-0">-{fmtMoney(mDisc)}</span>
+                </div>
+              )}
+              {pDisc === 0 && mDisc === 0 && tDisc > 0 && (
+                <div className="flex justify-between">
+                  <span>Descuento</span>
+                  <span className="tabular-nums">-{fmtMoney(tDisc)}</span>
+                </div>
+              )}
+            </>
+          );
+        })()}
         {order.channel_name && order.channel_name !== 'Mostrador' && (
           <div className="flex justify-between">
             <span>Canal</span>
@@ -262,15 +288,16 @@ export function ThermalTicketPreview({ order, shopConfig = {}, printerConfig = {
   );
 }
 
-export default function ReceiptPreviewModal({ order, printWarnings = [], shopConfig, printerConfig, onClose, title = 'Pedido confirmado' }) {
+export default function ReceiptPreviewModal({ order, printWarnings = [], shopConfig, printerConfig, onClose, title = 'Pedido confirmado', initialTab = null }) {
   const isBlindOrder = Boolean(order?.blindMode);
-  const [tab, setTab] = useState(isBlindOrder ? 'kitchen' : 'customer');
+  const [tab, setTab] = useState(isBlindOrder ? 'kitchen' : (initialTab === 'kitchen' ? 'kitchen' : 'customer'));
   const [printing, setPrinting] = useState(false);
   const [msg, setMsg] = useState('');
 
   useEffect(() => {
     if (order?.blindMode) setTab('kitchen');
-  }, [order]);
+    else if (initialTab === 'kitchen' || initialTab === 'customer') setTab(initialTab);
+  }, [order, initialTab]);
 
   useEffect(() => {
     if (!order) return;
@@ -297,7 +324,7 @@ export default function ReceiptPreviewModal({ order, printWarnings = [], shopCon
     try {
       const res = await apiFetch('/api/printer/print', {
         method: 'POST',
-        body: { orderId: order.id, type: targetType }
+        body: order.is_outflow ? { outflowOrder: order, type: targetType } : { orderId: order.id, type: targetType }
       });
       const label = targetType === 'customer' ? 'Ticket Cliente' : 'Comanda Horno';
       setMsg(res.result?.sent ? `${label} enviado a la impresora térmica.` : res.result?.message || 'Listo.');

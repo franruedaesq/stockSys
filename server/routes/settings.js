@@ -3,8 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Router } from 'express';
 import { createBackupSnapshot, DEFAULT_DB_PATH, getSchemaVersion, getSetting, localDateString, localTimestamp, runInTransaction, setSetting } from '../db/database.js';
-import { DEFAULT_POS_SETTINGS, DEFAULT_PRINTER_SETTINGS, DEFAULT_SHOP_SETTINGS, DEFAULT_SYSTEM_SETTINGS } from '../db/seed.js';
+import { DEFAULT_AI_SETTINGS, DEFAULT_POS_SETTINGS, DEFAULT_PRINTER_SETTINGS, DEFAULT_SHOP_SETTINGS, DEFAULT_SYSTEM_SETTINGS } from '../db/seed.js';
 import { requireAuth, requireOwner, requirePosConfigAccess, resolveUserFromRequest, verifyPin } from '../middleware/auth.js';
+import { sanitizeAiSettings } from '../services/aiProvider.js';
 import { defaultFiscalProvider } from '../services/fiscalProvider.js';
 import { createMercadoPagoProvider } from '../services/mercadopagoProvider.js';
 import { sanitizeString } from '../services/logger.js';
@@ -27,16 +28,49 @@ export function createSettingsRouter(db, runtime = {}) {
   });
 
   router.get('/settings', auth, (req, res) => {
+    const rawAi = { ...DEFAULT_AI_SETTINGS, ...(getSetting(db, 'ai', {}) || {}) };
     res.json({
       shop: { ...DEFAULT_SHOP_SETTINGS, ...(getSetting(db, 'shop', {}) || {}) },
       pos: { ...DEFAULT_POS_SETTINGS, ...(getSetting(db, 'pos', {}) || {}) },
       printer: { ...DEFAULT_PRINTER_SETTINGS, ...(getSetting(db, 'printer', {}) || {}) },
       system: { ...DEFAULT_SYSTEM_SETTINGS, ...(getSetting(db, 'system', {}) || {}) },
+      ai: sanitizeAiSettings(rawAi),
       proProviders: {
         fiscal: defaultFiscalProvider.getStatus(),
         mercadopago: createMercadoPagoProvider(db).getStatus()
       }
     });
+  });
+
+  router.put('/settings/ai', auth, requireOwner, (req, res) => {
+    const current = { ...DEFAULT_AI_SETTINGS, ...(getSetting(db, 'ai', {}) || {}) };
+    const body = req.body || {};
+    const provider = body.provider === 'gemini' ? 'gemini' : (body.provider === 'openai' ? 'openai' : current.provider);
+    const defaultModel = provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-5.4-mini';
+    const nextModel = body.model !== undefined
+      ? (String(body.model || '').trim() || defaultModel)
+      : (current.model || defaultModel);
+
+    let nextApiKey = current.apiKey || '';
+    if (body.clearApiKey === true) {
+      nextApiKey = '';
+    } else if (body.apiKey !== undefined && String(body.apiKey).trim() !== '') {
+      const candidate = String(body.apiKey).trim();
+      // Never overwrite saved key with a masked placeholder like "••••1234"
+      if (!candidate.startsWith('••••')) {
+        nextApiKey = candidate;
+      }
+    }
+
+    const next = {
+      enabled: body.enabled !== undefined ? Boolean(body.enabled) : Boolean(current.enabled),
+      provider,
+      model: nextModel,
+      apiKey: nextApiKey,
+      doubleVerify: body.doubleVerify !== undefined ? Boolean(body.doubleVerify) : (current.doubleVerify !== false)
+    };
+    setSetting(db, 'ai', next);
+    res.json(sanitizeAiSettings(next));
   });
 
   router.put('/settings/system', auth, requireOwner, (req, res) => {
@@ -296,6 +330,7 @@ export function createSettingsRouter(db, runtime = {}) {
     const activeModules = Object.entries(pos)
       .filter(([k, v]) => k.startsWith('enable') && Boolean(v))
       .map(([k]) => k);
+    const aiSafe = sanitizeAiSettings({ ...DEFAULT_AI_SETTINGS, ...(getSetting(db, 'ai', {}) || {}) });
 
     const recentLogLines = logger ? logger.readRecentLines(250) : [];
 
@@ -334,6 +369,7 @@ export function createSettingsRouter(db, runtime = {}) {
       `Mostrador: teclado=${Boolean(pos.showKeyboardBlock)} | tarjetas=${Boolean(pos.showCardsBlock)} (${pos.cardInputMode}/${pos.cardDensity}) | cocción=${pos.showCookingToggle !== false} | horno=${pos.showOvenPanel !== false}`,
       `Reglas: consignación=${pos.consignmentMode !== false} | stockNegativo=${pos.allowNegativeStock !== false} | arqueoCiego=${Boolean(pos.blindCashClose)} | inteligencia=${Boolean(pos.enableIntelligence)}`,
       `Módulos activos: ${activeModules.length > 0 ? activeModules.join(', ') : '(ninguno)'}`,
+      `Lectura IA: enabled=${aiSafe.enabled} | provider=${aiSafe.provider} | model=${aiSafe.model} | dobleVerif=${aiSafe.doubleVerify} | apiKey=${aiSafe.hasApiKey ? 'configurada' : 'no'}`,
       '',
       `--- ÚLTIMAS LÍNEAS DE LOG (${recentLogLines.length}) ---`,
       ...(recentLogLines.length > 0 ? recentLogLines : ['(Sin eventos registrados todavía)'])

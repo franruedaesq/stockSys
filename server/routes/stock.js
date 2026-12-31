@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import { getSetting, localDateString, localTimestamp, roundQty, runInTransaction } from '../db/database.js';
-import { DEFAULT_SHOP_SETTINGS } from '../db/seed.js';
-import { requireAuth, requireStockAccess } from '../middleware/auth.js';
+import { DEFAULT_POS_SETTINGS, DEFAULT_SHOP_SETTINGS } from '../db/seed.js';
+import { requireAuth, requireDiscountAccess, requireStockAccess } from '../middleware/auth.js';
+import { buildCustomerTicket, buildKitchenTicket, buildPrintableHtml } from '../services/escpos.js';
+import { printDocument } from '../services/printer.js';
 import { buildAiSkillPrompt, extractTextFromPdfBase64, parseRemitoDraft } from '../services/remitoParser.js';
 
 function loadProductsForParser(db) {
@@ -35,10 +37,11 @@ function loadProductsForParser(db) {
   });
 }
 
-export function createStockRouter(db) {
+export function createStockRouter(db, runtime = {}) {
   const router = Router();
   const auth = requireAuth(db);
   const canStock = requireStockAccess;
+  const canDiscount = requireDiscountAccess;
 
   // Stock summary with current-month movements
   router.get('/stock/summary', auth, (req, res) => {
@@ -374,8 +377,8 @@ export function createStockRouter(db) {
     res.json({ days, coverDays, items, whatsappText });
   });
 
-  // Register waste / internal consumption
-  router.post('/stock/waste', auth, canStock, (req, res) => {
+  // Register waste / internal consumption (single item, backward-compatible)
+  router.post('/stock/waste', auth, canStock, canDiscount, (req, res) => {
     const { productId, qty, reason = 'Rotura / Quemada', note = '' } = req.body || {};
     const numQty = Number(qty);
     if (!Number(productId) || !Number.isFinite(numQty) || numQty <= 0) {
@@ -407,6 +410,169 @@ export function createStockRouter(db) {
     });
 
     res.status(201).json({ ok: true, result });
+  });
+
+  // Multi-item Salida sin venta ($0) — deducts stock without adding Cash revenue, average ticket, or consignment sales
+  router.post('/stock/outflow', auth, canDiscount, async (req, res, next) => {
+    try {
+      const {
+        items = [],
+        reason = 'Regalo / Cortesía',
+        note = '',
+        cooking = 'Horneadas',
+        customerName = '',
+        printTicket = false,
+        printKitchen = false,
+        skipPrint = false
+      } = req.body || {};
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ error: 'Agregá al menos un producto para registrar la salida sin venta.' });
+      }
+      const cleanReason = String(reason || '').trim() || 'Regalo / Cortesía';
+      const cleanNote = String(note || '').trim();
+      const cleanCooking = cooking === 'Crudas' ? 'Crudas' : 'Horneadas';
+      const cleanCustomer = String(customerName || '').trim();
+
+      const { results, ticketOrder, totalUnits, regularValue } = runInTransaction(db, () => {
+        const posSettings = { ...DEFAULT_POS_SETTINGS, ...(getSetting(db, 'pos', {}) || {}) };
+        const allowNegativeStock = posSettings.allowNegativeStock !== false;
+        const enableDecimalQty = Boolean(posSettings.enableDecimalQty);
+
+        const outResults = [];
+        const ticketItems = [];
+        let subtotal = 0;
+        let unitsSum = 0;
+
+        for (const entry of items) {
+          const rawQtyNum = Number(entry?.qty);
+          if (!Number(entry?.productId) || !Number.isFinite(rawQtyNum) || rawQtyNum <= 0) {
+            throw Object.assign(new Error('Cantidad inválida en la salida sin venta.'), { status: 400 });
+          }
+          const product = db.prepare('SELECT * FROM products WHERE id = ?').get(Number(entry.productId));
+          if (!product) {
+            throw Object.assign(new Error('Producto no encontrado.'), { status: 404 });
+          }
+          const isKg = enableDecimalQty && product.unit_type === 'kg';
+          if (!isKg && !Number.isInteger(roundQty(rawQtyNum))) {
+            throw Object.assign(new Error(`${product.name} solo admite cantidades enteras.`), { status: 400 });
+          }
+          const qty = isKg ? roundQty(rawQtyNum) : Math.floor(rawQtyNum);
+          if (qty <= 0) {
+            throw Object.assign(new Error('Cantidad inválida en la salida sin venta.'), { status: 400 });
+          }
+          if (product.track_stock && !allowNegativeStock && product.stock < qty) {
+            throw Object.assign(
+              new Error(`Stock insuficiente de ${product.name}. Hay ${roundQty(product.stock)} en freezer.`),
+              { status: 409 }
+            );
+          }
+
+          let stockAfter = roundQty(product.stock);
+          if (product.track_stock) {
+            stockAfter = roundQty(product.stock - qty);
+            db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+              .run(stockAfter, product.id);
+          }
+          db.prepare(`
+            INSERT INTO stock_movements (
+              product_id, user_id, order_id, type, qty_delta, unit_mode, raw_qty, units_per_box_used, reason, note, stock_after
+            ) VALUES (?, ?, NULL, 'waste', ?, 'unit', ?, 1, ?, ?, ?)
+          `).run(product.id, req.user.id, -qty, qty, cleanReason, cleanNote, stockAfter);
+
+          const itemSub = Math.round(product.price * qty);
+          subtotal += itemSub;
+          unitsSum = roundQty(unitsSum + qty);
+          outResults.push({
+            productId: product.id,
+            code: product.code,
+            name: product.name,
+            removed: qty,
+            stockAfter
+          });
+          ticketItems.push({
+            product_id: product.id,
+            product_code: product.code,
+            product_name: product.name,
+            unit_price: product.price,
+            qty,
+            unit_type: product.unit_type === 'kg' ? 'kg' : 'unit',
+            subtotal: itemSub
+          });
+        }
+
+        const virtualOrder = {
+          id: null,
+          order_number: 'S/V',
+          created_at: localTimestamp(),
+          cooking: cleanCooking,
+          customer_name: cleanCustomer,
+          note: [cleanReason, cleanNote].filter(Boolean).join(' · '),
+          subtotal,
+          promo_discount: 0,
+          promo_label: '',
+          manual_discount: subtotal,
+          manual_discount_type: 'percent',
+          manual_discount_value: 100,
+          manual_discount_reason: cleanReason,
+          discount: subtotal,
+          total: 0,
+          payment_method: 'Sin cargo ($0)',
+          payment_breakdown: {},
+          cash_paid: 0,
+          change_amount: 0,
+          is_outflow: true,
+          outflow_reason: cleanReason,
+          items: ticketItems,
+          total_units: unitsSum
+        };
+
+        return { results: outResults, ticketOrder: virtualOrder, totalUnits: unitsSum, regularValue: subtotal };
+      });
+
+      const printResult = { kitchen: null, customer: null, warnings: [] };
+      if (!skipPrint && (printTicket || printKitchen)) {
+        const printerCfg = getSetting(db, 'printer', {});
+        const shopCfg = getSetting(db, 'shop', {});
+        if (printerCfg.mode && printerCfg.mode !== 'preview') {
+          if (printKitchen) {
+            try {
+              const buf = buildKitchenTicket(ticketOrder, printerCfg, shopCfg);
+              const html = buildPrintableHtml(ticketOrder, shopCfg, printerCfg, 'kitchen');
+              printResult.kitchen = await printDocument({ printerConfig: printerCfg, rawBuffer: buf, html, runtime });
+            } catch (err) {
+              printResult.warnings.push(`Comanda horno: ${err.message}`);
+            }
+          }
+          if (printTicket) {
+            try {
+              const buf = buildCustomerTicket(ticketOrder, shopCfg, printerCfg);
+              const html = buildPrintableHtml(ticketOrder, shopCfg, printerCfg, 'customer');
+              printResult.customer = await printDocument({ printerConfig: printerCfg, rawBuffer: buf, html, runtime });
+            } catch (err) {
+              printResult.warnings.push(`Ticket $0: ${err.message}`);
+            }
+          }
+        }
+      }
+
+      runtime.logger?.info('stock', `Salida sin venta (${cleanReason}): ${totalUnits} u. (valor ref. $${regularValue})`, {
+        user: req.user,
+        meta: { reason: cleanReason, totalUnits, regularValue }
+      });
+
+      return res.status(201).json({
+        ok: true,
+        reason: cleanReason,
+        totalUnits,
+        regularValue,
+        results,
+        ticketOrder,
+        printResult
+      });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   // Physical inventory adjustment

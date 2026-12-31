@@ -54,7 +54,7 @@ export default function OnboardingWizardModal({ open, onClose, onNavigate }) {
 
   // Step 4: Quick payment accounts
   const [accounts, setAccounts] = useState([]);
-  const [newAcc, setNewAcc] = useState({ name: '', alias: '', cbu: '', monthlyLimit: '' });
+  const [newAcc, setNewAcc] = useState({ name: '', alias: '', cbu: '', monthlyLimit: '', staticQr: '' });
   const [creatingAcc, setCreatingAcc] = useState(false);
 
   // Step 5: Printer quick setup
@@ -78,7 +78,7 @@ export default function OnboardingWizardModal({ open, onClose, onNavigate }) {
     setOwnerPin('');
     setEmployeePin('');
     setScanResult(null);
-    setNewAcc({ name: '', alias: '', cbu: '', monthlyLimit: '' });
+    setNewAcc({ name: '', alias: '', cbu: '', monthlyLimit: '', staticQr: '' });
 
     setShopForm({
       name: settings?.shop?.name || '',
@@ -247,10 +247,11 @@ export default function OnboardingWizardModal({ open, onClose, onNavigate }) {
           alias: newAcc.alias.trim(),
           cbu: newAcc.cbu.trim(),
           monthlyLimit: Number(newAcc.monthlyLimit) || 0,
+          staticQr: newAcc.staticQr.trim(),
           active: true
         }
       });
-      setNewAcc({ name: '', alias: '', cbu: '', monthlyLimit: '' });
+      setNewAcc({ name: '', alias: '', cbu: '', monthlyLimit: '', staticQr: '' });
       showToast('Cuenta agregada', { type: 'success', duration: 1800 });
       await loadAccounts();
     } catch (err) {
@@ -631,43 +632,54 @@ export default function OnboardingWizardModal({ open, onClose, onNavigate }) {
                         ))}
                       </div>
                     )}
-                    <form onSubmit={handleCreateQuickAccount} className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                      <input
-                        required
-                        placeholder="Nombre"
-                        value={newAcc.name}
-                        onChange={(e) => setNewAcc((a) => ({ ...a, name: e.target.value }))}
-                        className="px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white"
-                      />
-                      <input
-                        placeholder="Alias"
-                        value={newAcc.alias}
-                        onChange={(e) => setNewAcc((a) => ({ ...a, alias: e.target.value }))}
-                        className="px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white"
-                      />
-                      <input
-                        placeholder="CBU / CVU"
-                        value={newAcc.cbu}
-                        onChange={(e) => setNewAcc((a) => ({ ...a, cbu: e.target.value }))}
-                        className="px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white font-mono"
-                      />
-                      <div className="flex gap-1">
+                    <form onSubmit={handleCreateQuickAccount} className="space-y-1.5">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                         <input
-                          type="number"
-                          min="0"
-                          placeholder="Tope $"
-                          value={newAcc.monthlyLimit}
-                          onChange={(e) => setNewAcc((a) => ({ ...a, monthlyLimit: e.target.value }))}
-                          className="w-full min-w-0 px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white tabular-nums"
+                          required
+                          placeholder="Nombre"
+                          value={newAcc.name}
+                          onChange={(e) => setNewAcc((a) => ({ ...a, name: e.target.value }))}
+                          className="px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white"
                         />
-                        <button
-                          type="submit"
-                          disabled={creatingAcc}
-                          className="px-2.5 rounded-lg bg-[#292524] text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
-                          title="Agregar cuenta"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
+                        <input
+                          placeholder="Alias"
+                          value={newAcc.alias}
+                          onChange={(e) => setNewAcc((a) => ({ ...a, alias: e.target.value }))}
+                          className="px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white"
+                        />
+                        <input
+                          placeholder="CBU / CVU"
+                          value={newAcc.cbu}
+                          onChange={(e) => setNewAcc((a) => ({ ...a, cbu: e.target.value }))}
+                          className="px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white font-mono"
+                        />
+                        <div className="flex gap-1">
+                          <input
+                            type="number"
+                            min="0"
+                            placeholder="Tope $"
+                            value={newAcc.monthlyLimit}
+                            onChange={(e) => setNewAcc((a) => ({ ...a, monthlyLimit: e.target.value }))}
+                            className="w-full min-w-0 px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white tabular-nums"
+                          />
+                          <button
+                            type="submit"
+                            disabled={creatingAcc}
+                            className="px-2.5 rounded-lg bg-[#292524] text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+                            title="Agregar cuenta"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          placeholder="Texto QR estático (opcional — solo QRs comerciales)"
+                          value={newAcc.staticQr}
+                          onChange={(e) => setNewAcc((a) => ({ ...a, staticQr: e.target.value }))}
+                          className="flex-1 px-2 py-1.5 rounded-lg border border-[#D6CFC5] bg-white font-mono text-[11px]"
+                        />
+                        <InfoTip text="Solo para QRs comerciales (Mercado Pago, Getnet, Nave, etc.). Para transferencias comunes por Alias o CBU dejalo vacío." />
                       </div>
                     </form>
                   </div>

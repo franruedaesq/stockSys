@@ -17,7 +17,7 @@ import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { apiFetch } from '../lib/api.js';
 import { minutesSince } from '../lib/format.js';
-import { Modal } from './ui.jsx';
+import InstallUpdateModal from './InstallUpdateModal.jsx';
 
 const NAV_ITEMS = [
   { id: 'pos', label: 'Mostrador', icon: ShoppingBag, access: 'all' },
@@ -257,45 +257,14 @@ export default function Layout({ activePage, onNavigate, ovenOrders = [], onDeli
         {children}
       </main>
 
-      <Modal
+      <InstallUpdateModal
         open={updateModalOpen}
-        onClose={() => { if (!installingUpdate) setUpdateModalOpen(false); }}
-        title={`Actualización v${updater?.availableVersion || ''} lista`}
-        subtitle="Backup automático antes de reiniciar"
-        maxWidth="max-w-md"
-      >
-        <div className="space-y-3 text-xs">
-          <p className="text-[#44403C] leading-relaxed">
-            La versión <strong>v{updater?.availableVersion}</strong> ya está descargada. StockSys se va a cerrar y volver a abrir en unos segundos.{' '}
-            <strong className="text-[#15803D]">Tus ventas, stock, caja y configuración quedan intactos</strong> (se guarda un backup automático antes de reiniciar).
-          </p>
-
-          {ovenCount > 0 && (
-            <div className="p-2.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E]">
-              Tenés <strong>{ovenCount} {ovenCount === 1 ? 'pedido' : 'pedidos'} en el horno</strong>. No se pierden al reiniciar, pero podés elegir «Más tarde» si estás atendiendo.
-            </div>
-          )}
-
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              disabled={installingUpdate}
-              onClick={() => setUpdateModalOpen(false)}
-              className="px-3.5 py-2 rounded-lg border border-[#E4DDD3] font-medium cursor-pointer"
-            >
-              Más tarde (al cerrar)
-            </button>
-            <button
-              type="button"
-              disabled={installingUpdate}
-              onClick={handleConfirmInstallUpdate}
-              className="px-4 py-2 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white font-semibold cursor-pointer disabled:opacity-50"
-            >
-              {installingUpdate ? 'Reiniciando...' : 'Actualizar y reiniciar'}
-            </button>
-          </div>
-        </div>
-      </Modal>
+        onClose={() => setUpdateModalOpen(false)}
+        version={updater?.availableVersion || ''}
+        ovenCount={ovenCount}
+        installing={installingUpdate}
+        onConfirm={handleConfirmInstallUpdate}
+      />
     </div>
   );
 }

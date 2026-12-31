@@ -1,10 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, ChevronDown, Copy, Edit2, Plus, Trash2, Tv, Users, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, Copy, Edit2, Plus, Sparkles, Trash2, Tv, Users, X } from 'lucide-react';
 import QRCode from 'qrcode';
 import { apiFetch } from '../lib/api.js';
 import { fmtMoney, fmtShortMoney } from '../lib/format.js';
+import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { InfoTip, Modal, Switch } from './ui.jsx';
+
+const OPENAI_PRESETS = ['gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-6-luna', 'gpt-6.2-sol'];
+const GEMINI_PRESETS = ['gemini-2.5-flash', 'gemini-2.5-pro'];
+const QR_STATIC_TIP = 'Solo para QRs comerciales (Mercado Pago, Getnet, Nave, etc.). Para transferencias comunes por Alias o CBU dejalo vacío.';
 
 function SmallQrSvg({ value, size = 128 }) {
   const data = useMemo(() => {
@@ -61,7 +66,75 @@ function AccordionGroup({ title, activeCount, open, onToggle, children }) {
 }
 
 export default function OptionalModulesTab({ posForm, onToggle }) {
+  const { settings, updateAiSettings } = useSettings();
   const { showToast } = useToast();
+
+  const aiCfg = settings?.ai || { enabled: false, provider: 'openai', model: 'gpt-5.4-mini', doubleVerify: true, hasApiKey: false, apiKeyMasked: '' };
+  const [aiForm, setAiForm] = useState({
+    provider: aiCfg.provider || 'openai',
+    model: aiCfg.model || 'gpt-5.4-mini',
+    apiKey: '',
+    doubleVerify: aiCfg.doubleVerify !== false
+  });
+  const [savingAi, setSavingAi] = useState(false);
+  const [testingAi, setTestingAi] = useState(false);
+
+  useEffect(() => {
+    setAiForm((prev) => ({
+      ...prev,
+      provider: aiCfg.provider || 'openai',
+      model: aiCfg.model || (aiCfg.provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-5.4-mini'),
+      doubleVerify: aiCfg.doubleVerify !== false
+    }));
+  }, [aiCfg.provider, aiCfg.model, aiCfg.doubleVerify]);
+
+  async function toggleAiEnabled(enabled) {
+    try {
+      await updateAiSettings({ enabled });
+      showToast(enabled ? 'Lectura inteligente con IA activada' : 'Lectura inteligente con IA desactivada', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function saveAiConfig(e) {
+    e.preventDefault();
+    setSavingAi(true);
+    try {
+      const payload = {
+        provider: aiForm.provider,
+        model: aiForm.model.trim() || (aiForm.provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-5.4-mini'),
+        doubleVerify: aiForm.doubleVerify
+      };
+      if (aiForm.apiKey.trim()) payload.apiKey = aiForm.apiKey.trim();
+      await updateAiSettings(payload);
+      setAiForm((prev) => ({ ...prev, apiKey: '' }));
+      showToast('Configuración de IA guardada', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setSavingAi(false);
+    }
+  }
+
+  async function testAiConfig() {
+    setTestingAi(true);
+    try {
+      const res = await apiFetch('/api/ai/test', {
+        method: 'POST',
+        body: {
+          provider: aiForm.provider,
+          model: aiForm.model.trim() || (aiForm.provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-5.4-mini'),
+          ...(aiForm.apiKey.trim() ? { apiKey: aiForm.apiKey.trim() } : {})
+        }
+      });
+      showToast(res.message || 'Conexión exitosa', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setTestingAi(false);
+    }
+  }
 
   const [accounts, setAccounts] = useState([]);
   const [accModal, setAccModal] = useState(null);
@@ -487,6 +560,138 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
         </div>
       </AccordionGroup>
 
+      {/* AI ASSISTANT (100% optional, Owner only, OFF by default) */}
+      <div className="bg-white border border-[#E4DDD3] rounded-2xl p-5 shadow-xs space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1.5">
+            <Sparkles className="w-4 h-4 text-[#D95D39]" />
+            <span className="font-semibold text-sm text-[#1C1917]">Lectura inteligente con IA (API Key propia)</span>
+            <InfoTip text="100% opcional (apagado por defecto). Permite leer fotos de remitos, conteo de freezer, listas de precios, tickets de gastos y pedidos de WhatsApp con tu propia API Key de OpenAI o Google Gemini." />
+          </div>
+          <Switch
+            checked={Boolean(aiCfg.enabled)}
+            onChange={toggleAiEnabled}
+            label="Lectura inteligente con IA (API Key propia)"
+          />
+        </div>
+
+        {aiCfg.enabled && (
+          <form onSubmit={saveAiConfig} className="pt-3 border-t border-[#F0EBE3] space-y-3">
+            <div className="grid grid-cols-2 gap-1.5 bg-[#F5F2EC] p-0.5 rounded-xl">
+              {[
+                { id: 'openai', label: 'OpenAI (ChatGPT)' },
+                { id: 'gemini', label: 'Google Gemini' }
+              ].map((prov) => (
+                <button
+                  key={prov.id}
+                  type="button"
+                  onClick={() => setAiForm((f) => ({
+                    ...f,
+                    provider: prov.id,
+                    model: prov.id === 'gemini' ? 'gemini-2.5-flash' : 'gpt-5.4-mini'
+                  }))}
+                  className={`py-1.5 rounded-lg font-medium cursor-pointer transition ${
+                    aiForm.provider === prov.id ? 'bg-white text-[#1C1917] shadow-xs' : 'text-[#78716C]'
+                  }`}
+                >
+                  {prov.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="font-medium text-[#57534E] block">Modelo</label>
+              <div className="flex flex-wrap gap-1.5">
+                {(aiForm.provider === 'gemini' ? GEMINI_PRESETS : OPENAI_PRESETS).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setAiForm((f) => ({ ...f, model: m }))}
+                    className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] cursor-pointer ${
+                      aiForm.model === m
+                        ? 'bg-[#292524] text-white border-[#292524]'
+                        : 'bg-[#FAF8F5] text-[#44403C] border-[#E4DDD3] hover:border-[#292524]'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={aiForm.model}
+                onChange={(e) => setAiForm((f) => ({ ...f, model: e.target.value }))}
+                placeholder="Modelo personalizado..."
+                className="w-full px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] font-mono text-[11px]"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="font-medium text-[#57534E]">
+                  API Key ({aiForm.provider === 'gemini' ? 'Google AI Studio' : 'OpenAI'})
+                </label>
+                {aiCfg.hasApiKey && (
+                  <div className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded-full bg-[#DCFCE7] text-[#15803D] font-mono text-[11px]">
+                      Guardada {aiCfg.apiKeyMasked || '••••'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await updateAiSettings({ clearApiKey: true });
+                        showToast('API Key eliminada', { type: 'success' });
+                      }}
+                      className="text-[#B91C1C] hover:underline cursor-pointer text-[11px]"
+                    >
+                      Borrar key
+                    </button>
+                  </div>
+                )}
+              </div>
+              <input
+                type="password"
+                autoComplete="off"
+                value={aiForm.apiKey}
+                onChange={(e) => setAiForm((f) => ({ ...f, apiKey: e.target.value }))}
+                placeholder={aiCfg.hasApiKey ? 'Dejá vacío para mantener la API Key actual (••••)' : 'Pegá tu API Key (nunca se muestra ni se guarda en logs)'}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-[#D6CFC5] font-mono text-[11px]"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 py-1">
+              <div className="inline-flex items-center gap-1.5">
+                <span className="font-medium text-[#1C1917]">Doble verificación (2 pasadas)</span>
+                <InfoTip text="En Remitos y Conteo de Freezer, la IA lee las fotos dos veces de forma independiente. Las filas que coinciden se marcan en verde (Verificado ✓) y las diferencias en amarillo para revisar." />
+              </div>
+              <Switch
+                checked={Boolean(aiForm.doubleVerify)}
+                onChange={(v) => setAiForm((f) => ({ ...f, doubleVerify: v }))}
+                label="Doble verificación (2 pasadas)"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={testingAi || (!aiForm.apiKey.trim() && !aiCfg.hasApiKey)}
+                onClick={testAiConfig}
+                className="px-3 py-1.5 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] hover:bg-white font-medium cursor-pointer disabled:opacity-45"
+              >
+                {testingAi ? 'Probando...' : 'Probar conexión'}
+              </button>
+              <button
+                type="submit"
+                disabled={savingAi}
+                className="px-4 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-semibold cursor-pointer disabled:opacity-45"
+              >
+                {savingAi ? 'Guardando...' : 'Guardar IA'}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
       {/* Account modal */}
       <Modal open={Boolean(accModal)} onClose={() => setAccModal(null)} title={accModal?.mode === 'create' ? 'Nueva cuenta de cobro' : 'Editar cuenta'} maxWidth="max-w-md">
         {accModal && (
@@ -500,7 +705,12 @@ export default function OptionalModulesTab({ posForm, onToggle }) {
               </div>
             </div>
             <input placeholder="CBU / CVU" value={accModal.data.cbu} onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, cbu: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-mono" />
-            <textarea rows={3} placeholder="Texto QR estático (opcional)" value={accModal.data.staticQr} onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, staticQr: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-mono text-[11px]" />
+            <div className="space-y-1">
+              <label className="font-medium text-[#57534E] inline-flex items-center gap-1">
+                Texto QR estático (opcional) <InfoTip text={QR_STATIC_TIP} />
+              </label>
+              <textarea rows={3} placeholder="Solo para QRs comerciales (Mercado Pago, Getnet, Nave). Dejalo vacío para Alias/CBU." value={accModal.data.staticQr} onChange={(e) => setAccModal({ ...accModal, data: { ...accModal.data, staticQr: e.target.value } })} className="w-full px-3 py-2 rounded-lg border border-[#D6CFC5] font-mono text-[11px]" />
+            </div>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setAccModal(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD3] cursor-pointer">Cancelar</button>
               <button type="submit" className="px-4 py-2 rounded-lg bg-[#D95D39] text-white font-semibold cursor-pointer">Guardar</button>

@@ -7,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..', '..');
 export const DEFAULT_DB_PATH = path.join(ROOT_DIR, 'data', 'stocksys.db');
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 let dbLogger = null;
 export function setDbLogger(logger) {
@@ -716,6 +716,171 @@ export function migrate(db, dbPath = ':memory:') {
       db.exec('PRAGMA user_version = 4;');
       version = 4;
     });
+  }
+
+  // Version 5: Smart promos (packs, product groups, weekdays, payment filter), separate promo/manual discounts,
+  // employee discount/outflow permission (can_apply_discounts)
+  if (version < 5) {
+    if (!isMemory && hadData) {
+      try {
+        createBackupSnapshot(db, path.join(path.dirname(dbPath), 'backups'), 'pre-migrate-v5', 10);
+      } catch (err) {
+        dbLogger?.error('db', `Falló backup pre-migrate-v5: ${err.message}`, { stack: err.stack });
+        throw err;
+      }
+    }
+
+    const prevFk = db.prepare('PRAGMA foreign_keys;').get();
+    const fkOn = prevFk ? Number(prevFk.foreign_keys) === 1 : true;
+    if (fkOn) db.exec('PRAGMA foreign_keys = OFF;');
+
+    try {
+      runInTransaction(db, () => {
+        // 1. Users: can_apply_discounts permission (always 1 for owner, 0 by default for employee)
+        const uCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+        if (!uCols.has('can_apply_discounts')) {
+          db.exec('ALTER TABLE users ADD COLUMN can_apply_discounts INTEGER NOT NULL DEFAULT 0;');
+          db.exec("UPDATE users SET can_apply_discounts = 1 WHERE role = 'owner';");
+        }
+
+        // 2. Orders: separate automatic promo discount vs manual discount + reason/label
+        const ordCols = new Set(db.prepare('PRAGMA table_info(orders)').all().map((c) => c.name));
+        const ordAdditions = [
+          ['promo_discount', 'INTEGER NOT NULL DEFAULT 0'],
+          ['promo_label', "TEXT NOT NULL DEFAULT ''"],
+          ['manual_discount', 'INTEGER NOT NULL DEFAULT 0'],
+          ['manual_discount_type', "TEXT NOT NULL DEFAULT ''"],
+          ['manual_discount_value', 'REAL NOT NULL DEFAULT 0'],
+          ['manual_discount_reason', "TEXT NOT NULL DEFAULT ''"]
+        ];
+        for (const [col, def] of ordAdditions) {
+          if (!ordCols.has(col)) {
+            db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def};`);
+          }
+        }
+        // Preserve historical pre-v5 promo/combo discounts in promo_discount so Cash/Reports totals stay consistent
+        db.exec('UPDATE orders SET promo_discount = discount WHERE discount > 0 AND promo_discount = 0 AND manual_discount = 0;');
+
+        // 3. Rebuild promo_rules with smart pack tiers, bundle combos, product/category groups, weekday & payment filters
+        const prCols = new Set(db.prepare('PRAGMA table_info(promo_rules)').all().map((c) => c.name));
+        const needsPrRebuild = !prCols.has('promo_kind') || !prCols.has('tiers_json') || !prCols.has('days_of_week_json') || !prCols.has('bundle_items_json');
+        if (needsPrRebuild) {
+          db.exec(`
+            CREATE TABLE promo_rules_v5 (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT NOT NULL,
+              promo_kind TEXT NOT NULL DEFAULT 'product' CHECK (promo_kind IN ('pack', 'bundle', 'product', 'payment')),
+              category_id INTEGER,
+              category_ids_json TEXT NOT NULL DEFAULT '[]',
+              product_ids_json TEXT NOT NULL DEFAULT '[]',
+              bundle_items_json TEXT NOT NULL DEFAULT '[]',
+              tiers_json TEXT NOT NULL DEFAULT '[]',
+              min_qty INTEGER NOT NULL DEFAULT 1 CHECK (min_qty >= 1),
+              discount_type TEXT NOT NULL DEFAULT 'percent' CHECK (discount_type IN ('fixed_total', 'percent', 'per_unit', 'pack_tiers', 'fixed_discount')),
+              discount_value INTEGER NOT NULL DEFAULT 0 CHECK (discount_value >= 0),
+              days_of_week_json TEXT NOT NULL DEFAULT '[]',
+              payment_method TEXT NOT NULL DEFAULT '',
+              active INTEGER NOT NULL DEFAULT 0,
+              FOREIGN KEY (category_id) REFERENCES categories(id)
+            );
+          `);
+          db.exec(`
+            INSERT INTO promo_rules_v5 (
+              id, name, promo_kind, category_id, category_ids_json, product_ids_json,
+              bundle_items_json, tiers_json, min_qty, discount_type, discount_value, days_of_week_json, payment_method, active
+            )
+            SELECT
+              id, name,
+              ${prCols.has('promo_kind') ? 'promo_kind' : "'product'"},
+              category_id,
+              ${prCols.has('category_ids_json') ? 'category_ids_json' : "'[]'"},
+              ${prCols.has('product_ids_json') ? 'product_ids_json' : "'[]'"},
+              ${prCols.has('bundle_items_json') ? 'bundle_items_json' : "'[]'"},
+              ${prCols.has('tiers_json') ? 'tiers_json' : "'[]'"},
+              min_qty, discount_type, discount_value,
+              ${prCols.has('days_of_week_json') ? 'days_of_week_json' : "'[]'"},
+              ${prCols.has('payment_method') ? 'payment_method' : "''"},
+              active
+            FROM promo_rules;
+          `);
+          db.exec('DROP TABLE promo_rules;');
+          db.exec('ALTER TABLE promo_rules_v5 RENAME TO promo_rules;');
+        }
+
+        db.exec('PRAGMA user_version = 5;');
+        version = 5;
+      });
+    } finally {
+      if (fkOn) db.exec('PRAGMA foreign_keys = ON;');
+    }
+
+    const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkIssues.length > 0) {
+      dbLogger?.error('db', `PRAGMA foreign_key_check falló luego de v5 (${fkIssues.length} error/es)`);
+      throw new Error(`Integridad referencial fallida tras migración v5 (${fkIssues.length} errores).`);
+    }
+  }
+
+  // Idempotent repair for existing v5 dev DBs created before bundle_items_json was added
+  {
+    const prCols = new Set(db.prepare('PRAGMA table_info(promo_rules)').all().map((c) => c.name));
+    if (!prCols.has('bundle_items_json')) {
+      const fkOn = Boolean(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys);
+      if (fkOn) db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        runInTransaction(db, () => {
+          db.exec(`
+            CREATE TABLE promo_rules_v5 (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT NOT NULL,
+              promo_kind TEXT NOT NULL DEFAULT 'product' CHECK (promo_kind IN ('pack', 'bundle', 'product', 'payment')),
+              category_id INTEGER,
+              category_ids_json TEXT NOT NULL DEFAULT '[]',
+              product_ids_json TEXT NOT NULL DEFAULT '[]',
+              bundle_items_json TEXT NOT NULL DEFAULT '[]',
+              tiers_json TEXT NOT NULL DEFAULT '[]',
+              min_qty INTEGER NOT NULL DEFAULT 1 CHECK (min_qty >= 1),
+              discount_type TEXT NOT NULL DEFAULT 'percent' CHECK (discount_type IN ('fixed_total', 'percent', 'per_unit', 'pack_tiers', 'fixed_discount')),
+              discount_value INTEGER NOT NULL DEFAULT 0 CHECK (discount_value >= 0),
+              days_of_week_json TEXT NOT NULL DEFAULT '[]',
+              payment_method TEXT NOT NULL DEFAULT '',
+              active INTEGER NOT NULL DEFAULT 0,
+              FOREIGN KEY (category_id) REFERENCES categories(id)
+            );
+          `);
+          db.exec(`
+            INSERT INTO promo_rules_v5 (
+              id, name, promo_kind, category_id, category_ids_json, product_ids_json,
+              bundle_items_json, tiers_json, min_qty, discount_type, discount_value, days_of_week_json, payment_method, active
+            )
+            SELECT
+              id, name,
+              ${prCols.has('promo_kind') ? 'promo_kind' : "'product'"},
+              category_id,
+              ${prCols.has('category_ids_json') ? 'category_ids_json' : "'[]'"},
+              ${prCols.has('product_ids_json') ? 'product_ids_json' : "'[]'"},
+              '[]',
+              ${prCols.has('tiers_json') ? 'tiers_json' : "'[]'"},
+              min_qty, discount_type, discount_value,
+              ${prCols.has('days_of_week_json') ? 'days_of_week_json' : "'[]'"},
+              ${prCols.has('payment_method') ? 'payment_method' : "''"},
+              active
+            FROM promo_rules;
+          `);
+          db.exec('DROP TABLE promo_rules;');
+          db.exec('ALTER TABLE promo_rules_v5 RENAME TO promo_rules;');
+        });
+      } finally {
+        if (fkOn) db.exec('PRAGMA foreign_keys = ON;');
+      }
+
+      const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
+      if (fkIssues.length > 0) {
+        dbLogger?.error('db', `PRAGMA foreign_key_check falló luego de repair bundle (${fkIssues.length} error/es)`);
+        throw new Error(`Integridad referencial fallida tras actualización de promos (${fkIssues.length} errores).`);
+      }
+      dbLogger?.info('db', 'Tabla promo_rules actualizada con soporte de combos automáticos (bundle_items_json).');
+    }
   }
 
   if (startVersion !== version) {

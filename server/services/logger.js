@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { localDateString, localTimestamp } from '../db/database.js';
 
-const SENSITIVE_KEY_RE = /pin|pin_hash|authorization|bearer|token|password|secret|pass/i;
+const SENSITIVE_KEY_RE = /pin|pin_hash|authorization|bearer|token|password|secret|pass|apikey|api_key|x-api-key|x-goog-api-key/i;
 const SEPARATOR = '--------------------------------------------------------------------';
 const LOG_FILE_RE = /^stocksys-(\d{4}-\d{2}-\d{2})(?:\.\d+)?\.log$/;
 
@@ -12,11 +12,14 @@ export function sanitizeString(input) {
   let str = String(input);
   // Redact Authorization / Bearer tokens
   str = str.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
-  // Redact query-string sensitive params (?token=..., &pin=..., etc.)
-  str = str.replace(/([?&](?:token|pin|pin_hash|password|auth|secret|pass)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
-  // Redact JSON-like string pairs: "pin":"1234", "token":"abc", "pin_hash":"..."
+  // Redact OpenAI / Google Gemini API keys directly
+  str = str.replace(/\bsk-[A-Za-z0-9_-]{10,}/g, 'sk-[REDACTED]');
+  str = str.replace(/\bAIza[A-Za-z0-9_-]{12,}/g, 'AIza[REDACTED]');
+  // Redact query-string sensitive params (?token=..., &pin=..., &key=..., etc.)
+  str = str.replace(/([?&](?:token|pin|pin_hash|password|auth|secret|pass|key|api_key|apiKey)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
+  // Redact JSON-like string pairs: "pin":"1234", "token":"abc", "apiKey":"..."
   str = str.replace(
-    /("(?:pin|pin_hash|authorization|token|password|secret|pass)"\s*:\s*")([^"]*)(")/gi,
+    /("(?:pin|pin_hash|authorization|token|password|secret|pass|[A-Za-z0-9_-]*api[_-]?key)"\s*:\s*")([^"]*)(")/gi,
     '$1[REDACTED]$3'
   );
   // Redact JSON-like numeric pairs: "pin": 1234
@@ -24,8 +27,8 @@ export function sanitizeString(input) {
     /("(?:pin|pin_hash|password|secret)"\s*:\s*)(\d+)/gi,
     '$1"[REDACTED]"'
   );
-  // Redact key=value pairs in plain text
-  str = str.replace(/\b(pin|pin_hash|token|password|authorization|secret)\s*=\s*[^\s,;]+/gi, '$1=[REDACTED]');
+  // Redact key=value or Header: value pairs in plain text (including OPENAI_API_KEY, GEMINI_API_KEY, x-goog-api-key)
+  str = str.replace(/\b(pin|pin_hash|token|password|authorization|secret|[A-Za-z0-9_-]*api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]');
   // Redact "PIN: 1234" patterns
   str = str.replace(/\b(PIN\s*[:=]\s*)\d{4,6}\b/gi, '$1[REDACTED]');
   return str;

@@ -984,7 +984,137 @@ export function createProductsRouter(db) {
     res.json({ ok: true });
   });
 
-  // Optional promo rules
+  function mapPromoRow(r) {
+    let categoryIds = [];
+    let productIds = [];
+    let bundleItems = [];
+    let tiers = [];
+    let daysOfWeek = [];
+    try { categoryIds = JSON.parse(r.category_ids_json || '[]'); } catch { categoryIds = []; }
+    try { productIds = JSON.parse(r.product_ids_json || '[]'); } catch { productIds = []; }
+    try { bundleItems = JSON.parse(r.bundle_items_json || '[]'); } catch { bundleItems = []; }
+    try { tiers = JSON.parse(r.tiers_json || '[]'); } catch { tiers = []; }
+    try { daysOfWeek = JSON.parse(r.days_of_week_json || '[]'); } catch { daysOfWeek = []; }
+    return {
+      id: r.id,
+      name: r.name,
+      promoKind: ['pack', 'bundle', 'product', 'payment'].includes(r.promo_kind) ? r.promo_kind : 'product',
+      categoryId: r.category_id,
+      categoryName: r.category_name || 'Todas las categorías',
+      categoryIds: Array.isArray(categoryIds) ? categoryIds.map(Number).filter((n) => n > 0) : [],
+      productIds: Array.isArray(productIds) ? productIds.map(Number).filter((n) => n > 0) : [],
+      bundleItems: Array.isArray(bundleItems) ? bundleItems : [],
+      tiers: Array.isArray(tiers) ? tiers : [],
+      minQty: r.min_qty,
+      discountType: r.discount_type,
+      discountValue: r.discount_value,
+      daysOfWeek: Array.isArray(daysOfWeek) ? daysOfWeek.map(Number).filter((d) => d >= 1 && d <= 7) : [],
+      paymentMethod: r.payment_method || '',
+      active: Boolean(r.active)
+    };
+  }
+
+  function sanitizePromoPayload(body = {}, existing = null) {
+    const rawKind = body.promoKind !== undefined
+      ? body.promoKind
+      : (existing?.promo_kind || (Array.isArray(body.bundleItems) && body.bundleItems.length >= 2 ? 'bundle' : Array.isArray(body.tiers) && body.tiers.length > 0 ? 'pack' : 'product'));
+    const promoKind = ['pack', 'bundle', 'product', 'payment'].includes(rawKind) ? rawKind : 'product';
+
+    const cleanIntList = (arr) => (Array.isArray(arr) ? Array.from(new Set(arr.map(Number).filter((n) => Number.isInteger(n) && n > 0))) : []);
+    const cleanDays = (arr) => (Array.isArray(arr) ? Array.from(new Set(arr.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 7))).sort((a, b) => a - b) : []);
+    const cleanTiers = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const map = new Map();
+      for (const t of arr) {
+        if (t?.price === '' || t?.price === null || t?.price === undefined) continue;
+        const qty = Math.floor(Number(t?.qty) || 0);
+        const price = Math.round(Number(t?.price));
+        if (qty >= 2 && Number.isFinite(price) && price > 0) map.set(qty, price);
+      }
+      return Array.from(map.entries()).map(([qty, price]) => ({ qty, price })).sort((a, b) => a.qty - b.qty);
+    };
+    const cleanBundleItems = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const out = [];
+      for (const slot of arr) {
+        const qty = Math.max(1, Math.floor(Number(slot?.qty) || 1));
+        const productIds = cleanIntList(slot?.productIds);
+        const categoryId = slot?.categoryId ? Number(slot.categoryId) : null;
+        const validCat = categoryId && Number.isInteger(categoryId) && categoryId > 0 ? categoryId : null;
+        if (productIds.length === 0 && !validCat) continue;
+        out.push({
+          label: String(slot?.label || '').trim(),
+          qty,
+          productIds,
+          categoryId: validCat
+        });
+      }
+      return out;
+    };
+
+    const existingCatIds = existing ? (() => { try { return JSON.parse(existing.category_ids_json || '[]'); } catch { return []; } })() : [];
+    const existingProdIds = existing ? (() => { try { return JSON.parse(existing.product_ids_json || '[]'); } catch { return []; } })() : [];
+    const existingBundleItems = existing ? (() => { try { return JSON.parse(existing.bundle_items_json || '[]'); } catch { return []; } })() : [];
+    const existingTiers = existing ? (() => { try { return JSON.parse(existing.tiers_json || '[]'); } catch { return []; } })() : [];
+    const existingDays = existing ? (() => { try { return JSON.parse(existing.days_of_week_json || '[]'); } catch { return []; } })() : [];
+
+    const categoryIds = body.categoryIds !== undefined ? cleanIntList(body.categoryIds) : existingCatIds;
+    const productIds = body.productIds !== undefined ? cleanIntList(body.productIds) : existingProdIds;
+    const bundleItems = body.bundleItems !== undefined ? cleanBundleItems(body.bundleItems) : existingBundleItems;
+    const tiers = body.tiers !== undefined ? cleanTiers(body.tiers) : existingTiers;
+    const daysOfWeek = body.daysOfWeek !== undefined ? cleanDays(body.daysOfWeek) : existingDays;
+
+    const validPayments = ['', 'Efectivo', 'Transferencia / QR', 'Tarjeta'];
+    const rawPay = body.paymentMethod !== undefined ? String(body.paymentMethod || '').trim() : (existing?.payment_method || '');
+    const paymentMethod = validPayments.includes(rawPay) ? rawPay : '';
+
+    let discountType = body.discountType !== undefined
+      ? body.discountType
+      : (existing?.discount_type || (promoKind === 'pack' ? 'pack_tiers' : promoKind === 'bundle' ? 'fixed_total' : 'percent'));
+    if (promoKind === 'pack') {
+      discountType = 'pack_tiers';
+    } else if (promoKind === 'bundle') {
+      if (!['fixed_total', 'fixed_discount', 'percent'].includes(discountType)) {
+        discountType = 'fixed_total';
+      }
+    } else if (promoKind === 'payment') {
+      if (!['percent', 'fixed_discount', 'fixed_total'].includes(discountType)) {
+        discountType = 'percent';
+      }
+    } else if (!['fixed_total', 'percent', 'per_unit', 'pack_tiers', 'fixed_discount'].includes(discountType)) {
+      discountType = 'percent';
+    }
+
+    const minQtyDefault = promoKind === 'pack'
+      ? (tiers[0]?.qty || 2)
+      : promoKind === 'payment' || promoKind === 'bundle'
+        ? 1
+        : 1;
+    const minQty = body.minQty !== undefined
+      ? Math.max(1, Math.floor(Number(body.minQty) || minQtyDefault))
+      : (existing ? existing.min_qty : minQtyDefault);
+
+    const rawDiscountVal = body.discountValue !== undefined ? Math.max(0, Math.round(Number(body.discountValue) || 0)) : (existing?.discount_value ?? 0);
+    const discountValue = discountType === 'percent' ? Math.min(100, rawDiscountVal) : rawDiscountVal;
+
+    return {
+      name: body.name !== undefined ? String(body.name).trim() || (existing?.name || '') : (existing?.name || ''),
+      promoKind,
+      categoryId: body.categoryId !== undefined ? (body.categoryId ? Number(body.categoryId) : null) : (existing?.category_id ?? null),
+      categoryIds,
+      productIds,
+      bundleItems: promoKind === 'bundle' ? bundleItems : [],
+      tiers: promoKind === 'pack' ? tiers : [],
+      minQty,
+      discountType,
+      discountValue,
+      daysOfWeek,
+      paymentMethod,
+      active: body.active !== undefined ? (body.active ? 1 : 0) : (existing ? existing.active : 0)
+    };
+  }
+
+  // Smart promo rules (packs, bundles X+Y, product discounts, payment-method discounts)
   router.get('/promos', auth, (req, res) => {
     const rows = db.prepare(`
       SELECT pr.*, c.name AS category_name
@@ -992,74 +1122,103 @@ export function createProductsRouter(db) {
       LEFT JOIN categories c ON c.id = pr.category_id
       ORDER BY pr.id ASC
     `).all();
-    res.json(rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      categoryId: r.category_id,
-      categoryName: r.category_name || 'Todas las categorías',
-      minQty: r.min_qty,
-      discountType: r.discount_type,
-      discountValue: r.discount_value,
-      active: Boolean(r.active)
-    })));
+    res.json(rows.map(mapPromoRow));
   });
 
   router.post('/promos', auth, requireOwner, (req, res) => {
-    const { name, categoryId = null, minQty = 12, discountType = 'percent', discountValue = 10, active = false } = req.body || {};
-    if (!name || !String(name).trim()) {
+    const p = sanitizePromoPayload(req.body || {}, null);
+    if (!p.name) {
       return res.status(400).json({ error: 'El nombre de la promo es obligatorio.' });
     }
+    if (p.promoKind === 'pack' && p.tiers.length === 0) {
+      return res.status(400).json({ error: 'Agregá al menos una escala de pack (ej. 6 u. = $12.000).' });
+    }
+    if (p.promoKind === 'bundle') {
+      if (p.bundleItems.length < 2) {
+        return res.status(400).json({ error: 'Agregá al menos 2 bloques de productos para armar una promo "Llevando X + Y".' });
+      }
+      if (p.discountValue <= 0) {
+        return res.status(400).json({ error: 'Ingresá un precio o descuento mayor a 0 para el combo.' });
+      }
+    }
+    if (p.promoKind === 'payment' && !p.paymentMethod) {
+      return res.status(400).json({ error: 'Elegí el medio de pago para esta promo.' });
+    }
     const result = db.prepare(`
-      INSERT INTO promo_rules (name, category_id, min_qty, discount_type, discount_value, active)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO promo_rules (
+        name, promo_kind, category_id, category_ids_json, product_ids_json, bundle_items_json,
+        tiers_json, min_qty, discount_type, discount_value, days_of_week_json, payment_method, active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      String(name).trim(),
-      categoryId ? Number(categoryId) : null,
-      Math.max(2, Math.floor(Number(minQty) || 12)),
-      ['fixed_total', 'percent', 'per_unit'].includes(discountType) ? discountType : 'percent',
-      Math.max(0, Math.round(Number(discountValue) || 0)),
-      active ? 1 : 0
+      p.name,
+      p.promoKind,
+      p.categoryId,
+      JSON.stringify(p.categoryIds),
+      JSON.stringify(p.productIds),
+      JSON.stringify(p.bundleItems),
+      JSON.stringify(p.tiers),
+      p.minQty,
+      p.discountType,
+      p.discountValue,
+      JSON.stringify(p.daysOfWeek),
+      p.paymentMethod,
+      p.active
     );
-    const created = db.prepare('SELECT * FROM promo_rules WHERE id = ?').get(Number(result.lastInsertRowid));
-    res.status(201).json({
-      id: created.id,
-      name: created.name,
-      categoryId: created.category_id,
-      minQty: created.min_qty,
-      discountType: created.discount_type,
-      discountValue: created.discount_value,
-      active: Boolean(created.active)
-    });
+    const created = db.prepare(`
+      SELECT pr.*, c.name AS category_name
+      FROM promo_rules pr LEFT JOIN categories c ON c.id = pr.category_id
+      WHERE pr.id = ?
+    `).get(Number(result.lastInsertRowid));
+    res.status(201).json(mapPromoRow(created));
   });
 
   router.patch('/promos/:id', auth, requireOwner, (req, res) => {
     const id = Number(req.params.id);
     const existing = db.prepare('SELECT * FROM promo_rules WHERE id = ?').get(id);
     if (!existing) return res.status(404).json({ error: 'Promo no encontrada.' });
-    const { name, categoryId, minQty, discountType, discountValue, active } = req.body || {};
+    const p = sanitizePromoPayload(req.body || {}, existing);
+    if (p.promoKind === 'pack' && p.tiers.length === 0) {
+      return res.status(400).json({ error: 'Agregá al menos una escala de pack (ej. 6 u. = $12.000).' });
+    }
+    if (p.promoKind === 'bundle') {
+      if (p.bundleItems.length < 2) {
+        return res.status(400).json({ error: 'Agregá al menos 2 bloques de productos para armar una promo "Llevando X + Y".' });
+      }
+      if (p.discountValue <= 0) {
+        return res.status(400).json({ error: 'Ingresá un precio o descuento mayor a 0 para el combo.' });
+      }
+    }
+    if (p.promoKind === 'payment' && !p.paymentMethod) {
+      return res.status(400).json({ error: 'Elegí el medio de pago para esta promo.' });
+    }
     db.prepare(`
       UPDATE promo_rules
-      SET name = ?, category_id = ?, min_qty = ?, discount_type = ?, discount_value = ?, active = ?
+      SET name = ?, promo_kind = ?, category_id = ?, category_ids_json = ?, product_ids_json = ?,
+          bundle_items_json = ?, tiers_json = ?, min_qty = ?, discount_type = ?, discount_value = ?,
+          days_of_week_json = ?, payment_method = ?, active = ?
       WHERE id = ?
     `).run(
-      name !== undefined ? String(name).trim() || existing.name : existing.name,
-      categoryId !== undefined ? (categoryId ? Number(categoryId) : null) : existing.category_id,
-      minQty !== undefined ? Math.max(2, Math.floor(Number(minQty))) : existing.min_qty,
-      discountType && ['fixed_total', 'percent', 'per_unit'].includes(discountType) ? discountType : existing.discount_type,
-      discountValue !== undefined ? Math.max(0, Math.round(Number(discountValue))) : existing.discount_value,
-      active !== undefined ? (active ? 1 : 0) : existing.active,
+      p.name,
+      p.promoKind,
+      p.categoryId,
+      JSON.stringify(p.categoryIds),
+      JSON.stringify(p.productIds),
+      JSON.stringify(p.bundleItems),
+      JSON.stringify(p.tiers),
+      p.minQty,
+      p.discountType,
+      p.discountValue,
+      JSON.stringify(p.daysOfWeek),
+      p.paymentMethod,
+      p.active,
       id
     );
-    const updated = db.prepare('SELECT * FROM promo_rules WHERE id = ?').get(id);
-    res.json({
-      id: updated.id,
-      name: updated.name,
-      categoryId: updated.category_id,
-      minQty: updated.min_qty,
-      discountType: updated.discount_type,
-      discountValue: updated.discount_value,
-      active: Boolean(updated.active)
-    });
+    const updated = db.prepare(`
+      SELECT pr.*, c.name AS category_name
+      FROM promo_rules pr LEFT JOIN categories c ON c.id = pr.category_id
+      WHERE pr.id = ?
+    `).get(id);
+    res.json(mapPromoRow(updated));
   });
 
   router.delete('/promos/:id', auth, requireOwner, (req, res) => {

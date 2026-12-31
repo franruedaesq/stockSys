@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Clock, Flame, X } from 'lucide-react';
+import { Clock, Flame, MessageSquareText, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { fmtDate, fmtMoney } from '../lib/format.js';
+import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal } from '../components/ui.jsx';
+import WhatsappOrderAiModal from '../components/WhatsappOrderAiModal.jsx';
 
 function minutesUntilPickup(pickupDate, pickupTime) {
   if (!pickupDate || !pickupTime) return 9999;
@@ -13,8 +15,12 @@ function minutesUntilPickup(pickupDate, pickupTime) {
 }
 
 export default function ScheduledOrdersPage({ onRefreshOven }) {
+  const { settings } = useSettings();
+  const aiEnabled = Boolean(settings?.ai?.enabled);
   const { showToast } = useToast();
   const [orders, setOrders] = useState([]);
+  const [products, setProducts] = useState([]);
+  const [waAiOpen, setWaAiOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [loading, setLoading] = useState(true);
   const [sendModal, setSendModal] = useState(null);
@@ -23,14 +29,17 @@ export default function ScheduledOrdersPage({ onRefreshOven }) {
 
   const load = useCallback(async () => {
     try {
-      const list = await apiFetch(`/api/scheduled-orders${showAll ? '?all=true' : ''}`);
+      const reqs = [apiFetch(`/api/scheduled-orders${showAll ? '?all=true' : ''}`)];
+      if (aiEnabled) reqs.push(apiFetch('/api/products'));
+      const [list, prods] = await Promise.all(reqs);
       setOrders(list);
+      if (aiEnabled && prods) setProducts(prods);
     } catch (err) {
       showToast(err.message, { type: 'error' });
     } finally {
       setLoading(false);
     }
-  }, [showAll, showToast]);
+  }, [showAll, showToast, aiEnabled]);
 
   useEffect(() => {
     load();
@@ -74,15 +83,26 @@ export default function ScheduledOrdersPage({ onRefreshOven }) {
           <h1 className="font-semibold text-xl text-[#1C1917]">Encargos programados</h1>
           <p className="text-xs text-[#78716C]">Guardalos desde el Mostrador con "Guardar como encargo".</p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowAll((v) => !v)}
-          className={`px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer ${
-            showAll ? 'bg-[#292524] text-white border-[#292524]' : 'bg-white border-[#E4DDD3] text-[#57534E]'
-          }`}
-        >
-          {showAll ? 'Ver solo pendientes' : 'Ver historial'}
-        </button>
+        <div className="flex items-center gap-1.5">
+          {aiEnabled && (
+            <button
+              type="button"
+              onClick={() => setWaAiOpen(true)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#F3D7CA] bg-[#FFF7F2] hover:border-[#D95D39] text-[#B84323] text-xs font-medium cursor-pointer"
+            >
+              <MessageSquareText className="w-3.5 h-3.5" /> Pegar WA
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowAll((v) => !v)}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer ${
+              showAll ? 'bg-[#292524] text-white border-[#292524]' : 'bg-white border-[#E4DDD3] text-[#57534E]'
+            }`}
+          >
+            {showAll ? 'Ver solo pendientes' : 'Ver historial'}
+          </button>
+        </div>
       </div>
 
       {orders.length === 0 ? (
@@ -217,6 +237,17 @@ export default function ScheduledOrdersPage({ onRefreshOven }) {
           </div>
         )}
       </Modal>
+
+      {aiEnabled && (
+        <WhatsappOrderAiModal
+          open={waAiOpen}
+          onClose={() => setWaAiOpen(false)}
+          mode="scheduled"
+          products={products}
+          scheduledEnabled={true}
+          onScheduledCreated={load}
+        />
+      )}
     </div>
   );
 }

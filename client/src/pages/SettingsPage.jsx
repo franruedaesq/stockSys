@@ -8,6 +8,7 @@ import { ThermalTicketPreview } from '../components/ReceiptPreviewModal.jsx';
 import { InfoTip, Modal, Switch } from '../components/ui.jsx';
 import PrinterPage, { SAMPLE_ORDER } from './PrinterPage.jsx';
 import OptionalModulesTab from '../components/OptionalModulesTab.jsx';
+import InstallUpdateModal from '../components/InstallUpdateModal.jsx';
 
 export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
   const { user } = useAuth();
@@ -27,6 +28,8 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [showPinRescue, setShowPinRescue] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installModalOpen, setInstallModalOpen] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [resetModal, setResetModal] = useState(null); // 'day0' | 'empty_catalog' | null
   const [resetPin, setResetPin] = useState('');
   const [resetting, setResetting] = useState(false);
@@ -142,7 +145,7 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
     try {
       await apiFetch('/api/users', {
         method: 'POST',
-        body: { name: newUser.name, role: 'employee', pin: newUser.pin, canManageStock: true, canCancelOrders: false, canConfigurePos: false }
+        body: { name: newUser.name, role: 'employee', pin: newUser.pin, canManageStock: true, canCancelOrders: false, canConfigurePos: false, canApplyDiscounts: false }
       });
       setNewUser({ name: '', pin: '' });
       showToast('Usuario creado', { type: 'success' });
@@ -177,11 +180,14 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
   }
 
   async function handleInstallUpdate() {
+    setInstallingUpdate(true);
     try {
       await apiFetch('/api/system/install-update', { method: 'POST' });
-      showToast('Creando backup y reiniciando...', { type: 'success' });
+      showToast('Creando backup y reiniciando StockSys...', { type: 'success' });
+      setInstallModalOpen(false);
     } catch (err) {
       showToast(err.message, { type: 'error' });
+      setInstallingUpdate(false);
     }
   }
 
@@ -547,7 +553,7 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
                 {u.role === 'employee' && (
                   <div className="space-y-1.5 pl-0.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-[#57534E]">Cargar stock y mermas</span>
+                      <span className="text-[#57534E]">Cargar remitos y ajustes de stock</span>
                       <Switch checked={u.canManageStock} onChange={(v) => updateUser(u, { canManageStock: v })} label="Stock" />
                     </div>
                     <div className="flex items-center justify-between">
@@ -557,6 +563,10 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
                     <div className="flex items-center justify-between">
                       <span className="text-[#57534E]">Puede configurar el Mostrador</span>
                       <Switch checked={Boolean(u.canConfigurePos)} onChange={(v) => updateUser(u, { canConfigurePos: v })} label="Configurar Mostrador" />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#57534E]">Aplicar descuentos y salidas sin venta</span>
+                      <Switch checked={Boolean(u.canApplyDiscounts)} onChange={(v) => updateUser(u, { canApplyDiscounts: v })} label="Aplicar descuentos y salidas sin venta" />
                     </div>
                   </div>
                 )}
@@ -624,8 +634,8 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
               {sysInfo?.updater?.status === 'downloaded' && (
                 <button
                   type="button"
-                  onClick={handleInstallUpdate}
-                  className="px-3 py-2 rounded-xl bg-[#15803D] text-white font-semibold cursor-pointer"
+                  onClick={() => setInstallModalOpen(true)}
+                  className="px-3 py-2 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white font-semibold cursor-pointer"
                 >
                   Reiniciar y actualizar
                 </button>
@@ -868,6 +878,14 @@ export default function SettingsPage({ initialTab = 'pos', onOpenOnboarding }) {
           </form>
         )}
       </Modal>
+
+      <InstallUpdateModal
+        open={installModalOpen}
+        onClose={() => setInstallModalOpen(false)}
+        version={sysInfo?.updater?.availableVersion || ''}
+        installing={installingUpdate}
+        onConfirm={handleInstallUpdate}
+      />
     </div>
   );
 }

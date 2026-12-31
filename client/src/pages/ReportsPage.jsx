@@ -128,7 +128,13 @@ export default function ReportsPage() {
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
             {[
-              { label: 'Ventas', val: fmtMoney(data.kpis.totalRevenue), sub: `${data.kpis.totalOrders} pedidos` },
+              {
+                label: 'Ventas',
+                val: fmtMoney(data.kpis.totalRevenue),
+                sub: (data.kpis.promoDiscounts > 0 || data.kpis.manualDiscounts > 0)
+                  ? `${data.kpis.totalOrders} ped. · Promos −${fmtMoney(data.kpis.promoDiscounts || 0)} · Manual −${fmtMoney(data.kpis.manualDiscounts || 0)}`
+                  : `${data.kpis.totalOrders} pedidos`
+              },
               { label: 'Unidades', val: `${data.kpis.totalUnitsSold}`, sub: `Prom. ${fmtMoney(data.kpis.avgTicket)}` },
               { label: 'Gastos', val: fmtMoney(data.kpis.totalExpenses), sub: `${data.kpis.cancelledOrders} anulados` },
               { label: 'Neto', val: fmtMoney(data.kpis.netCashResult), sub: `Efectivo ${fmtMoney(data.byPayment.Efectivo)}`, highlight: true, tip: 'Ventas totales menos gastos registrados. No descuenta lo que rendís a la franquicia.' }
@@ -178,6 +184,24 @@ export default function ReportsPage() {
                       </div>
                     ))
                   )}
+                </div>
+              )}
+
+              {data.outflows && data.outflows.totalUnits > 0 && (
+                <div className="bg-white border border-[#E4DDD3] rounded-2xl p-3.5 shadow-xs space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <h2 className="font-semibold text-sm text-[#1C1917]">Salidas sin venta</h2>
+                    <span className="font-semibold text-[#B91C1C] tabular-nums">{data.outflows.totalUnits} u.</span>
+                  </div>
+                  {(data.outflows.byReason || []).map((r) => (
+                    <div key={r.reason} className="flex justify-between items-center py-1 border-b border-[#F0EBE3] last:border-0 gap-2">
+                      <span className="text-[#57534E] truncate">{r.reason}</span>
+                      <span className="tabular-nums shrink-0">
+                        <strong>{r.units} u.</strong>
+                        {r.estimatedValue > 0 && <span className="text-[#A8A29E] ml-1">({fmtMoney(r.estimatedValue)})</span>}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               )}
 

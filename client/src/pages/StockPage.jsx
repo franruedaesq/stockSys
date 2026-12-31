@@ -9,11 +9,12 @@ import { Modal } from '../components/ui.jsx';
 import StockIntakeModal from '../components/StockIntakeModal.jsx';
 import FreezerAuditModal from '../components/FreezerAuditModal.jsx';
 import ReorderModal from '../components/ReorderModal.jsx';
+import StockOutflowModal from '../components/StockOutflowModal.jsx';
 
 const MOV_LABELS = {
   in: { label: 'Ingreso', cls: 'bg-[#DCFCE7] text-[#15803D]' },
   sale: { label: 'Venta', cls: 'bg-[#E0F2FE] text-[#0369A1]' },
-  waste: { label: 'Merma', cls: 'bg-[#FEE2E2] text-[#B91C1C]' },
+  waste: { label: 'Salida s/v', cls: 'bg-[#FEE2E2] text-[#B91C1C]' },
   adjustment: { label: 'Conteo', cls: 'bg-[#FEF3C7] text-[#B45309]' },
   cancel_return: { label: 'Anulación', cls: 'bg-[#EDE9FE] text-[#6D28D9]' }
 };
@@ -24,6 +25,7 @@ export default function StockPage() {
   const supplierLedgerEnabled = Boolean(settings?.pos?.enableSupplierLedger);
   const { showToast } = useToast();
   const canEdit = user?.role === 'owner' || user?.canManageStock;
+  const canApplyDiscounts = user?.role === 'owner' || Boolean(user?.canApplyDiscounts);
 
   const [tab, setTab] = useState('freezer');
   const [summary, setSummary] = useState({ items: [], totalUnits: 0, lowCount: 0, outCount: 0, negativeCount: 0 });
@@ -39,8 +41,10 @@ export default function StockPage() {
   const [intakeProduct, setIntakeProduct] = useState(null);
   const [auditOpen, setAuditOpen] = useState(false);
   const [reorderOpen, setReorderOpen] = useState(false);
+  const [outflowOpen, setOutflowOpen] = useState(false);
+  const [outflowInitItems, setOutflowInitItems] = useState([]);
 
-  const [modal, setModal] = useState(null); // 'waste' | 'adjust' | null
+  const [modal, setModal] = useState(null); // 'adjust' | null
   const [selectedProd, setSelectedProd] = useState(null);
   const [qty, setQty] = useState('');
   const [reason, setReason] = useState('');
@@ -86,10 +90,15 @@ export default function StockPage() {
     setIntakeOpen(true);
   }
 
+  function openOutflow(prod = null) {
+    setOutflowInitItems(prod ? [{ productId: prod.id, qty: 1 }] : []);
+    setOutflowOpen(true);
+  }
+
   function openModal(type, prod = null) {
     setSelectedProd(prod || summary.items[0] || null);
     setQty(type === 'adjust' && prod ? String(Math.max(0, prod.stock)) : '');
-    setReason(type === 'waste' ? 'Rotura / Quemada' : 'Conteo físico');
+    setReason('Conteo físico');
     setNote('');
     setModal(type);
   }
@@ -97,13 +106,7 @@ export default function StockPage() {
   async function submitModal(e) {
     e.preventDefault();
     try {
-      if (modal === 'waste') {
-        await apiFetch('/api/stock/waste', {
-          method: 'POST',
-          body: { productId: selectedProd.id, qty: Number(qty), reason, note }
-        });
-        showToast(`Merma registrada en ${selectedProd.name}`, { type: 'success' });
-      } else if (modal === 'adjust') {
+      if (modal === 'adjust') {
         await apiFetch('/api/stock/adjust', {
           method: 'POST',
           body: { productId: selectedProd.id, countedStock: Number(qty), reason, note }
@@ -128,36 +131,42 @@ export default function StockPage() {
           <span className="text-xs text-[#78716C] tabular-nums">{summary.totalUnits} u. en freezer</span>
         </div>
 
-        {canEdit && (
+        {(canEdit || canApplyDiscounts) && (
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <button
-              type="button"
-              onClick={() => openIntake(null)}
-              className="px-3 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-medium cursor-pointer"
-            >
-              + Remito / Ingreso
-            </button>
-            <button
-              type="button"
-              onClick={() => setAuditOpen(true)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-[#E4DDD3] hover:border-[#C9C1B6] text-[#44403C] font-medium cursor-pointer"
-            >
-              <ClipboardList className="w-3.5 h-3.5" /> Conteo freezer
-            </button>
-            <button
-              type="button"
-              onClick={() => setReorderOpen(true)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-[#E4DDD3] hover:border-[#15803D] text-[#44403C] hover:text-[#15803D] font-medium cursor-pointer"
-            >
-              <MessageCircle className="w-3.5 h-3.5" /> Pedido WhatsApp
-            </button>
-            <button
-              type="button"
-              onClick={() => openModal('waste')}
-              className="px-3 py-1.5 rounded-lg bg-white border border-[#E4DDD3] hover:border-[#C9C1B6] text-[#44403C] font-medium cursor-pointer"
-            >
-              Merma
-            </button>
+            {canEdit && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openIntake(null)}
+                  className="px-3 py-1.5 rounded-lg bg-[#D95D39] hover:bg-[#C24D2B] text-white font-medium cursor-pointer"
+                >
+                  + Remito / Ingreso
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAuditOpen(true)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-[#E4DDD3] hover:border-[#C9C1B6] text-[#44403C] font-medium cursor-pointer"
+                >
+                  <ClipboardList className="w-3.5 h-3.5" /> Conteo freezer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReorderOpen(true)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-[#E4DDD3] hover:border-[#15803D] text-[#44403C] hover:text-[#15803D] font-medium cursor-pointer"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" /> Pedido WhatsApp
+                </button>
+              </>
+            )}
+            {canApplyDiscounts && (
+              <button
+                type="button"
+                onClick={() => openOutflow(null)}
+                className="px-3 py-1.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] hover:bg-[#FEE2E2] text-[#B91C1C] font-medium cursor-pointer"
+              >
+                Salida sin venta
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -265,7 +274,7 @@ export default function StockPage() {
                 <th className="px-3 py-2.5 text-right">Ventas</th>
                 <th className="px-3 py-2.5 text-right">Mermas</th>
                 <th className="px-3 py-2.5 text-center">Estado</th>
-                {canEdit && <th className="px-3.5 py-2.5 text-right">Acciones</th>}
+                {(canEdit || canApplyDiscounts) && <th className="px-3.5 py-2.5 text-right">Acciones</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[#F0EBE3]">
@@ -309,33 +318,39 @@ export default function StockPage() {
                        item.status === 'out' ? 'Agotada' : 'Libre'}
                     </span>
                   </td>
-                  {canEdit && (
+                  {(canEdit || canApplyDiscounts) && (
                     <td className="px-3.5 py-2 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openIntake(item)}
-                          title="Sumar stock / remito"
-                          className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#15803D] hover:text-[#15803D] inline-flex items-center justify-center text-[#57534E] cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openModal('waste', item)}
-                          title="Registrar merma"
-                          className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#B91C1C] hover:text-[#B91C1C] inline-flex items-center justify-center text-[#57534E] cursor-pointer"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openModal('adjust', item)}
-                          title="Ajuste por conteo"
-                          className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] hover:text-[#1C1917] inline-flex items-center justify-center text-[#57534E] cursor-pointer"
-                        >
-                          <Pencil className="w-3 h-3" />
-                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => openIntake(item)}
+                            title="Sumar stock / remito"
+                            className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#15803D] hover:text-[#15803D] inline-flex items-center justify-center text-[#57534E] cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {canApplyDiscounts && (
+                          <button
+                            type="button"
+                            onClick={() => openOutflow(item)}
+                            title="Registrar salida sin venta"
+                            className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#B91C1C] hover:text-[#B91C1C] inline-flex items-center justify-center text-[#57534E] cursor-pointer"
+                          >
+                            <Minus className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => openModal('adjust', item)}
+                            title="Ajuste por conteo"
+                            className="w-7 h-7 rounded-lg border border-[#E4DDD3] bg-white hover:border-[#292524] hover:text-[#1C1917] inline-flex items-center justify-center text-[#57534E] cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   )}
@@ -482,12 +497,24 @@ export default function StockPage() {
         onClose={() => setReorderOpen(false)}
       />
 
-      {/* Quick Waste / Single Adjust Modal */}
+      {/* Multi-item Salida sin venta ($0) Modal */}
+      {canApplyDiscounts && (
+        <StockOutflowModal
+          open={outflowOpen}
+          onClose={() => setOutflowOpen(false)}
+          mode="stock"
+          products={products}
+          initialItems={outflowInitItems}
+          onSuccess={load}
+        />
+      )}
+
+      {/* Quick Single Adjust Modal */}
       <Modal
         open={Boolean(modal)}
         onClose={() => setModal(null)}
         maxWidth="max-w-md"
-        title={modal === 'waste' ? 'Registrar merma' : 'Ajuste rápido de stock'}
+        title="Ajuste rápido de stock"
       >
         <form onSubmit={submitModal} className="space-y-3.5 text-xs">
           <div>

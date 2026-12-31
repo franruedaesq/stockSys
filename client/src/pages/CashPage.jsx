@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowLeftRight, Ban, Copy, Lock, Plus, Printer, Trash2, Unlock } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowLeftRight, Ban, Camera, Copy, Lock, Plus, Printer, Trash2, Unlock } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { fmtDateTime, fmtMoney, fmtShortMoney, todayISO } from '../lib/format.js';
+import { compressImageFiles } from '../lib/imageCompress.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
@@ -17,6 +18,9 @@ export default function CashPage({ onRefreshOven }) {
   const { settings } = useSettings();
   const { showToast } = useToast();
   const canCancel = user?.role === 'owner' || user?.canCancelOrders;
+  const aiEnabled = Boolean(settings?.ai?.enabled);
+  const expPhotoRef = useRef(null);
+  const [parsingExpPhoto, setParsingExpPhoto] = useState(false);
 
   const [session, setSession] = useState(null);
   const [orders, setOrders] = useState([]);
@@ -154,6 +158,28 @@ export default function CashPage({ onRefreshOven }) {
       await load();
     } catch (err) {
       showToast(err.message, { type: 'error' });
+    }
+  }
+
+  async function handleExpensePhoto(e) {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    e.target.value = '';
+    setParsingExpPhoto(true);
+    try {
+      const compressed = await compressImageFiles(files, { maxFiles: 3 });
+      const res = await apiFetch('/api/ai/parse-expense', {
+        method: 'POST',
+        body: { images: compressed.map((p) => ({ mimeType: p.mimeType, base64: p.base64 })) }
+      });
+      if (res.amount > 0) setExpAmount(String(res.amount));
+      if (res.category) setExpCat(res.category);
+      if (res.description) setExpDesc(res.description);
+      showToast('Ticket leído · Revisá los datos y tocá Agregar', { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setParsingExpPhoto(false);
     }
   }
 
@@ -357,9 +383,24 @@ export default function CashPage({ onRefreshOven }) {
           <div className="grid grid-cols-1 lg:grid-cols-[340px_minmax(0,1fr)] gap-4 items-start">
             {/* Expenses */}
             <div className="bg-white border border-[#E4DDD3] rounded-2xl p-3.5 shadow-xs space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="font-semibold text-sm text-[#1C1917]">Gastos</h2>
-                <span className="text-xs font-medium text-[#B91C1C] tabular-nums">−{fmtMoney(session.totalExpenses)}</span>
+                <div className="flex items-center gap-2">
+                  {aiEnabled && (
+                    <>
+                      <input ref={expPhotoRef} type="file" accept="image/*" onChange={handleExpensePhoto} className="hidden" />
+                      <button
+                        type="button"
+                        disabled={parsingExpPhoto}
+                        onClick={() => expPhotoRef.current?.click()}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#F3D7CA] bg-[#FFF7F2] hover:border-[#D95D39] text-[#B84323] text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <Camera className="w-3 h-3" /> {parsingExpPhoto ? 'Leyendo...' : 'Foto ticket'}
+                      </button>
+                    </>
+                  )}
+                  <span className="text-xs font-medium text-[#B91C1C] tabular-nums">−{fmtMoney(session.totalExpenses)}</span>
+                </div>
               </div>
 
               <form onSubmit={handleAddExpense} className="space-y-2 text-xs">
@@ -421,9 +462,20 @@ export default function CashPage({ onRefreshOven }) {
 
             {/* Orders */}
             <div className="bg-white border border-[#E4DDD3] rounded-2xl shadow-xs overflow-x-auto">
-              <div className="px-3.5 py-2.5 border-b border-[#EFEAE2] flex items-center justify-between">
+              <div className="px-3.5 py-2.5 border-b border-[#EFEAE2] flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-semibold text-sm text-[#1C1917]">Pedidos</h2>
-                {!isBlind && <span className="text-xs font-medium text-[#57534E] tabular-nums">Total {fmtMoney(session.totalSales)}</span>}
+                {!isBlind && (
+                  <div className="flex flex-wrap items-center gap-2.5 text-xs tabular-nums">
+                    {(session.promoDiscountTotal > 0 || session.manualDiscountTotal > 0) && (
+                      <span className="text-[#15803D]">
+                        {session.promoDiscountTotal > 0 && `Promos −${fmtMoney(session.promoDiscountTotal)}`}
+                        {session.promoDiscountTotal > 0 && session.manualDiscountTotal > 0 && ' · '}
+                        {session.manualDiscountTotal > 0 && `Desc. manual −${fmtMoney(session.manualDiscountTotal)}`}
+                      </span>
+                    )}
+                    <span className="font-medium text-[#57534E]">Total {fmtMoney(session.totalSales)}</span>
+                  </div>
+                )}
               </div>
               <table className="w-full text-xs">
                 <thead className="bg-[#FAF8F5] border-b border-[#EFEAE2] text-[#78716C] font-medium text-left">
@@ -442,7 +494,23 @@ export default function CashPage({ onRefreshOven }) {
                   ) : orders.map((o) => (
                     <tr key={o.id} className={o.status === 'cancelled' ? 'opacity-45 bg-[#FAF8F5]' : 'hover:bg-[#FAF8F5]'}>
                       <td className="px-3.5 py-2 font-medium tabular-nums">#{o.order_number}</td>
-                      <td className="px-3 py-2 text-[#44403C]">{o.items.map((i) => `${i.qty}× ${i.product_name}`).join(', ')}</td>
+                      <td className="px-3 py-2 text-[#44403C]">
+                        <div>{o.items.map((i) => `${i.qty}× ${i.product_name}`).join(', ')}</div>
+                        {!isBlind && (o.promo_discount > 0 || o.manual_discount > 0) && (
+                          <div className="flex flex-wrap gap-1 mt-0.5 text-[10px]">
+                            {o.promo_discount > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#DCFCE7] text-[#15803D] font-medium">
+                                {o.promo_label || 'Promo'} −{fmtMoney(o.promo_discount)}
+                              </span>
+                            )}
+                            {o.manual_discount > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] font-medium">
+                                Desc.{o.manual_discount_reason ? ` (${o.manual_discount_reason})` : ''} −{fmtMoney(o.manual_discount)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
                       {!isBlind && <td className="px-3 py-2 text-[#57534E]">{o.payment_method === 'Transferencia / QR' ? 'Transf./QR' : o.payment_method}</td>}
                       {!isBlind && <td className="px-3 py-2 text-right font-semibold tabular-nums">{fmtMoney(o.total)}</td>}
                       <td className="px-3 py-2 text-center">

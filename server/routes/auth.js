@@ -15,7 +15,7 @@ export function createAuthRouter(db) {
   // Public list for PIN login selector (name + role only)
   router.get('/auth/users', (req, res) => {
     const rows = db.prepare(`
-      SELECT id, name, role, can_manage_stock, can_cancel_orders, can_configure_pos, active, created_at
+      SELECT id, name, role, can_manage_stock, can_cancel_orders, can_configure_pos, can_apply_discounts, active, created_at
       FROM users WHERE active = 1 ORDER BY role DESC, id ASC
     `).all();
     res.json(rows.map(sanitizeUser));
@@ -61,7 +61,15 @@ export function createAuthRouter(db) {
   });
 
   router.post('/users', requireAuth(db), requireOwner, (req, res) => {
-    const { name, role = 'employee', pin, canManageStock = true, canCancelOrders = false, canConfigurePos = false } = req.body || {};
+    const {
+      name,
+      role = 'employee',
+      pin,
+      canManageStock = true,
+      canCancelOrders = false,
+      canConfigurePos = false,
+      canApplyDiscounts = false
+    } = req.body || {};
     if (!name || !String(name).trim()) {
       return res.status(400).json({ error: 'El nombre es obligatorio.' });
     }
@@ -74,15 +82,16 @@ export function createAuthRouter(db) {
 
     try {
       const result = db.prepare(`
-        INSERT INTO users (name, role, pin_hash, can_manage_stock, can_cancel_orders, can_configure_pos, active)
-        VALUES (?, ?, ?, ?, ?, ?, 1)
+        INSERT INTO users (name, role, pin_hash, can_manage_stock, can_cancel_orders, can_configure_pos, can_apply_discounts, active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
       `).run(
         String(name).trim(),
         role,
         hashPin(String(pin)),
         canManageStock ? 1 : 0,
         canCancelOrders ? 1 : 0,
-        role === 'owner' || canConfigurePos ? 1 : 0
+        role === 'owner' || canConfigurePos ? 1 : 0,
+        role === 'owner' || canApplyDiscounts ? 1 : 0
       );
       const created = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid));
       return res.status(201).json(sanitizeUser(created));
@@ -99,7 +108,7 @@ export function createAuthRouter(db) {
     const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
     if (!existing) return res.status(404).json({ error: 'Usuario no encontrado.' });
 
-    const { name, role, pin, canManageStock, canCancelOrders, canConfigurePos, active } = req.body || {};
+    const { name, role, pin, canManageStock, canCancelOrders, canConfigurePos, canApplyDiscounts, active } = req.body || {};
     if (pin !== undefined && pin !== '' && !/^\d{4,6}$/.test(String(pin))) {
       return res.status(400).json({ error: 'El PIN debe tener entre 4 y 6 dígitos.' });
     }
@@ -122,6 +131,7 @@ export function createAuthRouter(db) {
           can_manage_stock = ?,
           can_cancel_orders = ?,
           can_configure_pos = ?,
+          can_apply_discounts = ?,
           active = ?
       WHERE id = ?
     `).run(
@@ -131,6 +141,7 @@ export function createAuthRouter(db) {
       canManageStock !== undefined ? (canManageStock ? 1 : 0) : existing.can_manage_stock,
       canCancelOrders !== undefined ? (canCancelOrders ? 1 : 0) : existing.can_cancel_orders,
       nextRole === 'owner' ? 1 : (canConfigurePos !== undefined ? (canConfigurePos ? 1 : 0) : existing.can_configure_pos),
+      nextRole === 'owner' ? 1 : (canApplyDiscounts !== undefined ? (canApplyDiscounts ? 1 : 0) : existing.can_apply_discounts),
       nextActive,
       id
     );

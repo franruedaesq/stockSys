@@ -20,7 +20,8 @@ import {
 } from '../server/services/escpos.js';
 import { buildAfipQrUrl, defaultFiscalProvider } from '../server/services/fiscalProvider.js';
 import { createMercadoPagoProvider } from '../server/services/mercadopagoProvider.js';
-import { createLogger, redactSensitive } from '../server/services/logger.js';
+import { createLogger, redactSensitive, sanitizeString } from '../server/services/logger.js';
+import { parseArsAmount, reconcileAuditPasses } from '../server/services/aiProvider.js';
 import { printDocument } from '../server/services/printer.js';
 
 async function startTestServer(runtime = {}) {
@@ -484,7 +485,7 @@ test('printer calibration ticket, cut modes, 42/48 cols, codePages, and electron
   }
 });
 
-test('SQLite migration v1 -> v4 preserves existing data, creates backups, and sets user_version = 4', () => {
+test('SQLite migration v1 -> v5 preserves existing data, creates backups, and sets user_version = 5', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-mig-test-'));
   const dbFile = path.join(tmpDir, 'legacy.db');
   try {
@@ -506,9 +507,9 @@ test('SQLite migration v1 -> v4 preserves existing data, creates backups, and se
     `);
     raw.close();
 
-    // Open with openDatabase -> triggers v1 -> v2 -> v3 -> v4 migration + backups
+    // Open with openDatabase -> triggers v1 -> v2 -> v3 -> v4 -> v5 migration + backups
     const migrated = openDatabase(dbFile);
-    assert.equal(getSchemaVersion(migrated), 4);
+    assert.equal(getSchemaVersion(migrated), 5);
     assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
     const expectedTables = ['scheduled_orders', 'day_events', 'customers', 'stock_receipts', 'combos', 'combo_items', 'fiscal_invoices'];
     const existingTables = new Set(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
@@ -548,6 +549,8 @@ test('SQLite migration v1 -> v4 preserves existing data, creates backups, and se
     assert.equal(backupsV2.length, 1);
     const backupsV4 = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v4'));
     assert.equal(backupsV4.length, 1);
+    const backupsV5 = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v5'));
+    assert.equal(backupsV5.length, 1);
     migrated.close();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1651,7 +1654,7 @@ test('Black-box logger: daily file, REF, 5MB rotation, 14-day pruning, strict re
     assert.ok((diagRes.headers.get('content-type') || '').includes('text/plain'));
     const diagText = await diagRes.text();
     assert.ok(diagText.includes('REPORTE DE DIAGNÓSTICO'));
-    assert.ok(diagText.includes('Esquema (user_version): v4'));
+    assert.ok(diagText.includes('Esquema (user_version): v5'));
     assert.ok(diagText.includes('Integridad FK (foreign_key_check): OK'));
     assert.ok(diagText.includes('Cobrar $16.800'));
     assert.equal(diagText.includes(ownerToken), false);
@@ -1671,6 +1674,950 @@ test('Black-box logger: daily file, REF, 5MB rotation, 14-day pruning, strict re
     assert.equal(got429, true, 'client-log must rate-limit floods with 429');
   } finally {
     await close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.0 SQLite migration v4 -> v5 creates pre-migrate-v5 backup, preserves data, and passes foreign_key_check', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-mig-v5-'));
+  const dbFile = path.join(tmpDir, 'v4.db');
+  try {
+    // Build a realistic v4 database
+    const dbV4 = openDatabase(dbFile);
+    seedDatabase(dbV4);
+    // Simulate a v4 state: insert a pre-v5 order with discount=1200 (promo_discount=0) and downgrade user_version to 4
+    const ownerRowV4 = dbV4.prepare("SELECT id FROM users WHERE role = 'owner'").get();
+    dbV4.prepare(`
+      INSERT INTO orders (order_number, user_id, subtotal, discount, promo_discount, manual_discount, total, payment_method)
+      VALUES (999, ?, 13200, 1200, 0, 0, 12000, 'Efectivo')
+    `).run(ownerRowV4.id);
+    dbV4.exec('PRAGMA foreign_keys = OFF;');
+    dbV4.exec(`
+      CREATE TABLE promo_rules_old (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        category_id INTEGER,
+        min_qty INTEGER NOT NULL CHECK (min_qty >= 2),
+        discount_type TEXT NOT NULL CHECK (discount_type IN ('fixed_total', 'percent', 'per_unit')),
+        discount_value INTEGER NOT NULL CHECK (discount_value >= 0),
+        active INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (category_id) REFERENCES categories(id)
+      );
+      INSERT INTO promo_rules_old (id, name, category_id, min_qty, discount_type, discount_value, active)
+      SELECT id, name, category_id, min_qty, discount_type, discount_value, active FROM promo_rules;
+      DROP TABLE promo_rules;
+      ALTER TABLE promo_rules_old RENAME TO promo_rules;
+      PRAGMA user_version = 4;
+    `);
+    dbV4.exec('PRAGMA foreign_keys = ON;');
+    dbV4.close();
+
+    // Re-open to trigger v4 -> v5 migration
+    const dbV5 = openDatabase(dbFile);
+    assert.equal(getSchemaVersion(dbV5), 5);
+    assert.deepEqual(dbV5.prepare('PRAGMA foreign_key_check').all(), []);
+
+    const backupsV5 = fs.readdirSync(path.join(tmpDir, 'backups')).filter((f) => f.includes('pre-migrate-v5'));
+    assert.equal(backupsV5.length, 1);
+
+    const owner = dbV5.prepare("SELECT can_apply_discounts FROM users WHERE role = 'owner'").get();
+    const emp = dbV5.prepare("SELECT can_apply_discounts FROM users WHERE role = 'employee'").get();
+    assert.equal(owner.can_apply_discounts, 1);
+    assert.equal(emp.can_apply_discounts, 0);
+
+    const prCols = new Set(dbV5.prepare('PRAGMA table_info(promo_rules)').all().map((c) => c.name));
+    assert.ok(prCols.has('promo_kind'));
+    assert.ok(prCols.has('tiers_json'));
+    assert.ok(prCols.has('product_ids_json'));
+    assert.ok(prCols.has('days_of_week_json'));
+    assert.ok(prCols.has('payment_method'));
+
+    const ordCols = new Set(dbV5.prepare('PRAGMA table_info(orders)').all().map((c) => c.name));
+    assert.ok(ordCols.has('promo_discount'));
+    assert.ok(ordCols.has('promo_label'));
+    assert.ok(ordCols.has('manual_discount'));
+    assert.ok(ordCols.has('manual_discount_reason'));
+
+    const promosCount = dbV5.prepare('SELECT COUNT(*) AS c FROM promo_rules').get().c;
+    assert.ok(promosCount >= 1);
+
+    // Pre-v5 order with discount=1200 must have promo_discount backfilled to 1200
+    const migratedOrd = dbV5.prepare('SELECT discount, promo_discount, manual_discount FROM orders WHERE order_number = 999').get();
+    assert.equal(migratedOrd.discount, 1200);
+    assert.equal(migratedOrd.promo_discount, 1200);
+    assert.equal(migratedOrd.manual_discount, 0);
+    dbV5.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.0 Smart Promos: separate packs (8, 14, 18, 10+2, 6+6, excl. bebidas/pizzas), weekday filter, payment filter, and overlap rule', async () => {
+  let fakeNow = new Date('2026-12-29T12:00:00'); // 2026-12-29 is Tuesday (ISO weekday 2)
+  const { req, close } = await startTestServer({ now: () => fakeNow });
+  try {
+    const ownerToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } })).data.token;
+    const cats = (await req('/api/categories', { token: ownerToken })).data;
+    const bebidasCat = cats.find((c) => c.slug === 'bebidas');
+    const pizzasCat = cats.find((c) => c.slug === 'pizzas');
+
+    // Create Beverage ($2.000) and Pizza ($12.000)
+    const coca = (await req('/api/products', {
+      method: 'POST',
+      token: ownerToken,
+      body: { categoryId: bebidasCat.id, code: 'CC', name: 'Coca 500', price: 2000, stock: 20, trackStock: true }
+    })).data;
+    const muzza = (await req('/api/products', {
+      method: 'POST',
+      token: ownerToken,
+      body: { categoryId: pizzasCat.id, code: 'MZ', name: 'Pizza Muzzarella', price: 12000, stock: 10, trackStock: true }
+    })).data;
+
+    // Set Comunes to $2.200 and Especiales to $2.700
+    const allProds = (await req('/api/products', { token: ownerToken })).data;
+    const comunes = allProds.filter((p) => ['carnes', 'quesos', 'verduras', 'pasteles'].includes(p.categorySlug));
+    const especiales = allProds.filter((p) => p.categorySlug === 'especiales');
+    for (const p of comunes) {
+      await req(`/api/products/${p.id}`, { method: 'PATCH', token: ownerToken, body: { price: 2200 } });
+    }
+    for (const p of especiales) {
+      await req(`/api/products/${p.id}`, { method: 'PATCH', token: ownerToken, body: { price: 2700 } });
+    }
+
+    const cri = comunes.find((p) => p.code === 'CR');
+    const po = comunes.find((p) => p.code === 'PO');
+    const ar = especiales.find((p) => p.code === 'AR');
+    const cl = especiales.find((p) => p.code === 'CL');
+
+    // Create Pack Comunes (6=$12.000, 12=$23.000) and Pack Especiales (6=$16.000, 12=$32.000)
+    const packCom = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Pack Comunes',
+        promoKind: 'pack',
+        productIds: comunes.map((p) => p.id),
+        tiers: [{ qty: 6, price: 12000 }, { qty: 12, price: 23000 }],
+        active: true
+      }
+    });
+    assert.equal(packCom.status, 201);
+
+    const packEsp = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Pack Especiales',
+        promoKind: 'pack',
+        productIds: especiales.map((p) => p.id),
+        tiers: [{ qty: 6, price: 16000 }, { qty: 12, price: 32000 }],
+        active: true
+      }
+    });
+    assert.equal(packEsp.status, 201);
+
+    const createOrd = async (items, paymentMethod = 'Tarjeta') => {
+      const r = await req('/api/orders', {
+        method: 'POST',
+        token: ownerToken,
+        body: { items, paymentMethod, skipPrint: true }
+      });
+      assert.equal(r.status, 201);
+      return r.data.order;
+    };
+
+    // 8 comunes = 1x6 ($12.000) + 2x$2.200 ($4.400) = $16.400
+    const o8 = await createOrd([{ productId: cri.id, qty: 5 }, { productId: po.id, qty: 3 }]);
+    assert.equal(o8.subtotal, 17600);
+    assert.equal(o8.promo_discount, 1200);
+    assert.equal(o8.total, 16400);
+
+    // 14 comunes = 1x12 ($23.000) + 2x$2.200 ($4.400) = $27.400
+    const o14 = await createOrd([{ productId: cri.id, qty: 14 }]);
+    assert.equal(o14.total, 27400);
+    assert.equal(o14.promo_discount, 3400);
+
+    // 18 comunes = 1x12 ($23.000) + 1x6 ($12.000) = $35.000
+    const o18 = await createOrd([{ productId: cri.id, qty: 10 }, { productId: po.id, qty: 8 }]);
+    assert.equal(o18.total, 35000);
+    assert.equal(o18.promo_discount, 4600);
+
+    // 10 comunes + 2 especiales = ($12.000 + 4*$2.200) + (2*$2.700) = $20.800 + $5.400 = $26.200
+    const o10_2 = await createOrd([{ productId: cri.id, qty: 10 }, { productId: ar.id, qty: 2 }]);
+    assert.equal(o10_2.total, 26200);
+
+    // 6 comunes + 6 especiales = $12.000 + $16.000 = $28.000 (separate groups both apply)
+    const o6_6 = await createOrd([
+      { productId: cri.id, qty: 6 },
+      { productId: ar.id, qty: 3 },
+      { productId: cl.id, qty: 3 }
+    ]);
+    assert.equal(o6_6.total, 28000);
+    assert.equal(o6_6.promo_discount, 1400);
+
+    // Client audio examples:
+    // 12 comunes variadas across categories = $23.000
+    const hu = comunes.find((p) => p.code === 'HU');
+    const es = comunes.find((p) => p.code === 'ES');
+    const o12Var = await createOrd([
+      { productId: cri.id, qty: 4 },
+      { productId: po.id, qty: 3 },
+      { productId: hu.id, qty: 3 },
+      { productId: es.id, qty: 2 }
+    ]);
+    assert.equal(o12Var.subtotal, 26400);
+    assert.equal(o12Var.promo_discount, 3400);
+    assert.equal(o12Var.total, 23000);
+
+    // 9 comunes + 3 especiales = $12.000 + 3×$2.200 + 3×$2.700 = $26.700
+    const o9_3 = await createOrd([
+      { productId: cri.id, qty: 5 },
+      { productId: po.id, qty: 4 },
+      { productId: ar.id, qty: 2 },
+      { productId: cl.id, qty: 1 }
+    ]);
+    assert.equal(o9_3.subtotal, 27900);
+    assert.equal(o9_3.promo_discount, 1200);
+    assert.equal(o9_3.total, 26700);
+
+    // 2 comunes + 2 especiales = 2×$2.200 + 2×$2.700 = $9.800 (no promo)
+    const o2_2 = await createOrd([
+      { productId: cri.id, qty: 2 },
+      { productId: ar.id, qty: 2 }
+    ]);
+    assert.equal(o2_2.promo_discount, 0);
+    assert.equal(o2_2.total, 9800);
+
+    // Bundle ("Llevando X + Y") validation: < 2 slots or discountValue <= 0 rejected with 400
+    const badBundleSlots = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Combo inválido',
+        promoKind: 'bundle',
+        bundleItems: [{ label: 'Comunes', qty: 6, productIds: comunes.map((p) => p.id) }],
+        discountType: 'fixed_total',
+        discountValue: 14000,
+        active: true
+      }
+    });
+    assert.equal(badBundleSlots.status, 400);
+
+    const badBundlePrice = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Combo sin valor',
+        promoKind: 'bundle',
+        bundleItems: [
+          { label: 'Comunes', qty: 6, productIds: comunes.map((p) => p.id) },
+          { label: 'Bebida', qty: 1, productIds: [coca.id] }
+        ],
+        discountType: 'fixed_total',
+        discountValue: 0,
+        active: true
+      }
+    });
+    assert.equal(badBundlePrice.status, 400);
+
+    // Bundle promo with fixed_total: 6 Comunes + 1 Coca ($3.000) -> $14.000
+    await req(`/api/products/${coca.id}`, { method: 'PATCH', token: ownerToken, body: { price: 3000 } });
+    const bundleCoca = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Combo 6 + Coca',
+        promoKind: 'bundle',
+        bundleItems: [
+          { label: 'Comunes', qty: 6, productIds: comunes.map((p) => p.id) },
+          { label: 'Coca 500', qty: 1, productIds: [coca.id] }
+        ],
+        discountType: 'fixed_total',
+        discountValue: 14000,
+        active: true
+      }
+    });
+    assert.equal(bundleCoca.status, 201);
+
+    // 6 comunes + 1 Coca = $14.000 (regular $16.200 -> saves $2.200)
+    const ob1 = await createOrd([{ productId: cri.id, qty: 6 }, { productId: coca.id, qty: 1 }]);
+    assert.equal(ob1.subtotal, 16200);
+    assert.equal(ob1.promo_discount, 2200);
+    assert.equal(ob1.total, 14000);
+
+    // 8 comunes + 1 Coca = $14.000 + 2×$2.200 = $18.400
+    const ob2 = await createOrd([{ productId: cri.id, qty: 8 }, { productId: coca.id, qty: 1 }]);
+    assert.equal(ob2.subtotal, 20600);
+    assert.equal(ob2.promo_discount, 2200);
+    assert.equal(ob2.total, 18400);
+
+    // 12 comunes + 2 Cocas = 2 × $14.000 = $28.000 (saves $4.400)
+    const ob3 = await createOrd([{ productId: cri.id, qty: 12 }, { productId: coca.id, qty: 2 }]);
+    assert.equal(ob3.subtotal, 32400);
+    assert.equal(ob3.promo_discount, 4400);
+    assert.equal(ob3.total, 28000);
+
+    // 18 comunes + 1 Coca = 1 bundle ($14.000) + 1 pack de 12 ($23.000) = $37.000 (saves $5.600)
+    const ob4 = await createOrd([{ productId: cri.id, qty: 18 }, { productId: coca.id, qty: 1 }]);
+    assert.equal(ob4.subtotal, 42600);
+    assert.equal(ob4.promo_discount, 5600);
+    assert.equal(ob4.total, 37000);
+
+    // Bundle promo with percent: 1 Pizza ($12.000) + 2 Comunes ($4.400) -> 15% OFF ($2.460)
+    const bundlePizza = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Pizza + 2 Comunes',
+        promoKind: 'bundle',
+        bundleItems: [
+          { label: 'Pizzas', qty: 1, categoryId: pizzasCat.id },
+          { label: 'Comunes', qty: 2, productIds: comunes.map((p) => p.id) }
+        ],
+        discountType: 'percent',
+        discountValue: 15,
+        active: true
+      }
+    });
+    assert.equal(bundlePizza.status, 201);
+    const obPizza = await createOrd([{ productId: muzza.id, qty: 1 }, { productId: cri.id, qty: 2 }]);
+    assert.equal(obPizza.subtotal, 16400);
+    assert.equal(obPizza.promo_discount, 2460);
+    assert.equal(obPizza.total, 13940);
+
+    // Deactivate bundles & restore Coca price to $2.000 for the rest of the test assertions
+    await req(`/api/promos/${bundleCoca.data.id}`, { method: 'PATCH', token: ownerToken, body: { active: false } });
+    await req(`/api/promos/${bundlePizza.data.id}`, { method: 'PATCH', token: ownerToken, body: { active: false } });
+    await req(`/api/products/${coca.id}`, { method: 'PATCH', token: ownerToken, body: { price: 2000 } });
+
+    // 6 comunes + Coca ($2.000) + Pizza ($12.000) = $12.000 + $2.000 + $12.000 = $26.000
+    const oWithExtras = await createOrd([
+      { productId: cri.id, qty: 6 },
+      { productId: coca.id, qty: 1 },
+      { productId: muzza.id, qty: 1 }
+    ]);
+    assert.equal(oWithExtras.total, 26000);
+    assert.equal(oWithExtras.promo_discount, 1200);
+
+    // Overlap rule: add 5% OFF Comunes (would be $660 on 6 comunes vs $1.200 pack) -> must NOT stack; Pack ($1.200) wins!
+    const overlapPromo = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: '5% Comunes',
+        promoKind: 'product',
+        productIds: comunes.map((p) => p.id),
+        minQty: 2,
+        discountType: 'percent',
+        discountValue: 5,
+        active: true
+      }
+    });
+    assert.equal(overlapPromo.status, 201);
+    const oOverlap = await createOrd([{ productId: cri.id, qty: 6 }]);
+    assert.equal(oOverlap.promo_discount, 1200, 'Overlapping product promos must NOT stack');
+    assert.equal(oOverlap.total, 12000);
+
+    // Payment method promo: 10% OFF Efectivo stacks on top of pack total ($12.000 - 10% = $10.800)
+    // With weekday filter: Tuesday only (day 2)
+    const cashPromo = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Martes 10% Efectivo',
+        promoKind: 'payment',
+        paymentMethod: 'Efectivo',
+        discountType: 'percent',
+        discountValue: 10,
+        daysOfWeek: [2],
+        active: true
+      }
+    });
+    assert.equal(cashPromo.status, 201);
+
+    // Tuesday + Efectivo -> Pack ($12.000) + 10% OFF ($1.200) = $10.800
+    const oTueCash = await createOrd([{ productId: cri.id, qty: 6 }], 'Efectivo');
+    assert.equal(oTueCash.promo_discount, 2400);
+    assert.equal(oTueCash.total, 10800);
+
+    // Tuesday + Tarjeta -> Only Pack ($12.000)
+    const oTueCard = await createOrd([{ productId: cri.id, qty: 6 }], 'Tarjeta');
+    assert.equal(oTueCard.promo_discount, 1200);
+    assert.equal(oTueCard.total, 12000);
+
+    // Switch clock to Wednesday (2026-12-30, ISO weekday 3) + Efectivo -> Tuesday promo does NOT apply!
+    fakeNow = new Date('2026-12-30T12:00:00');
+    const oWedCash = await createOrd([{ productId: cri.id, qty: 6 }], 'Efectivo');
+    assert.equal(oWedCash.promo_discount, 1200);
+    assert.equal(oWedCash.total, 12000);
+
+    // fixed_discount payment promo ($1.500 OFF paying with Transferencia / QR)
+    const trfFixedPromo = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: '$1.500 OFF Transf.',
+        promoKind: 'payment',
+        paymentMethod: 'Transferencia / QR',
+        discountType: 'fixed_discount',
+        discountValue: 1500,
+        active: true
+      }
+    });
+    assert.equal(trfFixedPromo.status, 201);
+    const oWedTrf = await createOrd([{ productId: cri.id, qty: 6 }], 'Transferencia / QR');
+    assert.equal(oWedTrf.promo_discount, 2700, 'Pack ($1.200) + Transferencia fixed_discount ($1.500)');
+    assert.equal(oWedTrf.total, 10500);
+
+    // Pack tier validation: blank or 0 price must be rejected; percent capped at 100
+    const badPack = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Pack Gratis', promoKind: 'pack', tiers: [{ qty: 6, price: '' }, { qty: 12, price: 0 }], active: true }
+    });
+    assert.equal(badPack.status, 400);
+
+    const cappedPct = await req('/api/promos', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Exceso %', promoKind: 'payment', paymentMethod: 'Tarjeta', discountType: 'percent', discountValue: 150, active: false }
+    });
+    assert.equal(cappedPct.status, 201);
+    assert.equal(cappedPct.data.discountValue, 100);
+
+    // Scheduled orders (Encargos) must also apply active smart pack promos (12 comunes = $23.000, not $26.400)
+    const schCreate = await req('/api/scheduled-orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        customerName: 'Laura',
+        pickupDate: '2026-12-30',
+        pickupTime: '21:00',
+        items: [{ productId: cri.id, qty: 12 }]
+      }
+    });
+    assert.equal(schCreate.status, 201);
+    assert.equal(schCreate.data.total, 23000, 'Scheduled order total must include active pack promo');
+
+    const schSend = await req(`/api/scheduled-orders/${schCreate.data.id}/send-to-oven`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { paymentMethod: 'Tarjeta' }
+    });
+    assert.equal(schSend.status, 200);
+    const schOrd = (await req(`/api/orders/${schSend.data.orderId}`, { token: ownerToken })).data;
+    assert.equal(schOrd.subtotal, 26400);
+    assert.equal(schOrd.promo_discount, 3400);
+    assert.equal(schOrd.total, 23000);
+
+    // comboDiscount must be ignored when enableCombos is OFF
+    const noComboOrd = await req('/api/orders', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: cri.id, qty: 1 }], comboDiscount: 2000, paymentMethod: 'Tarjeta', skipPrint: true }
+    });
+    assert.equal(noComboOrd.status, 201);
+    assert.equal(noComboOrd.data.order.total, 2200, 'comboDiscount must be ignored when enableCombos is OFF');
+  } finally {
+    await close();
+  }
+});
+
+test('v1.2.0 Manual discounts, employee 403 vs permitted, multi-item Salida sin venta ($0) + $0 ticket + Reports breakdown', async () => {
+  const { baseUrl, req, close } = await startTestServer();
+  try {
+    const ownerToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } })).data.token;
+    const empToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } })).data.token;
+    const users = (await req('/api/users', { token: ownerToken })).data;
+    const emp = users.find((u) => u.role === 'employee');
+    assert.equal(emp.canApplyDiscounts, false);
+
+    // Open cash session
+    await req('/api/cash/open', { method: 'POST', token: ownerToken, body: { openingCash: 10000 } });
+
+    const prods = (await req('/api/products', { token: ownerToken })).data;
+    const cri = prods.find((p) => p.code === 'CR'); // $2.800, stock 24
+    const po = prods.find((p) => p.code === 'PO');  // $2.800, stock 24
+    await req(`/api/products/${cri.id}`, { method: 'PATCH', token: ownerToken, body: { franchiseCost: 1000, isConsignment: true } });
+
+    // 1. Employee WITHOUT permission gets 403 on manual discount AND Salida sin venta
+    const empDiscDenied = await req('/api/orders', {
+      method: 'POST',
+      token: empToken,
+      body: {
+        items: [{ productId: cri.id, qty: 2 }],
+        paymentMethod: 'Efectivo',
+        manualDiscountType: 'percent',
+        manualDiscountValue: 10,
+        manualDiscountReason: 'Cupón IG',
+        skipPrint: true
+      }
+    });
+    assert.equal(empDiscDenied.status, 403);
+
+    const empOutflowDenied = await req('/api/stock/outflow', {
+      method: 'POST',
+      token: empToken,
+      body: {
+        items: [{ productId: cri.id, qty: 1 }],
+        reason: 'Regalo / Cortesía',
+        skipPrint: true
+      }
+    });
+    assert.equal(empOutflowDenied.status, 403);
+
+    // 2. Owner enables canApplyDiscounts for Employee
+    const grantRes = await req(`/api/users/${emp.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { canApplyDiscounts: true }
+    });
+    assert.equal(grantRes.status, 200);
+    assert.equal(grantRes.data.canApplyDiscounts, true);
+
+    // 3. Employee WITH permission applies 15% manual discount with reason "Cupón IG"
+    const empOrderRes = await req('/api/orders', {
+      method: 'POST',
+      token: empToken,
+      body: {
+        items: [{ productId: cri.id, qty: 2 }], // $5.600 -> -15% ($840) = $4.760
+        paymentMethod: 'Efectivo',
+        manualDiscountType: 'percent',
+        manualDiscountValue: 15,
+        manualDiscountReason: 'Cupón IG',
+        skipPrint: true
+      }
+    });
+    assert.equal(empOrderRes.status, 201);
+    const ord = empOrderRes.data.order;
+    assert.equal(ord.promo_discount, 0);
+    assert.equal(ord.manual_discount, 840);
+    assert.equal(ord.manual_discount_reason, 'Cupón IG');
+    assert.equal(ord.total, 4760);
+
+    // Verify customer ticket prints Subtotal, Descuento (Cupón IG), TOTAL
+    const custEsc = buildCustomerTicket(ord, { name: 'Local Test' }, {});
+    const custHtml = buildPrintableHtml(ord, { name: 'Local Test' }, {}, 'customer');
+    assert.ok(custEsc.includes(Buffer.from('Descuento (Cup')));
+    assert.ok(custHtml.includes('Descuento (Cupón IG)'));
+    assert.ok(custHtml.includes('$4.760'));
+
+    // 4. Multi-item Salida sin venta ($0) by permitted Employee + another by Owner
+    const out1 = await req('/api/stock/outflow', {
+      method: 'POST',
+      token: empToken,
+      body: {
+        items: [
+          { productId: cri.id, qty: 2 },
+          { productId: po.id, qty: 1 }
+        ],
+        reason: 'Regalo / Cortesía',
+        note: 'Cliente VIP',
+        printTicket: true,
+        skipPrint: true
+      }
+    });
+    assert.equal(out1.status, 201);
+    assert.equal(out1.data.totalUnits, 3);
+    assert.equal(out1.data.regularValue, 8400);
+    assert.equal(out1.data.ticketOrder.total, 0);
+    assert.equal(out1.data.ticketOrder.subtotal, 8400);
+    assert.equal(out1.data.ticketOrder.manual_discount, 8400);
+
+    // Verify $0 ticket HTML & ESC/POS show regular prices - 100% discount = TOTAL $0
+    const zeroHtml = buildPrintableHtml(out1.data.ticketOrder, { name: 'Local Test' }, {}, 'customer');
+    const zeroEsc = buildCustomerTicket(out1.data.ticketOrder, { name: 'Local Test' }, {});
+    assert.ok(zeroHtml.includes('SALIDA SIN VENTA'));
+    assert.ok(zeroHtml.includes('Descuento 100% (Regalo / Cortesía)'));
+    assert.ok(zeroHtml.includes('$0'));
+    assert.ok(zeroEsc.includes(Buffer.from('SALIDA SIN VENTA')));
+    assert.ok(zeroEsc.includes(Buffer.from('$0')));
+
+    // Second outflow: Rota de fábrica + Quemada / Descarte
+    const out2 = await req('/api/stock/outflow', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: cri.id, qty: 3 }], reason: 'Rota de fábrica', skipPrint: true }
+    });
+    assert.equal(out2.status, 201);
+
+    const out3 = await req('/api/stock/outflow', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: po.id, qty: 2 }], reason: 'Quemada / Descarte', skipPrint: true }
+    });
+    assert.equal(out3.status, 201);
+
+    // Verify stock deducted properly: cri 24 - 2 (sale) - 2 (cortesía) - 3 (rota) = 17; po 24 - 1 - 2 = 21
+    const prodsAfter = (await req('/api/products', { token: ownerToken })).data;
+    assert.equal(prodsAfter.find((p) => p.id === cri.id).stock, 17);
+    assert.equal(prodsAfter.find((p) => p.id === po.id).stock, 21);
+
+    // Verify Cash revenue & Reports: outflows did NOT add Cash revenue, skew average ticket, or count as consignment sales
+    const cash = (await req('/api/cash/current', { token: ownerToken })).data.session;
+    assert.equal(cash.totalSales, 4760);
+    assert.equal(cash.validOrdersCount, 1);
+    assert.equal(cash.manualDiscountTotal, 840);
+    assert.equal(cash.promoDiscountTotal, 0);
+
+    const today = localDateString();
+    const rep = (await req(`/api/reports/overview?from=${today}&to=${today}`, { token: ownerToken })).data;
+    assert.equal(rep.kpis.totalRevenue, 4760);
+    assert.equal(rep.kpis.totalOrders, 1);
+    assert.equal(rep.kpis.avgTicket, 4760);
+    assert.equal(rep.kpis.manualDiscounts, 840);
+    assert.equal(rep.kpis.promoDiscounts, 0);
+    // Consignment netSoldUnits for cri = 2 (NOT 7!)
+    const criCons = rep.consignment.items.find((i) => i.productId === cri.id);
+    assert.equal(criCons.netSoldUnits, 2);
+    assert.equal(criCons.wasteUnits, 5);
+
+    // Fractional quantity on non-kg product in Salida sin venta must return 400
+    const badOutflowQty = await req('/api/stock/outflow', {
+      method: 'POST',
+      token: ownerToken,
+      body: { items: [{ productId: cri.id, qty: 1.5 }], reason: 'Rota de fábrica', skipPrint: true }
+    });
+    assert.equal(badOutflowQty.status, 400);
+
+    // Reports sales CSV must include separated Promo and Descuento_Manual columns
+    const salesCsvRes = await fetch(`${baseUrl}/api/reports/export/sales.csv?from=${today}&to=${today}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` }
+    });
+    assert.equal(salesCsvRes.status, 200);
+    const salesCsv = await salesCsvRes.text();
+    assert.ok(salesCsv.includes('Promo;Descuento_Manual;Motivo_Descuento'));
+    assert.ok(salesCsv.includes('Cupón IG'));
+
+    // Reports outflows breakdown by reason
+    assert.equal(rep.outflows.totalUnits, 8);
+    const byReason = Object.fromEntries(rep.outflows.byReason.map((r) => [r.reason, r]));
+    assert.equal(byReason['Regalo / Cortesía'].units, 3);
+    assert.equal(byReason['Rota de fábrica'].units, 3);
+    assert.equal(byReason['Quemada / Descarte'].units, 2);
+  } finally {
+    await close();
+  }
+});
+
+test('v1.2.0 AI Assistant: all 5 endpoints via local mock OpenAI & Gemini server, double-verification, AI OFF rejection, employee 403, and strict API key redaction', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stocksys-ai-test-'));
+  const logsDir = path.join(tmpDir, 'logs');
+  const logger = createLogger({ logsDir });
+
+  let openaiCalls = 0;
+  let geminiCalls = 0;
+  let lastAuthHeader = '';
+  let lastGeminiKeyHeader = '';
+
+  const mockAiServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {};
+      res.setHeader('Content-Type', 'application/json');
+
+      // OpenAI mock
+      if (req.url.includes('/chat/completions')) {
+        openaiCalls += 1;
+        lastAuthHeader = req.headers.authorization || '';
+        const userMsg = body.messages?.[1]?.content;
+        const textPrompt = Array.isArray(userMsg)
+          ? (userMsg.find((p) => p.type === 'text')?.text || '')
+          : String(userMsg || '');
+        const isSecondPass = textPrompt.includes('SEGUNDA LECTURA INDEPENDIENTE');
+
+        let jsonOut = { ok: true };
+        if (textPrompt.includes('remito de mercadería') || textPrompt.includes('fotos de remito')) {
+          jsonOut = isSecondPass
+            ? {
+                remitoNumber: 'R-0099',
+                supplier: 'Franquicia Central',
+                remitoDate: '2026-12-30',
+                receiptTotal: 180000,
+                items: [
+                  { code: 'CR', qty: 2, unitMode: 'box' },   // matches P1!
+                  { code: 'PO', qty: 4, unitMode: 'box' }    // mismatch: P1=3 vs P2=4!
+                ]
+              }
+            : {
+                remitoNumber: 'R-0099',
+                supplier: 'Franquicia Central',
+                remitoDate: '2026-12-30',
+                receiptTotal: 180000,
+                items: [
+                  { code: 'CR', qty: 2, unitMode: 'box' },
+                  { code: 'PO', qty: 3, unitMode: 'box' }
+                ]
+              };
+        } else if (textPrompt.includes('conteo de freezer')) {
+          jsonOut = isSecondPass
+            ? {
+                items: [
+                  { code: 'CR', boxes: 2, loose: 10 },  // matches P1!
+                  { code: 'HU', boxes: 1, loose: 8 }    // mismatch: P1=5 vs P2=8!
+                ]
+              }
+            : {
+                items: [
+                  { code: 'CR', boxes: 2, loose: 10 },
+                  { code: 'HU', boxes: 1, loose: 5 }
+                ]
+              };
+        } else if (textPrompt.includes('lista de precios')) {
+          jsonOut = {
+            items: [
+              { code: 'CR', name: 'Carne Criolla', category: 'Carnes', price: 3100 },
+              { code: '', name: 'Vacío y Provoleta', category: 'Especiales', price: 3800 }
+            ]
+          };
+        } else if (textPrompt.includes('comprobante de gasto')) {
+          jsonOut = {
+            amount: 14500,
+            description: 'Verdulería Don Pepe - cebollas',
+            category: 'insumos',
+            date: '2026-12-30'
+          };
+        }
+
+        res.end(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify(jsonOut) } }]
+        }));
+        return;
+      }
+
+      // Gemini mock
+      if (req.url.includes(':generateContent')) {
+        geminiCalls += 1;
+        lastGeminiKeyHeader = req.headers['x-goog-api-key'] || '';
+        const textPrompt = body.contents?.[0]?.parts?.[0]?.text || '';
+        let jsonOut = { ok: true };
+        if (textPrompt.includes('pedido recibido por WhatsApp')) {
+          jsonOut = {
+            customerName: 'Marcos',
+            customerPhone: '3515550000',
+            cooking: 'Horneadas',
+            note: 'Separar picantes',
+            pickupDate: '2026-12-30',
+            pickupTime: '21:30',
+            items: [
+              { code: 'CR', qty: 6 },
+              { code: 'PO', qty: 4 },
+              { code: '', name: 'Empanada Galáctica', qty: 2 }
+            ]
+          };
+        }
+        res.end(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(jsonOut) }] } }]
+        }));
+        return;
+      }
+
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'not found' }));
+    });
+  });
+
+  await new Promise((resolve) => mockAiServer.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockAiServer.address().port;
+  const mockBase = `http://127.0.0.1:${mockPort}`;
+
+  const { baseUrl, req, close } = await startTestServer({
+    logsDir,
+    logger,
+    userDataDir: tmpDir,
+    aiEndpoints: { openaiBaseUrl: mockBase, geminiBaseUrl: mockBase }
+  });
+
+  const FAKE_OPENAI_KEY = 'sk-proj-supersecretkey998877665544';
+  const FAKE_GEMINI_KEY = 'AIzaSyFakeSecretGeminiKey9988776655';
+  const FAKE_IMG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+  try {
+    const ownerToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '1234' } })).data.token;
+    const empToken = (await req('/api/auth/login', { method: 'POST', body: { pin: '0000' } })).data.token;
+    const users = (await req('/api/users', { token: ownerToken })).data;
+    const emp = users.find((u) => u.role === 'employee');
+
+    // 1. Default AI is OFF and endpoints reject with 400
+    const initSettings = (await req('/api/settings', { token: ownerToken })).data;
+    assert.equal(initSettings.ai.enabled, false);
+    assert.equal(initSettings.ai.hasApiKey, false);
+    assert.equal('apiKey' in initSettings.ai, false);
+
+    const offReject = await req('/api/ai/parse-whatsapp-order', {
+      method: 'POST',
+      token: ownerToken,
+      body: { text: '6 criollas' }
+    });
+    assert.equal(offReject.status, 400);
+
+    // 2. Employee gets 403 on AI settings, test connection, and price-list
+    assert.equal((await req('/api/settings/ai', { method: 'PUT', token: empToken, body: { enabled: true } })).status, 403);
+    assert.equal((await req('/api/ai/test', { method: 'POST', token: empToken, body: {} })).status, 403);
+    assert.equal((await req('/api/ai/parse-price-list', { method: 'POST', token: empToken, body: { images: [FAKE_IMG] } })).status, 403);
+
+    // 3. Configure OpenAI + test connection + verify API key is NEVER returned in full
+    const savedAi = await req('/api/settings/ai', {
+      method: 'PUT',
+      token: ownerToken,
+      body: {
+        enabled: true,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        apiKey: FAKE_OPENAI_KEY,
+        doubleVerify: true
+      }
+    });
+    assert.equal(savedAi.status, 200);
+    assert.equal(savedAi.data.enabled, true);
+    assert.equal(savedAi.data.hasApiKey, true);
+    assert.equal(savedAi.data.apiKeyMasked, '••••5544');
+    assert.equal(JSON.stringify(savedAi.data).includes(FAKE_OPENAI_KEY), false);
+
+    const checkSettings = (await req('/api/settings', { token: ownerToken })).data;
+    assert.equal(JSON.stringify(checkSettings).includes(FAKE_OPENAI_KEY), false);
+
+    const testOpenAi = await req('/api/ai/test', { method: 'POST', token: ownerToken, body: {} });
+    assert.equal(testOpenAi.status, 200);
+    assert.equal(testOpenAi.data.ok, true);
+    assert.equal(lastAuthHeader, `Bearer ${FAKE_OPENAI_KEY}`);
+
+    // 4. Endpoint 1: Foto de Remito (2-pass double verification: CR matches, PO mismatches)
+    const remitoRes = await req('/api/ai/parse-remito', {
+      method: 'POST',
+      token: ownerToken,
+      body: { images: [FAKE_IMG], defaultUnitMode: 'box' }
+    });
+    assert.equal(remitoRes.status, 200);
+    assert.equal(remitoRes.data.doubleVerified, true);
+    assert.equal(remitoRes.data.meta.remitoNumber, 'R-0099');
+    assert.equal(remitoRes.data.meta.supplier, 'Franquicia Central');
+    const crLine = remitoRes.data.lines.find((l) => l.productCode === 'CR');
+    const poLine = remitoRes.data.lines.find((l) => l.productCode === 'PO');
+    assert.equal(crLine.verifyStatus, 'verified');
+    assert.equal(poLine.verifyStatus, 'mismatch');
+    assert.ok(poLine.mismatchDetail.includes('P1: 3') && poLine.mismatchDetail.includes('P2: 4'));
+
+    // 5. Endpoint 2: Foto de Conteo de Freezer (2-pass double verification: CR verified, HU mismatch)
+    const auditRes = await req('/api/ai/parse-freezer-audit', {
+      method: 'POST',
+      token: ownerToken,
+      body: { images: [FAKE_IMG] }
+    });
+    assert.equal(auditRes.status, 200);
+    const crAudit = auditRes.data.items.find((i) => i.productCode === 'CR');
+    const huAudit = auditRes.data.items.find((i) => i.productCode === 'HU');
+    assert.equal(crAudit.verifyStatus, 'verified');
+    assert.equal(crAudit.boxes, 2);
+    assert.equal(crAudit.loose, 10);
+    assert.equal(huAudit.verifyStatus, 'mismatch');
+    assert.ok(huAudit.mismatchDetail.includes('P1:') && huAudit.mismatchDetail.includes('P2:'));
+
+    // Employee without stock permission gets 403 on stock AI endpoints
+    await req(`/api/users/${emp.id}`, { method: 'PATCH', token: ownerToken, body: { canManageStock: false } });
+    assert.equal((await req('/api/ai/parse-remito', { method: 'POST', token: empToken, body: { images: [FAKE_IMG] } })).status, 403);
+    assert.equal((await req('/api/ai/parse-freezer-audit', { method: 'POST', token: empToken, body: { images: [FAKE_IMG] } })).status, 403);
+
+    // 6. Endpoint 3: Foto de Lista de Precios / Carta
+    const priceRes = await req('/api/ai/parse-price-list', {
+      method: 'POST',
+      token: ownerToken,
+      body: { images: [FAKE_IMG] }
+    });
+    assert.equal(priceRes.status, 200);
+    assert.equal(priceRes.data.matched.length, 1);
+    assert.equal(priceRes.data.matched[0].code, 'CR');
+    assert.equal(priceRes.data.matched[0].currentPrice, 2800);
+    assert.equal(priceRes.data.matched[0].newPrice, 3100);
+    assert.equal(priceRes.data.newProducts.length, 1);
+    assert.equal(priceRes.data.newProducts[0].name, 'Vacío y Provoleta');
+
+    // 7. Endpoint 4: Foto de ticket de gasto
+    const expRes = await req('/api/ai/parse-expense', {
+      method: 'POST',
+      token: ownerToken,
+      body: { images: [FAKE_IMG] }
+    });
+    assert.equal(expRes.status, 200);
+    assert.equal(expRes.data.amount, 14500);
+    assert.equal(expRes.data.category, 'insumos');
+    assert.ok(expRes.data.description.includes('Verdulería'));
+
+    // 8. Switch to Google Gemini + test connection + Endpoint 5: Pegar pedido WhatsApp
+    const savedGem = await req('/api/settings/ai', {
+      method: 'PUT',
+      token: ownerToken,
+      body: {
+        provider: 'gemini',
+        model: 'gemini-2.5-flash',
+        apiKey: FAKE_GEMINI_KEY
+      }
+    });
+    assert.equal(savedGem.status, 200);
+    assert.equal(savedGem.data.provider, 'gemini');
+    assert.equal(JSON.stringify(savedGem.data).includes(FAKE_GEMINI_KEY), false);
+
+    const testGem = await req('/api/ai/test', { method: 'POST', token: ownerToken, body: {} });
+    assert.equal(testGem.status, 200);
+    assert.equal(lastGeminiKeyHeader, FAKE_GEMINI_KEY);
+
+    const waRes = await req('/api/ai/parse-whatsapp-order', {
+      method: 'POST',
+      token: ownerToken,
+      body: { text: 'Hola soy Marcos, 6 criollas, 4 pollo y 2 galácticas para las 21:30' }
+    });
+    assert.equal(waRes.status, 200);
+    assert.equal(waRes.data.customerName, 'Marcos');
+    assert.equal(waRes.data.pickupTime, '21:30');
+    assert.equal(waRes.data.items.length, 2);
+    assert.equal(waRes.data.unmatched.length, 1);
+    assert.ok(openaiCalls >= 5);
+    assert.ok(geminiCalls >= 2);
+
+    // 9. Strict API key redaction in logger & diagnostic report
+    logger.error('ai', `Test leak ${FAKE_OPENAI_KEY} and ${FAKE_GEMINI_KEY}`, {
+      meta: { apiKey: FAKE_OPENAI_KEY, x_goog_api_key: FAKE_GEMINI_KEY }
+    });
+    const today = localDateString();
+    const logContent = fs.readFileSync(path.join(logsDir, `stocksys-${today}.log`), 'utf8');
+    assert.equal(logContent.includes(FAKE_OPENAI_KEY), false);
+    assert.equal(logContent.includes(FAKE_GEMINI_KEY), false);
+
+    const diagRes = await fetch(`${baseUrl}/api/system/diagnostic-report`, {
+      headers: { Authorization: `Bearer ${ownerToken}` }
+    });
+    const diagText = await diagRes.text();
+    assert.ok(diagText.includes('Lectura IA: enabled=true | provider=gemini'));
+    assert.equal(diagText.includes(FAKE_OPENAI_KEY), false);
+    assert.equal(diagText.includes(FAKE_GEMINI_KEY), false);
+
+    // 10. Regression checks: parseArsAmount formats, multi-page audit duplicate sum, and env-var key redaction
+    assert.equal(parseArsAmount(2200.5), 2201);
+    assert.equal(parseArsAmount('2200.00'), 2200);
+    assert.equal(parseArsAmount('$2.200,00'), 2200);
+    assert.equal(parseArsAmount('$15.400'), 15400);
+    assert.equal(parseArsAmount('15.400'), 15400);
+    assert.equal(parseArsAmount('1,250,000.00'), 1250000);
+
+    const mockProds = [{ id: 1, code: 'CR', name: 'Carne Criolla', aliases: [], unitType: 'unit' }];
+    const mergedAudit = reconcileAuditPasses(
+      { items: [{ code: 'CR', boxes: 2, loose: 5 }, { code: 'CR', boxes: 1, loose: 3 }] },
+      { items: [{ code: 'CR', boxes: 3, loose: 8 }] },
+      mockProds,
+      true
+    );
+    assert.equal(mergedAudit.length, 1);
+    assert.equal(mergedAudit[0].boxes, 3);
+    assert.equal(mergedAudit[0].loose, 8);
+    assert.equal(mergedAudit[0].verifyStatus, 'verified');
+
+    const redactedEnv = sanitizeString('OPENAI_API_KEY=custom_secret_value_123 GEMINI_API_KEY=other_secret_456');
+    assert.equal(redactedEnv.includes('custom_secret_value_123'), false);
+    assert.equal(redactedEnv.includes('other_secret_456'), false);
+  } finally {
+    await close();
+    await new Promise((resolve) => mockAiServer.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -86,7 +86,7 @@ function getReportData(db, from, to) {
 
   // Orders & payment breakdown + sales channel breakdown
   const orders = db.prepare(`
-    SELECT id, order_number, total, discount, status, payment_method, payment_breakdown_json,
+    SELECT id, order_number, total, discount, promo_discount, manual_discount, status, payment_method, payment_breakdown_json,
            channel_name, channel_adjustment_amount, created_at
     FROM orders
     WHERE created_at BETWEEN ? AND ?
@@ -100,6 +100,8 @@ function getReportData(db, from, to) {
   let totalOrders = 0;
   let cancelledOrders = 0;
   let totalDiscounts = 0;
+  let promoDiscounts = 0;
+  let manualDiscounts = 0;
 
   for (const o of orders) {
     if (o.status === 'cancelled') {
@@ -109,6 +111,8 @@ function getReportData(db, from, to) {
     totalOrders += 1;
     totalRevenue += o.total;
     totalDiscounts += o.discount || 0;
+    promoDiscounts += Number(o.promo_discount) || 0;
+    manualDiscounts += Number(o.manual_discount) || 0;
 
     const chName = o.channel_name || 'Mostrador';
     const prevCh = channelMap.get(chName) || { channelName: chName, orders: 0, revenue: 0, adjustmentTotal: 0 };
@@ -239,6 +243,34 @@ function getReportData(db, from, to) {
     })
     .sort((a, b) => b.unitsSold - a.unitsSold || b.currentStock - a.currentStock);
 
+  // Non-sale outflows (waste / cortesía / rota de fábrica / consumo interno) breakdown by reason
+  const outflowRows = db.prepare(`
+    SELECT sm.id, sm.product_id, sm.qty_delta, sm.reason, sm.note, sm.created_at,
+           p.name AS product_name, p.code AS product_code, p.price AS unit_price,
+           u.name AS user_name
+    FROM stock_movements sm
+    JOIN products p ON p.id = sm.product_id
+    LEFT JOIN users u ON u.id = sm.user_id
+    WHERE sm.type = 'waste' AND sm.created_at BETWEEN ? AND ?
+    ORDER BY sm.id DESC
+  `).all(fromTs, toTs);
+
+  const outflowReasonMap = new Map();
+  let outflowTotalUnits = 0;
+  let outflowTotalValue = 0;
+  for (const row of outflowRows) {
+    const qty = roundQty(Math.abs(Number(row.qty_delta) || 0));
+    const val = Math.round(qty * (Number(row.unit_price) || 0));
+    const reasonKey = String(row.reason || '').trim() || 'Sin motivo';
+    const prev = outflowReasonMap.get(reasonKey) || { reason: reasonKey, units: 0, estimatedValue: 0, count: 0 };
+    prev.units = roundQty(prev.units + qty);
+    prev.estimatedValue += val;
+    prev.count += 1;
+    outflowReasonMap.set(reasonKey, prev);
+    outflowTotalUnits = roundQty(outflowTotalUnits + qty);
+    outflowTotalValue += val;
+  }
+
   return {
     from,
     to,
@@ -250,8 +282,27 @@ function getReportData(db, from, to) {
       totalUnitsSold,
       avgTicket: totalOrders > 0 ? Math.round(totalRevenue / totalOrders) : 0,
       totalDiscounts,
+      promoDiscounts,
+      manualDiscounts,
       totalExpenses,
       netCashResult: totalRevenue - totalExpenses
+    },
+    outflows: {
+      totalUnits: outflowTotalUnits,
+      totalEstimatedValue: outflowTotalValue,
+      totalCount: outflowRows.length,
+      byReason: Array.from(outflowReasonMap.values()).sort((a, b) => b.units - a.units),
+      recent: outflowRows.slice(0, 30).map((r) => ({
+        id: r.id,
+        productName: r.product_name,
+        productCode: r.product_code,
+        qty: roundQty(Math.abs(Number(r.qty_delta) || 0)),
+        estimatedValue: Math.round(Math.abs(Number(r.qty_delta) || 0) * (Number(r.unit_price) || 0)),
+        reason: r.reason || 'Sin motivo',
+        note: r.note || '',
+        userName: r.user_name || 'Sistema',
+        createdAt: r.created_at
+      }))
     },
     byPayment,
     byChannel: Array.from(channelMap.values()).sort((a, b) => b.revenue - a.revenue),
@@ -529,17 +580,18 @@ export function createReportsRouter(db) {
     const toTs = `${to} 23:59:59`;
     const rows = db.prepare(`
       SELECT o.order_number, o.created_at, o.status, o.cooking, o.customer_name,
-             o.payment_method, o.subtotal, o.discount, o.total, u.name AS user_name
+             o.payment_method, o.subtotal, o.promo_discount, o.manual_discount, o.manual_discount_reason,
+             o.discount, o.total, u.name AS user_name
       FROM orders o
       LEFT JOIN users u ON u.id = o.user_id
       WHERE o.created_at BETWEEN ? AND ?
       ORDER BY o.id ASC
     `).all(fromTs, toTs);
 
-    const header = ['Pedido', 'Fecha_Hora', 'Estado', 'Coccion', 'Cliente', 'Medio_Pago', 'Subtotal', 'Descuento', 'Total', 'Usuario'];
+    const header = ['Pedido', 'Fecha_Hora', 'Estado', 'Coccion', 'Cliente', 'Medio_Pago', 'Subtotal', 'Promo', 'Descuento_Manual', 'Motivo_Descuento', 'Descuento_Total', 'Total', 'Usuario'];
     const lines = [header.join(';')];
     for (const r of rows) {
-      lines.push([r.order_number, r.created_at, r.status, r.cooking, r.customer_name, r.payment_method, r.subtotal, r.discount, r.total, r.user_name].map(csvCell).join(';'));
+      lines.push([r.order_number, r.created_at, r.status, r.cooking, r.customer_name, r.payment_method, r.subtotal, r.promo_discount || 0, r.manual_discount || 0, r.manual_discount_reason || '', r.discount, r.total, r.user_name].map(csvCell).join(';'));
     }
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="ventas-${from}-a-${to}.csv"`);

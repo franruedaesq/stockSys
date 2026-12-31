@@ -1,13 +1,20 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, Sparkles } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Camera, Copy, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { roundQty } from '../lib/format.js';
+import { compressImageFiles } from '../lib/imageCompress.js';
+import { useSettings } from '../context/SettingsContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal } from './ui.jsx';
 
 export default function FreezerAuditModal({ open, onClose, items = [], onSaved }) {
+  const { settings } = useSettings();
+  const aiEnabled = Boolean(settings?.ai?.enabled);
   const { showToast } = useToast();
   const [counts, setCounts] = useState({}); // { [productId]: { boxes: '', loose: '' } }
+  const [aiStatusByProd, setAiStatusByProd] = useState({}); // { [productId]: { verifyStatus, mismatchDetail } }
+  const [aiLoading, setAiLoading] = useState(false);
+  const photoRef = useRef(null);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [parsing, setParsing] = useState(false);
@@ -22,6 +29,7 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
   useEffect(() => {
     if (!open) return;
     setCounts({});
+    setAiStatusByProd({});
     setPasteOpen(false);
     setPasteText('');
     setNote('');
@@ -60,6 +68,39 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
       showToast('Prompt de conteo copiado', { type: 'success' });
     } catch (err) {
       showToast(err.message || 'No se pudo copiar', { type: 'error' });
+    }
+  }
+
+  async function handleAuditPhotoUpload(e) {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    e.target.value = '';
+    setAiLoading(true);
+    try {
+      const compressed = await compressImageFiles(files, { maxFiles: 10 });
+      const res = await apiFetch('/api/ai/parse-freezer-audit', {
+        method: 'POST',
+        body: { images: compressed.map((p) => ({ mimeType: p.mimeType, base64: p.base64 })) }
+      });
+      const nextCounts = { ...counts };
+      const nextStatus = { ...aiStatusByProd };
+      let applied = 0;
+      for (const it of res.items || []) {
+        if (!it.productId) continue;
+        nextCounts[it.productId] = { boxes: String(it.boxes ?? 0), loose: String(it.loose ?? 0) };
+        nextStatus[it.productId] = { verifyStatus: it.verifyStatus || '', mismatchDetail: it.mismatchDetail || '' };
+        applied += 1;
+      }
+      setCounts(nextCounts);
+      setAiStatusByProd(nextStatus);
+      const verTxt = res.doubleVerified
+        ? ` · ${res.summary?.verified || 0} verificadas, ${res.summary?.mismatch || 0} a revisar`
+        : '';
+      showToast(`${applied} variedades leídas de la foto${verTxt}`, { type: 'success' });
+    } catch (err) {
+      showToast(err.message, { type: 'error' });
+    } finally {
+      setAiLoading(false);
     }
   }
 
@@ -166,7 +207,20 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {aiEnabled && (
+            <>
+              <input ref={photoRef} type="file" accept="image/*" multiple onChange={handleAuditPhotoUpload} className="hidden" />
+              <button
+                type="button"
+                disabled={aiLoading}
+                onClick={() => photoRef.current?.click()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#F3D7CA] bg-[#FFF7F2] hover:border-[#D95D39] text-[#B84323] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Camera className="w-3.5 h-3.5" /> {aiLoading ? 'Leyendo foto...' : 'Foto planilla (IA)'}
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={handleCopyAiPrompt}
@@ -219,11 +273,21 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
               </tr>
             </thead>
             <tbody className="divide-y divide-[#F0EBE3]">
-              {visibleRows.map((r) => (
-                <tr key={r.id} className={r.diff !== 0 ? 'bg-[#FFFBEB]' : 'bg-white'}>
+              {visibleRows.map((r) => {
+                const aiSt = aiStatusByProd[r.id];
+                const isVerified = aiSt?.verifyStatus === 'verified';
+                const isMismatch = aiSt?.verifyStatus === 'mismatch';
+                return (
+                <tr key={r.id} className={isMismatch ? 'bg-[#FEF3C7]/70' : isVerified ? 'bg-[#F0FDF4]' : r.diff !== 0 ? 'bg-[#FFFBEB]' : 'bg-white'}>
                   <td className="px-3 py-1.5 font-medium text-[#1C1917] whitespace-nowrap">
-                    <span className="font-mono text-[#A8A29E] mr-1.5">{r.code}</span>
-                    {r.name}
+                    <div>
+                      <span className="font-mono text-[#A8A29E] mr-1.5">{r.code}</span>
+                      {r.name}
+                      {isVerified && <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#DCFCE7] text-[#15803D] text-[10px] font-medium">Verificado ✓</span>}
+                    </div>
+                    {isMismatch && (
+                      <div className="text-[10px] text-[#92400E] font-medium">Revisar: {aiSt.mismatchDetail || 'P1 vs P2'}</div>
+                    )}
                   </td>
                   <td className="px-2 py-1.5 text-right tabular-nums text-[#78716C]">{r.upb}</td>
                   <td className="px-2 py-1.5 text-right tabular-nums font-medium">{r.stock}</td>
@@ -265,7 +329,8 @@ export default function FreezerAuditModal({ open, onClose, items = [], onSaved }
                     {!r.hasInput ? '—' : r.diff === 0 ? '0' : r.diff > 0 ? `+${r.diff}` : r.diff}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

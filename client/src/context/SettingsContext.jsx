@@ -31,6 +31,14 @@ const DEFAULT_SETTINGS = {
     blindCashClose: false,
     enableIntelligence: false
   },
+  ai: {
+    enabled: false,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    doubleVerify: true,
+    hasApiKey: false,
+    apiKeyMasked: ''
+  },
   printer: {
     mode: 'preview',
     lanIp: '192.168.1.50',
@@ -103,6 +111,12 @@ export function SettingsProvider({ children }) {
     return next;
   }, []);
 
+  const updateAiSettings = useCallback(async (patch) => {
+    const next = await apiFetch('/api/settings/ai', { method: 'PUT', body: patch });
+    setSettings((prev) => ({ ...prev, ai: next }));
+    return next;
+  }, []);
+
   return (
     <SettingsContext.Provider value={{
       settings,
@@ -111,7 +125,8 @@ export function SettingsProvider({ children }) {
       refreshSettings: loadSettings,
       updatePosSettings,
       updateShopSettings,
-      updatePrinterSettings
+      updatePrinterSettings,
+      updateAiSettings
     }}>
       {children}
     </SettingsContext.Provider>

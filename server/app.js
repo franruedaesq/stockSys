@@ -17,10 +17,11 @@ import { createSalesChannelsRouter } from './routes/salesChannels.js';
 import { createScheduledOrdersRouter } from './routes/scheduledOrders.js';
 import { createCustomersRouter } from './routes/customers.js';
 import { createCombosRouter } from './routes/combos.js';
+import { createAiRouter } from './routes/ai.js';
 
 export function createApp(db, runtime = {}) {
   const app = express();
-  app.use(express.json({ limit: '12mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   const resolvedLogsDir = runtime.logsDir !== undefined
     ? runtime.logsDir
@@ -60,7 +61,7 @@ export function createApp(db, runtime = {}) {
 
   app.use('/api', createAuthRouter(db));
   app.use('/api', createProductsRouter(db));
-  app.use('/api', createStockRouter(db));
+  app.use('/api', createStockRouter(db, appRuntime));
   app.use('/api', createOrdersRouter(db, appRuntime));
   app.use('/api', createCashRouter(db, appRuntime));
   app.use('/api', createReportsRouter(db));
@@ -71,6 +72,7 @@ export function createApp(db, runtime = {}) {
   app.use('/api', createScheduledOrdersRouter(db));
   app.use('/api', createCustomersRouter(db));
   app.use('/api', createCombosRouter(db));
+  app.use('/api', createAiRouter(db, appRuntime));
 
   // Unknown API route handler
   app.use('/api', (req, res) => {
