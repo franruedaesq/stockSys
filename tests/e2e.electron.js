@@ -524,10 +524,16 @@ async function run() {
     await clickBtn(win, 'Promos');
     await waitForText(win, 'Pack Comunes');
     await clickBtn(win, 'Nueva promo');
+    await waitForText(win, 'Elegí qué tipo de promo querés armar');
+    await clickBtn(win, 'Pack por cantidad', { scope: 'div.fixed' });
+    await waitForText(win, '0 elegidos');
     await waitForText(win, 'Ejemplo en vivo:');
-    await clickBtn(win, 'Llevando X + Y', { scope: 'div.fixed' });
+    await waitForText(win, 'Elegir gustos uno por uno');
+    await clickBtn(win, 'Cambiar tipo', { scope: 'div.fixed' });
+    await clickBtn(win, 'Combo automático (X + Y)', { scope: 'div.fixed' });
     await waitForText(win, 'Qué tiene que llevar el cliente');
     await waitForText(win, 'Precio final del combo ($)');
+    await clickBtn(win, 'Cambiar tipo', { scope: 'div.fixed' });
     await clickBtn(win, 'Descuento directo', { scope: 'div.fixed' });
     assert.equal(await hasText(win, 'total pack'), false, 'Confusing "$ total pack" jargon must be removed from new product promos');
     await clickBtn(win, 'Cancelar', { scope: 'div.fixed' });
@@ -637,13 +643,170 @@ async function run() {
     await waitForText(win, 'Foto ticket');
     step('10. v1.2.0 Permisos Empleado (oculto) + IA OFF/ON en Mostrador, Catálogo y Caja OK');
 
+    // 11. v1.2.1 2-step PromoEditorModal full E2E: validation, pack selection, bundle X+Y, edit conditions, live Mostrador & payment promo
+    await evalJs(win, `((async () => {
+      const token = localStorage.getItem('stocksys_token');
+      const hdr = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token };
+      const cats = await (await fetch('/api/categories', { headers: hdr })).json();
+      const bebidas = cats.find((c) => c.slug === 'bebidas');
+      await fetch('/api/products', {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ categoryId: bebidas.id, code: 'CC', name: 'Coca 500', price: 3000, stock: 20, trackStock: true })
+      });
+    })())`);
+
+    await clickBtn(win, 'Catálogo');
+    await waitForText(win, 'Productos');
+    await clickBtn(win, 'Promos');
+    await waitForText(win, 'Pack Comunes');
+
+    // 11a. Step 1 chooser shows all 4 cards + Pack validation blocks empty products
+    await clickBtn(win, 'Nueva promo');
+    await waitForText(win, 'Elegí qué tipo de promo querés armar');
+    assert.equal(await hasText(win, 'Pack por cantidad'), true);
+    assert.equal(await hasText(win, 'Combo automático (X + Y)'), true);
+    assert.equal(await hasText(win, 'Descuento directo'), true);
+    assert.equal(await hasText(win, 'Por medio de pago'), true);
+
+    await clickBtn(win, 'Pack por cantidad', { scope: 'div.fixed' });
+    await waitForText(win, '0 elegidos');
+    await waitForText(win, 'Elegí uno o más productos arriba para ver el cálculo exacto.');
+    await setInputValue(win, 'div.fixed input[placeholder="12000"]', '12000');
+    await setInputValue(win, 'div.fixed input[placeholder*="Empanadas Comunes"]', 'Test Sin Productos');
+    await clickBtn(win, 'Crear promo', { scope: 'div.fixed' });
+    await delay(150);
+    // Validation must block submit — modal stays open at 0 elegidos
+    assert.equal(await hasText(win, '0 elegidos'), true, 'Pack submit with 0 products must be blocked');
+
+    // Individual selection -> Limpiar -> Quick price chip
+    await clickBtn(win, 'Elegir gustos uno por uno', { scope: 'div.fixed' });
+    await waitForText(win, 'Carne Criolla');
+    await evalJs(win, `(() => {
+      const lbl = Array.from(document.querySelectorAll('div.fixed label')).find((l) => (l.innerText || '').includes('Carne Criolla'));
+      lbl?.querySelector('input[type="checkbox"]')?.click();
+    })()`);
+    await waitForText(win, '1 elegidos');
+    await clickBtn(win, 'Limpiar', { scope: 'div.fixed' });
+    await waitForText(win, '0 elegidos');
+    await clickBtn(win, 'Todos los de $2.200', { scope: 'div.fixed' });
+    await delay(120);
+    assert.equal(await evalJs(win, `document.body.innerText.includes('$12.000')`), true, 'Live example should display $12.000');
+
+    // 11b. Create Combo automático (X + Y): 6 Comunes + 1 Coca 500 -> $14.000
+    await clickBtn(win, 'Cambiar tipo', { scope: 'div.fixed' });
+    await clickBtn(win, 'Combo automático (X + Y)', { scope: 'div.fixed' });
+    await waitForText(win, 'Qué tiene que llevar el cliente');
+    assert.equal(
+      await evalJs(win, `document.querySelector('div.fixed select')?.value`),
+      'fixed_total',
+      'Bundle default benefit must be fixed_total (Precio final del combo)'
+    );
+
+    // Slot 1: qty 6, Todos los de $2.200
+    await evalJs(win, `(() => {
+      const btns = Array.from(document.querySelectorAll('div.fixed button')).filter((b) => (b.innerText || '').trim() === 'Elegir');
+      btns[0]?.click();
+    })()`);
+    await delay(120);
+    await setInputValue(win, 'div.fixed input[type="number"][min="1"]', '6');
+    await clickBtn(win, 'Todos los de $2.200', { scope: 'div.fixed' });
+
+    // Slot 2: accordion closes Slot 1, search Coca, check Coca 500
+    await evalJs(win, `(() => {
+      const btns = Array.from(document.querySelectorAll('div.fixed button')).filter((b) => (b.innerText || '').trim() === 'Elegir');
+      btns[0]?.click();
+    })()`);
+    await delay(120);
+    assert.equal(
+      await evalJs(win, `document.querySelectorAll('div.fixed input[placeholder="Buscar producto..."]').length`),
+      1,
+      'Only 1 bundle slot should be expanded at a time (accordion)'
+    );
+    await setInputValue(win, 'div.fixed input[placeholder="Buscar producto..."]', 'Coca');
+    await waitForText(win, 'Coca 500');
+    await evalJs(win, `(() => {
+      const lbl = Array.from(document.querySelectorAll('div.fixed label')).find((l) => (l.innerText || '').includes('Coca 500'));
+      lbl?.querySelector('input[type="checkbox"]')?.click();
+    })()`);
+    await delay(120);
+
+    await setInputValue(win, 'div.fixed input[placeholder="Ej: 14000"]', '14000');
+    await setInputValue(win, 'div.fixed input[placeholder="Ej: 6 Comunes + Coca"]', 'Combo 6 + Coca UI');
+    await waitForText(win, 'ahorra $2.200');
+    await clickBtn(win, 'Crear promo', { scope: 'div.fixed' });
+    await waitForText(win, 'Combo 6 + Coca UI');
+    assert.equal(await hasText(win, 'Llevando X+Y'), true);
+
+    // Live Mostrador check: 6 cri + 1 cc = $14.000, add 2 cri = $18.400
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Carne Criolla');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '6 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '1 cc');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await waitForText(win, '$14.000');
+    assert.equal(await hasText(win, 'Combo 6 + Coca UI'), true);
+
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '2 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await waitForText(win, '$18.400');
+    await clickBtn(win, 'Vaciar');
+
+    // 11c. Edit existing bundle promo: opens directly on form, restrict to Solo Efectivo
+    await clickBtn(win, 'Catálogo');
+    await waitForText(win, 'Productos');
+    await clickBtn(win, 'Promos');
+    await waitForText(win, 'Combo 6 + Coca UI');
+    await evalJs(win, `(() => {
+      const row = Array.from(document.querySelectorAll('div')).find((d) =>
+        (d.innerText || '').includes('Combo 6 + Coca UI') && d.querySelector('button[title="Editar promo"]')
+        && d.querySelectorAll('button[title="Editar promo"]').length === 1
+      );
+      row?.querySelector('button[title="Editar promo"]')?.click();
+    })()`);
+    await waitForText(win, 'Guardar cambios');
+    assert.equal(await hasText(win, 'Cambiar tipo'), false, 'Edit mode must open directly in form without Cambiar tipo');
+    await clickBtn(win, '+ Días o medio de pago', { scope: 'div.fixed' });
+    await clickBtn(win, 'Solo Efectivo', { scope: 'div.fixed' });
+    await clickBtn(win, 'Guardar cambios', { scope: 'div.fixed' });
+    await waitForText(win, 'Solo Efectivo');
+
+    // Live Mostrador check: Efectivo = $14.000, Tarjeta = $15.000
+    await clickBtn(win, 'Mostrador');
+    await waitForText(win, 'Carne Criolla');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '6 cri');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await setInputValue(win, 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]', '1 cc');
+    await pressKey(win, 'Enter', 'input[placeholder="Cant. y gusto (ej: 4 criolla) + Enter"]');
+    await clickBtn(win, 'Efectivo', { scope: 'aside' });
+    await waitForText(win, '$14.000');
+    await clickBtn(win, 'Tarjeta', { scope: 'aside' });
+    await waitForText(win, '$15.000');
+    await clickBtn(win, 'Vaciar');
+
+    // 11d. Create payment promo via UI: Solo Tarjeta 5% OFF
+    await clickBtn(win, 'Catálogo');
+    await waitForText(win, 'Productos');
+    await clickBtn(win, 'Promos');
+    await clickBtn(win, 'Nueva promo');
+    await clickBtn(win, 'Por medio de pago', { scope: 'div.fixed' });
+    await clickBtn(win, 'Solo Tarjeta', { scope: 'div.fixed' });
+    await setInputValue(win, 'div.fixed input[type="number"][min="0"]', '5');
+    await setInputValue(win, 'div.fixed input[placeholder="Ej: 10% OFF Efectivo"]', '5% Tarjeta UI');
+    await waitForText(win, '$19.000');
+    await waitForText(win, 'ahorra $1.000');
+    await clickBtn(win, 'Crear promo', { scope: 'div.fixed' });
+    await waitForText(win, '5% Tarjeta UI');
+    step('11. v1.2.1 PromoEditorModal 2 pasos: validación, Combo X+Y, edición Efectivo/Tarjeta y pago UI OK');
+
     const runtimeErrors = await evalJs(win, 'window.__e2eErrors || []');
     const allErrors = [...pageErrors, ...runtimeErrors];
     if (allErrors.length > 0) {
       throw new Error(`Browser errors detected:\n${allErrors.join('\n')}`);
     }
 
-    console.log('\nE2E_ALL_PASS (10/10 scenarios, 0 browser errors)');
+    console.log('\nE2E_ALL_PASS (11/11 scenarios, 0 browser errors)');
   } finally {
     clearTimeout(watchdog);
     if (!win.isDestroyed()) win.destroy();
