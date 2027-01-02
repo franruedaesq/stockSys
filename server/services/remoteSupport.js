@@ -42,7 +42,7 @@ export function createRemoteSupportClient({
   internalProxySecret,
   backupsDir,
   logger = null,
-  appVersion = '1.3.0',
+  appVersion = '1.3.1',
   relayUrlOverride = '',
   enrollSecret = '',
   wsImpl = globalThis.WebSocket,

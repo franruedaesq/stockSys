@@ -30,7 +30,7 @@ export default function InstallUpdateModal({
           <ol className="list-decimal list-inside space-y-1 leading-relaxed">
             <li>Hacé click en <strong>Más información</strong></li>
             <li>Tocá <strong>Ejecutar de todas formas</strong></li>
-            <li>En el instalador, tocá <strong>Siguiente → Instalar</strong> y StockSys vuelve a abrirse solo.</li>
+            <li>Esperá unos segundos: se instala solo en silencio y StockSys vuelve a abrirse automáticamente.</li>
           </ol>
         </div>
 

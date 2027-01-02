@@ -21,7 +21,7 @@ import {
 const ADMIN_COOKIE = 'stocksys_admin';
 const ADMIN_TARGET_COOKIE = 'stocksys_admin_target';
 const OWNER_COOKIE = 'stocksys_owner';
-const LATEST_RELEASE_VERSION = '1.3.0';
+const LATEST_RELEASE_VERSION = '1.3.1';
 const MAX_BACKUPS_PER_SHOP = 14;
 const PROXY_TIMEOUT_MS = 25_000;
 

@@ -181,7 +181,7 @@ function installUpdateNow() {
   safePreUpdateBackup('pre-update');
   setImmediate(() => {
     closeResources();
-    autoUpdater.quitAndInstall(false, true);
+    autoUpdater.quitAndInstall(true, true);
   });
   return { installing: true };
 }
